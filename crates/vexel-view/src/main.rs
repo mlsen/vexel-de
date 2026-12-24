@@ -56,7 +56,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::loader::{parse_basic_exif, scan_folder_images, DecodedImage, ImagePrefetcher};
+use crate::loader::{parse_basic_exif, scan_folder_images, DecodedImage, ExifTag, ImagePrefetcher};
 use crate::pdf_ui::PdfRenderer;
 use crate::pdf_view::PdfView;
 use crate::save::{SaveDone, SaveError, SaveJob, Saved, Saver};
@@ -159,7 +159,7 @@ struct ViewApp {
     crop_rect: Option<(f64, f64, f64, f64)>,
     crop_drag: Option<CropDrag>,
     show_info: bool,
-    exif_tags: Vec<(String, String)>,
+    exif_tags: Vec<(ExifTag, String)>,
     slideshow: bool,
     slideshow_last: Instant,
 
@@ -754,7 +754,11 @@ impl ViewApp {
         self.slideshow = !self.slideshow;
         self.slideshow_last = Instant::now();
         if self.slideshow {
-            self.set_status(vexel_i18n::t("view.status_slideshow_start"));
+            let secs = self.app_cfg.slideshow_secs.clamp(1, 60).to_string();
+            self.set_status(vexel_i18n::tf(
+                "view.status_slideshow_start",
+                &[("secs", &secs)],
+            ));
         } else {
             self.set_status(vexel_i18n::t("view.status_slideshow_pause"));
         }

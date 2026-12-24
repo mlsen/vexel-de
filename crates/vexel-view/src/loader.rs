@@ -235,6 +235,8 @@ fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
+    let err =
+        |key: &str, e: &dyn std::fmt::Display| vexel_i18n::tf(key, &[("error", &e.to_string())]);
     // Taken before reading: a change during that time is noticed later.
     let file = FileStamp::of(path).unwrap_or(FileStamp {
         len: 0,
@@ -249,24 +251,28 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     const MAX_VIEW_PIXELS: u64 = 200_000_000;
     const MAX_DECODED_BYTES: u64 = 1024 * 1024 * 1024;
     let dim_reader = image::ImageReader::open(path)
-        .map_err(|e| format!("Datei nicht lesbar: {e}"))?
+        .map_err(|e| err("view.err_read", &e))?
         .with_guessed_format()
-        .map_err(|e| format!("Format unbekannt: {e}"))?;
+        .map_err(|e| err("view.err_format", &e))?;
     let (w, h) = dim_reader
         .into_dimensions()
-        .map_err(|e| format!("Bilddimensionen ungültig: {e}"))?;
+        .map_err(|e| err("view.err_dimensions", &e))?;
+    let too_large = || {
+        let (w, h) = (w.to_string(), h.to_string());
+        vexel_i18n::tf("view.err_too_large", &[("w", &w), ("h", &h)])
+    };
     if w == 0
         || h == 0
         || w > MAX_VIEW_DIM
         || h > MAX_VIEW_DIM
         || (w as u64) * (h as u64) > MAX_VIEW_PIXELS
     {
-        return Err(format!("Bild zu groß ({w}x{h})"));
+        return Err(too_large());
     }
     let mut reader = image::ImageReader::open(path)
-        .map_err(|e| format!("Datei nicht lesbar: {e}"))?
+        .map_err(|e| err("view.err_read", &e))?
         .with_guessed_format()
-        .map_err(|e| format!("Format unbekannt: {e}"))?;
+        .map_err(|e| err("view.err_format", &e))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_VIEW_DIM);
     limits.max_image_height = Some(MAX_VIEW_DIM);
@@ -275,21 +281,20 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     let format = reader.format();
     let mut decoder = reader
         .into_decoder()
-        .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
+        .map_err(|e| err("view.err_decode", &e))?;
     if decoder.total_bytes() > MAX_DECODED_BYTES {
-        return Err(format!("Bild zu groß ({w}x{h})"));
+        return Err(too_large());
     }
     let source = SourceInfo {
         format: format.unwrap_or(ImageFormat::Png),
         exif: decoder.exif_metadata().ok().flatten(),
         icc: decoder.icc_profile().ok().flatten(),
     };
-    let img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| err("view.err_decode", &e))?;
     // Apply EXIF Orientation (tag 0x0112) so portrait smartphone JPEGs display upright!
     let orientation = parse_basic_exif(path)
         .into_iter()
-        .find(|(k, _)| k == "Ausrichtung")
+        .find(|(tag, _)| *tag == ExifTag::Orientation)
         .and_then(|(_, v)| v.parse::<u16>().ok())
         .unwrap_or(1);
     let mut decoded = DecodedImage::from_dynamic(path.to_path_buf(), file, fmt_lbl, source, img);
@@ -317,9 +322,42 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     Ok(decoded)
 }
 
+/// The EXIF facts the info card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExifTag {
+    Make,
+    Model,
+    Orientation,
+    Software,
+    DateTime,
+}
+
+impl ExifTag {
+    fn from_id(id: u16) -> Option<Self> {
+        Some(match id {
+            0x010F => Self::Make,
+            0x0110 => Self::Model,
+            0x0112 => Self::Orientation,
+            0x0131 => Self::Software,
+            0x0132 => Self::DateTime,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> String {
+        vexel_i18n::t(match self {
+            Self::Make => "view.exif_make",
+            Self::Model => "view.exif_model",
+            Self::Orientation => "view.exif_orientation",
+            Self::Software => "view.exif_software",
+            Self::DateTime => "view.exif_date",
+        })
+    }
+}
+
 /// Extracts basic EXIF metadata (Camera Make/Model, DateTime, Software, Orientation) from JPEG APP1 headers.
 /// Reads only the first 128 KiB to avoid loading multi-megabyte photos on the UI thread.
-pub fn parse_basic_exif(path: &Path) -> Vec<(String, String)> {
+pub fn parse_basic_exif(path: &Path) -> Vec<(ExifTag, String)> {
     use std::io::Read;
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
@@ -334,7 +372,7 @@ pub fn parse_basic_exif(path: &Path) -> Vec<(String, String)> {
     parse_basic_exif_bytes(&buf)
 }
 
-pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
+pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(ExifTag, String)> {
     let mut out = Vec::new();
     if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
         return out;
@@ -389,13 +427,8 @@ pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
                 else {
                     break;
                 };
-                let label = match tag {
-                    0x010F => "Hersteller",
-                    0x0110 => "Kamera",
-                    0x0112 => "Ausrichtung",
-                    0x0131 => "Software",
-                    0x0132 => "Aufnahme",
-                    _ => continue,
+                let Some(tag) = ExifTag::from_id(tag) else {
+                    continue;
                 };
                 if typ == 2 && cnt > 0 {
                     // ASCII string
@@ -410,12 +443,12 @@ pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
                             .trim()
                             .to_string();
                         if !s.is_empty() {
-                            out.push((label.to_string(), s));
+                            out.push((tag, s));
                         }
                     }
-                } else if typ == 3 && tag == 0x0112 {
+                } else if typ == 3 && tag == ExifTag::Orientation {
                     if let Some(val) = rd16(eoff + 8) {
-                        out.push((label.to_string(), format!("{val}")));
+                        out.push((tag, val.to_string()));
                     }
                 }
             }
@@ -852,6 +885,6 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
 
         let tags = parse_basic_exif_bytes(&jpeg);
-        assert_eq!(tags, vec![("Hersteller".to_string(), "VEXEL".to_string())]);
+        assert_eq!(tags, vec![(ExifTag::Make, "VEXEL".to_string())]);
     }
 }

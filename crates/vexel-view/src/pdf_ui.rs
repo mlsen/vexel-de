@@ -489,7 +489,8 @@ fn search_status(view: &PdfView, pal: &Palette) -> (String, Color) {
     }
 }
 
-fn draw_centered_msg(
+/// Message in the middle of an otherwise empty viewport.
+pub fn draw_centered_msg(
     canvas: &mut Canvas,
     text: &mut TextEngine,
     pal: &Palette,

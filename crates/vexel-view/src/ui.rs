@@ -3,7 +3,8 @@ use vexel_ui::{
     draw_choice_modal, draw_confirm_modal, Canvas, Color, TextAlign, TextEngine, TextStyle, UiRect,
 };
 
-use crate::loader::DecodedImage;
+use crate::loader::{DecodedImage, ExifTag};
+use crate::pdf_ui::draw_centered_msg;
 use crate::toolbar::{draw_buttons, icon, IconFn, ToolButton};
 
 pub const TOOLBAR_H_LOGICAL: i32 = 38;
@@ -294,7 +295,7 @@ impl ViewRenderer {
         crop_mode: bool,
         crop_rect: Option<(f64, f64, f64, f64)>,
         show_info: bool,
-        exif_tags: &[(String, String)],
+        exif_tags: &[(ExifTag, String)],
         slideshow: bool,
         question: Option<Question>,
         name: &str,
@@ -437,6 +438,7 @@ impl ViewRenderer {
                                 h,
                                 sb_h,
                                 Some(img),
+                                name,
                                 zoom,
                                 hint.as_deref().unwrap_or(status_msg),
                             );
@@ -555,33 +557,15 @@ impl ViewRenderer {
                 draw_info_card(canvas, text, &pal, vp, img, exif_tags);
             }
         } else {
-            let msg = if let Some(err) = error_msg {
-                err.to_string()
+            let (msg, color) = if let Some(err) = error_msg {
+                let args = [("name", name), ("error", err)];
+                (vexel_i18n::tf("view.err_load", &args), pal.err_col)
             } else if loading {
-                vexel_i18n::t("view.loading")
+                (vexel_i18n::t("view.loading"), pal.text_mut)
             } else {
-                vexel_i18n::t("view.empty_folder")
+                (vexel_i18n::t("view.empty_folder"), pal.text_mut)
             };
-            text.draw_text(
-                canvas,
-                &msg,
-                (24.0 * pal.s).round() as i32,
-                vp.y + vp.h / 2 - (18.0 * pal.s).round() as i32,
-                (vp.w - (48.0 * pal.s).round() as i32).max(100),
-                (36.0 * pal.s).round() as i32,
-                TextStyle {
-                    font_family: Some(&pal.ui_font),
-                    monospace: false,
-                    size: pal.ui_sz,
-                    bold: false,
-                    color: if error_msg.is_some() {
-                        pal.err_col
-                    } else {
-                        pal.text_mut
-                    },
-                    align: TextAlign::Center,
-                },
-            );
+            draw_centered_msg(canvas, text, &pal, vp, &msg, color);
         }
 
         let hint = draw_toolbar(
@@ -609,6 +593,7 @@ impl ViewRenderer {
             h,
             sb_h,
             current_img,
+            name,
             zoom,
             hint.as_deref().unwrap_or(status_msg),
         );
@@ -960,7 +945,7 @@ fn draw_info_card(
     pal: &Palette,
     vp: Rect,
     img: &DecodedImage,
-    exif_tags: &[(String, String)],
+    exif_tags: &[(ExifTag, String)],
 ) -> Option<DamageBox> {
     let s = pal.s;
     let mut rows: Vec<(String, String)> = vec![
@@ -989,8 +974,8 @@ fn draw_info_card(
             format!("{}  ·  {}", img.format_label, format_bytes(img.file.len)),
         ),
     ];
-    for (k, v) in exif_tags.iter().take(6) {
-        rows.push((k.clone(), v.clone()));
+    for (tag, v) in exif_tags.iter().take(6) {
+        rows.push((tag.label(), v.clone()));
     }
     let card_w = (320.0 * s).min(vp.w as f32 - 24.0);
     let row_h = 20.0 * s;
@@ -1306,6 +1291,7 @@ fn draw_statusbar(
     h: i32,
     sb_h: i32,
     current_img: Option<&DecodedImage>,
+    name: &str,
     zoom: f64,
     status_msg: &str,
 ) {
@@ -1326,6 +1312,8 @@ fn draw_statusbar(
             format_bytes(img.file.len),
             zoom_pct
         )
+    } else if !name.is_empty() {
+        name.to_string()
     } else {
         "VEXEL View".to_string()
     };
