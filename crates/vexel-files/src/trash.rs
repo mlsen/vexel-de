@@ -71,21 +71,47 @@ fn unescape_mount(s: &str) -> String {
         .replace("\\134", "\\")
 }
 
-/// Mount points of real (block device) file systems.
+/// Local file systems whose mounts do not name a device under `/dev/`.
+const LOCAL_FS: [&str; 11] = [
+    "tmpfs",
+    "zfs",
+    "btrfs",
+    "bcachefs",
+    "overlay",
+    "ecryptfs",
+    "fuse.gocryptfs",
+    "fuse.cryfs",
+    "fuse.encfs",
+    "fuse.mergerfs",
+    "fuse.bindfs",
+];
+
+/// Mount points that can have a trash of their own: local file systems. The rest (shares,
+/// sshfs, unknown FUSE programs) could block every look into the trash when the other
+/// side does not answer.
 fn mount_points() -> Vec<PathBuf> {
-    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
-        return Vec::new();
-    };
+    fs::read_to_string("/proc/mounts")
+        .map(|m| parse_mounts(&m))
+        .unwrap_or_default()
+}
+
+fn parse_mounts(mounts: &str) -> Vec<PathBuf> {
     mounts
         .lines()
         .filter_map(|l| {
             let mut it = l.split_whitespace();
-            let dev = it.next()?;
-            let target = it.next()?;
-            dev.starts_with("/dev/")
+            let (dev, target, fstype) = (it.next()?, it.next()?, it.next()?);
+            (dev.starts_with("/dev/") || LOCAL_FS.contains(&fstype))
                 .then(|| PathBuf::from(unescape_mount(target)))
         })
         .collect()
+}
+
+/// Where everybody can create folders (`/tmp`), somebody else may have made the trash
+/// called ours; it is ours only if we own it.
+fn is_own(base: &Path, top: &Path) -> bool {
+    let sticky = fs::symlink_metadata(top).is_ok_and(|m| m.mode() & 0o1000 != 0);
+    !sticky || fs::symlink_metadata(base).is_ok_and(|m| m.is_dir() && m.uid() == uid())
 }
 
 /// Every trash directory that exists: the home trash first, then volume trashes.
@@ -98,7 +124,7 @@ pub fn all_trash_dirs() -> Vec<TrashDir> {
             top.join(format!(".Trash-{uid}")),
         ];
         for base in candidates {
-            if base.join("files").is_dir() {
+            if base.join("files").is_dir() && is_own(&base, &top) {
                 let t = TrashDir::at(base, Some(top.clone()));
                 if !out.contains(&t) {
                     out.push(t);
@@ -279,7 +305,8 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 }
 
 /// Trash to use for `path`: the home trash if it is on the same device, otherwise
-/// the volume's `.Trash-$uid` (created on demand), falling back to the home trash.
+/// the volume's `.Trash-$uid` (created on demand). Falls back to the home trash, also
+/// where [`all_trash_dirs`] would not find the item again.
 fn trash_for(path: &Path) -> TrashDir {
     let home = home_trash();
     let _ = home.ensure();
@@ -287,7 +314,7 @@ fn trash_for(path: &Path) -> TrashDir {
     if device_of(path).is_none() || device_of(path) == home_dev {
         return home;
     }
-    let Some(top) = volume_root(path) else {
+    let Some(top) = volume_root(path).filter(|t| mount_points().contains(t)) else {
         return home;
     };
     let uid = uid();
@@ -301,8 +328,9 @@ fn trash_for(path: &Path) -> TrashDir {
             }
         }
     }
-    let t = TrashDir::at(top.join(format!(".Trash-{uid}")), Some(top.clone()));
-    if t.ensure().is_ok() {
+    let base = top.join(format!(".Trash-{uid}"));
+    let t = TrashDir::at(base.clone(), Some(top.clone()));
+    if t.ensure().is_ok() && is_own(&base, &top) {
         t
     } else {
         home
@@ -509,6 +537,46 @@ mod tests {
 
         assert!(parse_trashinfo("[Other]\nPath=/x\n", None).is_none());
         assert_eq!(percent_encode(Path::new("/a b/ü")), "/a%20b/%C3%BC");
+    }
+
+    #[test]
+    fn local_drives_have_a_trash_of_their_own() {
+        let mounts = "\
+/dev/nvme0n1p2 / ext4 rw 0 0
+proc /proc proc rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+tank/data /srv/my\\040data zfs rw 0 0
+/dev/sdb1 /run/media/u/STICK fuseblk rw 0 0
+/home/u/.crypt /home/u/crypt fuse.gocryptfs rw 0 0
+me@host:/ /home/u/host fuse.sshfs rw 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
+nas:/x /mnt/x nfs4 rw 0 0
+//nas/y /mnt/y cifs rw 0 0
+broken
+";
+        let expected = [
+            "/",
+            "/tmp",
+            "/srv/my data",
+            "/run/media/u/STICK",
+            "/home/u/crypt",
+        ];
+        assert_eq!(parse_mounts(mounts), expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_trash_made_by_somebody_else_is_not_used() {
+        let top = std::env::temp_dir().join(format!("vexel-trash-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(top.join("mine")).unwrap();
+        // A link is not a trash of ours, wherever it leads.
+        std::os::unix::fs::symlink("/", top.join("link")).unwrap();
+        assert!(is_own(&top.join("mine"), &top));
+        assert!(is_own(&top.join("link"), &top));
+        fs::set_permissions(&top, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).unwrap();
+        assert!(is_own(&top.join("mine"), &top));
+        assert!(!is_own(&top.join("link"), &top));
+        let _ = fs::remove_dir_all(&top);
     }
 
     #[test]
