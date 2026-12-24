@@ -64,7 +64,8 @@ struct DrmOutputSurface {
     crtc: crtc::Handle,
     current_drm_mode: DrmMode,
     output: Output,
-    global: GlobalId,
+    /// None while the output is not part of the desktop (built-in panel, lid closed).
+    global: Option<GlobalId>,
     compositor: VexelDrmCompositor,
     phys_size: Size<i32, Physical>,
     last_scale: f64,
@@ -865,7 +866,7 @@ pub fn run_drm_backend(
             crtc: crtc_handle,
             current_drm_mode: drm_mode,
             output,
-            global,
+            global: Some(global),
             compositor,
             phys_size: (w as i32, h as i32).into(),
             last_scale: out_scale,
@@ -1075,14 +1076,17 @@ pub fn run_drm_backend(
         // Apply DPMS power state (global idle blanking or docked laptop clamshell internal panel off)
         if state.dpms_dirty {
             state.dpms_dirty = false;
-            let has_external = surfaces
-                .iter()
-                .any(|s| !VexelState::is_internal_output(&s.output.name()));
             for s in &mut surfaces {
-                let clamshell_off = state.lid_closed
-                    && has_external
-                    && VexelState::is_internal_output(&s.output.name());
-                let want_off = state.dpms_off || clamshell_off;
+                // The panel behind a closed lid: clients must not see it as a monitor.
+                let in_use = state.outputs.contains(&s.output);
+                if !in_use {
+                    if let Some(global) = s.global.take() {
+                        state.display_handle.remove_global::<VexelState>(global);
+                    }
+                } else if s.global.is_none() {
+                    s.global = Some(s.output.create_global::<VexelState>(&state.display_handle));
+                }
+                let want_off = state.dpms_off || !in_use;
                 if want_off != s.dpms_powered_off {
                     apply_connector_dpms(&drm, s.connector, want_off);
                     s.dpms_powered_off = want_off;
@@ -1141,9 +1145,9 @@ pub fn run_drm_backend(
                         // re-creates them on an output that is left) and takes it out
                         // of the layout.
                         state.remove_output(&removed.output);
-                        state
-                            .display_handle
-                            .remove_global::<VexelState>(removed.global);
+                        if let Some(global) = removed.global {
+                            state.display_handle.remove_global::<VexelState>(global);
+                        }
                         layout_changed = true;
                     } else {
                         idx += 1;
@@ -1389,7 +1393,7 @@ pub fn run_drm_backend(
                         crtc: crtc_handle,
                         current_drm_mode: drm_mode,
                         output,
-                        global,
+                        global: Some(global),
                         compositor,
                         phys_size: (w as i32, h as i32).into(),
                         last_scale: out_scale,
@@ -1417,31 +1421,9 @@ pub fn run_drm_backend(
             }
 
             if layout_changed {
-                if !state.apply_matching_output_profile() {
-                    state.relayout_outputs();
-                }
-                state.clamp_windows_to_outputs();
-                // Keep pointer inside valid output bounds after unplugging a display
-                if let Some(primary) = state.primary_output() {
-                    let any_contains = state.outputs.iter().any(|o| {
-                        state
-                            .space
-                            .output_geometry(o)
-                            .map(|g| g.to_f64().contains(state.pointer_location))
-                            .unwrap_or(false)
-                    });
-                    if !any_contains {
-                        let pgeo = state.output_geometry_or_default(Some(&primary));
-                        state.pointer_location = (
-                            pgeo.loc.x as f64 + pgeo.size.w as f64 * 0.5,
-                            pgeo.loc.y as f64 + pgeo.size.h as f64 * 0.5,
-                        )
-                            .into();
-                    }
-                }
-                // The surface under the pointer may be gone or have moved.
-                state.refresh_pointer_focus();
-                state.mark_dirty();
+                // With the lid closed the built-in panel is only used if it is the last one.
+                state.sync_lid_outputs();
+                state.outputs_changed();
             }
         }
 
@@ -1510,7 +1492,7 @@ pub fn run_drm_backend(
         let animating = state.prune_finished_animations();
 
         for s in &mut surfaces {
-            if s.dpms_powered_off {
+            if s.dpms_powered_off || !state.outputs.contains(&s.output) {
                 continue;
             }
             if s.waiting_vblank && s.last_queue.elapsed() < Duration::from_millis(250) {

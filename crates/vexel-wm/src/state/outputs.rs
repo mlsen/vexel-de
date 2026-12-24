@@ -116,7 +116,142 @@ pub(super) fn close_layout_gaps(rects: &mut [Rect]) {
     }
 }
 
+/// A monitor's place before a relayout and what is on it: windows and the pointer.
+pub(super) struct OnBoard {
+    output: Output,
+    loc: Point<i32, Logical>,
+    windows: Vec<Window>,
+    pointer: bool,
+}
+
 impl VexelState {
+    /// Takes the built-in panel out of the desktop while the lid is closed and another
+    /// monitor is there, and puts it back otherwise. Pointer, windows and panels would end
+    /// up on a dark screen else. Returns whether that changed `outputs`; the caller goes on
+    /// with [`Self::outputs_changed`].
+    pub fn sync_lid_outputs(&mut self) -> bool {
+        let internal = |o: &Output| Self::is_internal_output(&o.name());
+        if self.lid_closed && self.outputs.iter().any(|o| !internal(o)) {
+            let closed: Vec<(usize, Output)> = self
+                .outputs
+                .iter()
+                .cloned()
+                .enumerate()
+                .filter(|(_, o)| internal(o))
+                .collect();
+            if closed.is_empty() {
+                return false;
+            }
+            for (_, output) in &closed {
+                self.remove_output(output);
+            }
+            self.parked_outputs.extend(closed);
+            if std::mem::take(&mut self.blanked_behind_lid) {
+                self.dpms_off = false;
+            }
+        } else {
+            if self.parked_outputs.is_empty() {
+                return false;
+            }
+            for (idx, output) in std::mem::take(&mut self.parked_outputs) {
+                self.outputs.insert(idx.min(self.outputs.len()), output);
+            }
+            if self.lid_closed && !self.dpms_off {
+                self.dpms_off = true;
+                self.blanked_behind_lid = true;
+            }
+        }
+        self.dpms_dirty = true;
+        true
+    }
+
+    /// Monitors were added or removed: arranges those that are there now and brings windows
+    /// and pointer back onto them.
+    pub fn outputs_changed(&mut self) {
+        if !self.apply_matching_output_profile() {
+            self.relayout_outputs();
+        }
+        self.clamp_windows_to_outputs();
+        let on_an_output = self.outputs.iter().any(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|g| g.to_f64().contains(self.pointer_location))
+        });
+        if !on_an_output {
+            if let Some(primary) = self.primary_output() {
+                let geo = self.output_geometry_or_default(Some(&primary));
+                self.pointer_location = (
+                    geo.loc.x as f64 + geo.size.w as f64 * 0.5,
+                    geo.loc.y as f64 + geo.size.h as f64 * 0.5,
+                )
+                    .into();
+            }
+        }
+        // The surface under the pointer may be gone or have moved.
+        self.refresh_pointer_focus();
+        self.mark_dirty();
+    }
+
+    pub(super) fn outputs_with_contents(&self) -> Vec<OnBoard> {
+        let geometry = |o: &Output| self.space.output_geometry(o);
+        // Not `output_at`: what lies on no monitor (its one was removed) is on none here.
+        let output_at = |p: Point<f64, Logical>| {
+            self.outputs
+                .iter()
+                .position(|o| geometry(o).is_some_and(|g| g.to_f64().contains(p)))
+        };
+        let pointer_on = output_at(self.pointer_location);
+        let mut windows = vec![Vec::new(); self.outputs.len()];
+        for window in self.space.elements() {
+            if let Some(idx) = self.window_center(window).and_then(output_at) {
+                windows[idx].push(window.clone());
+            }
+        }
+        self.outputs
+            .iter()
+            .zip(windows)
+            .enumerate()
+            .filter_map(|(idx, (output, windows))| {
+                Some(OnBoard {
+                    output: output.clone(),
+                    loc: geometry(output)?.loc,
+                    windows,
+                    pointer: pointer_on == Some(idx),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn carry_contents_along(&mut self, before: Vec<OnBoard>) {
+        for OnBoard {
+            output,
+            loc,
+            windows,
+            pointer,
+        } in before
+        {
+            let by = match self.space.output_geometry(&output) {
+                Some(geo) if geo.loc != loc => geo.loc - loc,
+                _ => continue,
+            };
+            if pointer {
+                self.pointer_location += by.to_f64();
+            }
+            for window in windows {
+                if let Some(at) = self.space.element_location(&window) {
+                    self.relocate_window(&window, at + by);
+                }
+                if let Some(meta) =
+                    Self::window_key(&window).and_then(|k| self.window_meta.get_mut(&k))
+                {
+                    if let Some((_, target, _)) = &mut meta.pending_location {
+                        *target += by;
+                    }
+                }
+            }
+        }
+    }
+
     /// The user is arranging the monitors: from now on every connected one has the position
     /// it is at, not only the one being moved. Otherwise the others would line up anew
     /// around it.

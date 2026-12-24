@@ -381,6 +381,11 @@ pub struct VexelState {
     pub dpms_off: bool,
     pub dpms_dirty: bool,
     pub lid_closed: bool,
+    /// The built-in panel while the lid is closed and another monitor is in use, with its
+    /// place in `outputs`: it is not part of the desktop then (see `sync_lid_outputs`).
+    pub parked_outputs: Vec<(usize, Output)>,
+    /// `dpms_off` was set because the last monitor in use went away behind a closed lid.
+    pub blanked_behind_lid: bool,
 
     /// Active virtual desktop (1..=desktop_count)
     pub active_desktop: u8,
@@ -712,6 +717,8 @@ impl VexelState {
             dpms_off: false,
             dpms_dirty: false,
             lid_closed: false,
+            parked_outputs: Vec::new(),
+            blanked_behind_lid: false,
             active_desktop: 1,
             desktop_count,
             snap_split_ratio: HashMap::new(),
@@ -897,21 +904,32 @@ impl VexelState {
     /// The output `window` is on or, while a snap or restore still waits for the client to
     /// take its new size, the one it is about to be on.
     pub fn destination_output(&self, window: &Window) -> Option<Output> {
+        match self.window_center(window) {
+            Some(center) => self.output_at(center),
+            None => self.primary_output(),
+        }
+    }
+
+    /// The middle of `window` where it is, or where it is about to be (see
+    /// [`Self::destination_output`]).
+    pub(super) fn window_center(&self, window: &Window) -> Option<Point<f64, Logical>> {
         let pending = Self::window_key(window)
             .and_then(|k| self.window_meta.get(&k))
             .and_then(|m| m.pending_location);
-        let Some((_, loc, _)) = pending else {
-            return self.output_for_window(window);
+        let (loc, size) = match pending {
+            Some((_, loc, _)) => (
+                loc,
+                window
+                    .toplevel()
+                    .and_then(|t| t.with_pending_state(|s| s.size))
+                    .unwrap_or_else(|| window.geometry().size),
+            ),
+            None => (self.space.element_location(window)?, window.geometry().size),
         };
-        let size = window
-            .toplevel()
-            .and_then(|t| t.with_pending_state(|s| s.size))
-            .unwrap_or_else(|| window.geometry().size);
-        let center = Point::from((
+        Some(Point::from((
             loc.x as f64 + (size.w.max(1) as f64) * 0.5,
             loc.y as f64 + (size.h.max(1) as f64) * 0.5,
-        ));
-        self.output_at(center)
+        )))
     }
 
     pub fn output_geometry_or_default(&self, output: Option<&Output>) -> Rectangle<i32, Logical> {
@@ -985,6 +1003,7 @@ impl VexelState {
 
         self.space.unmap_output(output);
         self.outputs.retain(|o| o != output);
+        self.parked_outputs.retain(|(_, o)| o != output);
         self.output_damage_gen.remove(&name);
         if self.snap_preview.as_ref().is_some_and(|(o, _)| *o == name) {
             self.snap_preview = None;
@@ -1086,7 +1105,9 @@ impl VexelState {
     /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`. The coordinates
     /// say how the monitors stand to each other: where a scale or mode change since then
     /// left a gap or an overlap, the neighbours move up (see [`outputs::close_layout_gaps`]).
+    /// Windows and pointer go along with the monitor they are on.
     pub fn relayout_outputs(&mut self) {
+        let on_board = self.outputs_with_contents();
         if let Some(primary_idx) = self.outputs.iter().position(|o| {
             self.config
                 .outputs
@@ -1150,6 +1171,7 @@ impl VexelState {
                 layer.layer_surface().send_pending_configure();
             }
         }
+        self.carry_contents_along(on_board);
     }
 
     /// Applies a new fractional scale to all outputs, Wayland client surfaces, and layer-shell panels.
@@ -1840,64 +1862,20 @@ impl VexelState {
 
     /// Handles laptop lid open/close:
     /// - Single display (undocked): lock screen and power off panel via DPMS.
-    /// - Multi-display (docked clamshell): keep session active on external displays,
-    ///   DPMS-off internal `eDP-*` panel, and rescue pointer/windows onto external display.
+    /// - Multi-display (docked clamshell): keep session active on external displays and take
+    ///   the internal `eDP-*` panel out of the desktop until the lid is opened again.
     pub fn handle_lid_switch(&mut self, closed: bool) {
         self.lid_closed = closed;
         self.dpms_dirty = true;
         if closed {
-            let external = self
+            if self.sync_lid_outputs() {
+                info!("laptop lid closed while docked — entering clamshell mode");
+                self.outputs_changed();
+            } else if self
                 .outputs
                 .iter()
-                .find(|o| !Self::is_internal_output(&o.name()))
-                .cloned();
-            if let Some(ext_out) = external {
-                info!(external = %ext_out.name(), "laptop lid closed while docked — entering clamshell mode");
-                if let Some(ext_geo) = self.space.output_geometry(&ext_out) {
-                    let on_internal = self
-                        .output_at(self.pointer_location)
-                        .map(|o| Self::is_internal_output(&o.name()))
-                        .unwrap_or(false);
-                    if on_internal {
-                        self.pointer_location = (
-                            ext_geo.loc.x as f64 + ext_geo.size.w as f64 * 0.5,
-                            ext_geo.loc.y as f64 + ext_geo.size.h as f64 * 0.5,
-                        )
-                            .into();
-                    }
-                    // Rescue windows currently sitting on the closed internal panel
-                    let stranded: Vec<Window> = self
-                        .space
-                        .elements()
-                        .filter(|w| {
-                            self.output_for_window(w)
-                                .map(|o| Self::is_internal_output(&o.name()))
-                                .unwrap_or(false)
-                        })
-                        .cloned()
-                        .collect();
-                    for win in stranded {
-                        let wgeo = win.geometry();
-                        let nx = ext_geo.loc.x + ((ext_geo.size.w - wgeo.size.w) / 2).max(0);
-                        let ny = ext_geo.loc.y + ((ext_geo.size.h - wgeo.size.h) / 2).max(24);
-                        if self.window_is_snapped(&win) {
-                            self.relocate_window(&win, (nx, ny).into());
-                            continue;
-                        }
-                        // Floating: the external display may be the smaller one.
-                        let fitted = self.fit_floating_window(
-                            &win,
-                            Some(&ext_out),
-                            Rectangle::new((nx, ny).into(), wgeo.size),
-                            Placement::Reachable,
-                        );
-                        if fitted.size != wgeo.size {
-                            Self::request_floating_size(&win, fitted.size);
-                        }
-                        self.relocate_window(&win, fitted.loc);
-                    }
-                }
-            } else {
+                .all(|o| Self::is_internal_output(&o.name()))
+            {
                 info!("laptop lid closed (single display) — locking session and blanking display");
                 if !self.is_screen_locked() && !self.is_greeter_mode() {
                     self.spawn_command("vexel-lock");
@@ -1908,6 +1886,9 @@ impl VexelState {
             info!("laptop lid opened — waking display(s)");
             self.dpms_off = false;
             self.last_user_activity = Instant::now();
+            if self.sync_lid_outputs() {
+                self.outputs_changed();
+            }
         }
         self.mark_dirty();
     }
@@ -4677,6 +4658,85 @@ mod tests {
             state.smart_keyboard_snap(&window, SnapZone::Left);
             assert_eq!(destination(&state, &window), half(&state, name, right));
         }
+    }
+
+    #[test]
+    fn the_closed_laptop_panel_is_not_part_of_the_desktop() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        // The panel comes first and is the primary monitor, the smaller external one second.
+        let first = state.primary_output().unwrap();
+        state.remove_output(&first);
+        let panel = add_output(&mut state, "eDP-1", (2560, 1440));
+        let external = add_output(&mut state, "DP-1", (1920, 1080));
+        let geometry = |state: &VexelState, o: &Output| state.space.output_geometry(o).unwrap();
+
+        let (_, maximized) = client.toplevel(&mut display, &mut state);
+        let (_, fullscreen) = client.toplevel(&mut display, &mut state);
+        let (_, floating) = client.toplevel(&mut display, &mut state);
+        let (_, elsewhere) = client.toplevel(&mut display, &mut state);
+        state.snap_window(&maximized, SnapZone::Maximize);
+        state.set_window_fullscreen(&fullscreen, Some(&panel), true);
+        state.relocate_window(&floating, (900, 1200).into());
+        state.relocate_window(&elsewhere, (2560 + 300, 200).into());
+        state.pointer_location = (100.0, 1300.0).into();
+
+        state.handle_lid_switch(true);
+        assert_eq!(state.outputs, vec![external.clone()]);
+        assert!(!state.dpms_off, "the external monitor stays on");
+        let area = geometry(&state, &external);
+        assert_eq!(meta_of(&state, &maximized).snap, Some(SnapZone::Maximize));
+        assert_eq!(destination(&state, &maximized), area);
+        assert!(state.window_is_fullscreen(&fullscreen));
+        assert_eq!(destination(&state, &fullscreen), area);
+        assert!(area.contains(state.space.element_location(&floating).unwrap()));
+        // A window on the external monitor stays where it was on it.
+        assert_eq!(
+            state.space.element_location(&elsewhere).unwrap() - area.loc,
+            Point::from((300, 200))
+        );
+        assert!(area.to_f64().contains(state.pointer_location));
+        // Neither the pointer nor a window gets onto the dark panel.
+        state.move_window_to_monitor(&maximized, 1);
+        assert_eq!(destination(&state, &maximized), area);
+
+        state.handle_lid_switch(false);
+        assert_eq!(state.outputs, vec![panel.clone(), external.clone()]);
+        assert_eq!(geometry(&state, &panel).loc, Point::from((0, 0)));
+        assert_eq!(geometry(&state, &external).loc, Point::from((2560, 0)));
+        assert_eq!(
+            state.space.element_location(&elsewhere),
+            Some((2560 + 300, 200).into())
+        );
+    }
+
+    #[test]
+    fn a_closed_laptop_gets_its_panel_back_when_the_monitor_is_unplugged() {
+        let (_ev, _display, mut state) = make_test_state();
+        let first = state.primary_output().unwrap();
+        state.remove_output(&first);
+        let panel = add_output(&mut state, "eDP-1", (2560, 1440));
+        let external = add_output(&mut state, "DP-1", (1920, 1080));
+        state.handle_lid_switch(true);
+
+        // Unplugged (or only off for a moment): the panel is all there is, but stays dark.
+        state.remove_output(&external);
+        assert!(state.sync_lid_outputs());
+        state.outputs_changed();
+        assert_eq!(state.outputs, vec![panel.clone()]);
+        assert!(state.dpms_off);
+
+        // And back.
+        state.outputs.push(external.clone());
+        assert!(state.sync_lid_outputs());
+        state.outputs_changed();
+        assert_eq!(state.outputs, vec![external.clone()]);
+        assert!(!state.dpms_off);
+
+        // The panel itself reports as disconnected with the lid closed: gone for good.
+        state.remove_output(&panel);
+        state.handle_lid_switch(false);
+        assert_eq!(state.outputs, vec![external]);
     }
 
     #[test]

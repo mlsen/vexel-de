@@ -609,6 +609,8 @@ impl WlrLayerShellHandler for VexelState {
         let target_output = output
             .as_ref()
             .and_then(Output::from_resource)
+            // The client may not know yet that this monitor is gone.
+            .filter(|o| self.outputs.contains(o))
             .or_else(|| self.active_output());
 
         let Some(output) = target_output else {
@@ -896,6 +898,7 @@ impl XdgShellHandler for VexelState {
             let target_out = output
                 .as_ref()
                 .and_then(smithay::output::Output::from_resource)
+                .filter(|o| self.outputs.contains(o))
                 .or_else(|| self.output_for_window(&window));
             self.set_window_fullscreen(&window, target_out.as_ref(), true);
         }
