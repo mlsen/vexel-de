@@ -1,5 +1,6 @@
 mod daemons;
 mod ipc;
+mod night_light_memory;
 mod outputs;
 pub(crate) mod placement;
 pub(crate) mod session;
@@ -564,8 +565,6 @@ impl VexelState {
         SecurityContextState::new::<Self, _>(&dh, client_is_trusted);
         register_extra_protocols(&dh);
         let desktop_count = config.desktops.clamp(1, 9);
-        let night_light_enabled = config.night_light_enabled;
-        let night_light_temp_k = config.night_light_temp_k.clamp(2500, 6500);
         let vrr_mode = config.vrr;
 
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
@@ -662,6 +661,11 @@ impl VexelState {
         } else {
             vexel_protocol::output_profiles::LearnedOutputProfiles::default_path()
         };
+        let (night_light_enabled, night_light_temp_k) = learned_profiles_path
+            .as_deref()
+            .and_then(|p| night_light_memory::load(p, &config))
+            .unwrap_or_else(|| night_light_memory::configured(&config));
+
         Self {
             start_time: Instant::now(),
             display_handle: dh,

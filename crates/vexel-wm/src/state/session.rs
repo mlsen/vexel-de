@@ -704,6 +704,7 @@ impl VexelState {
             self.night_light_temp_k = k.clamp(2500, 6500);
         }
         self.night_light_dirty = true;
+        self.remember_night_light();
         self.notify_shell("nightlight_changed");
         self.mark_dirty();
         self.night_light_info()
@@ -757,6 +758,8 @@ impl VexelState {
         let prev_wallpaper = self.config.wallpaper.clone();
         let prev_output_scales = self.config.output_scales.clone();
         let prev_input = self.config.input.clone();
+        let prev_night_light = super::night_light_memory::configured(&self.config);
+        let prev_vrr = self.config.vrr;
         let (overall_scale_edited, relearn_layout);
 
         {
@@ -811,11 +814,17 @@ impl VexelState {
         }
 
         self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
-        self.night_light_enabled = self.config.night_light_enabled;
-        self.night_light_temp_k = self.config.night_light_temp_k.clamp(2500, 6500);
-        self.night_light_dirty = true;
-        self.vrr_mode = self.config.vrr;
-        self.vrr_dirty = true;
+        // Both can be switched without the file: only what was changed in it takes effect.
+        let night_light = super::night_light_memory::configured(&self.config);
+        if night_light != prev_night_light {
+            (self.night_light_enabled, self.night_light_temp_k) = night_light;
+            self.night_light_dirty = true;
+            self.remember_night_light();
+        }
+        if self.config.vrr != prev_vrr {
+            self.vrr_mode = self.config.vrr;
+            self.vrr_dirty = true;
+        }
         let loc_spec = self.config.locale.as_deref().unwrap_or("auto");
         vexel_i18n::set_locale(loc_spec);
         if self.config.input != prev_input {
