@@ -454,19 +454,13 @@ impl StoreWorker {
                             let count = list.len();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
-                                Ok(()) => {
+                                Ok(trouble) => {
                                     notify_shell_apps_changed();
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: true,
-                                            message: vexel_i18n::tf(
-                                                "store.status.install_ok",
-                                                &[("pkg", &attr)],
-                                            ),
-                                        },
+                                    let done = vexel_i18n::tf(
+                                        "store.status.install_ok",
+                                        &[("pkg", &attr)],
                                     );
+                                    send_evt(&evt_tx, &wake_tx, finished_change(done, trouble));
                                 }
                                 Err(err) => {
                                     send_evt(
@@ -495,19 +489,11 @@ impl StoreWorker {
                             let count = list.len();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
-                                Ok(()) => {
+                                Ok(trouble) => {
                                     notify_shell_apps_changed();
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: true,
-                                            message: vexel_i18n::tf(
-                                                "store.status.remove_ok",
-                                                &[("pkg", &attr)],
-                                            ),
-                                        },
-                                    );
+                                    let done =
+                                        vexel_i18n::tf("store.status.remove_ok", &[("pkg", &attr)]);
+                                    send_evt(&evt_tx, &wake_tx, finished_change(done, trouble));
                                 }
                                 Err(err) => {
                                     send_evt(
@@ -1394,25 +1380,75 @@ fn is_known_unfree_attr(attr: &str) -> bool {
     )
 }
 
+/// What went wrong although the new system is in place, for the end of a status message.
+type SwitchTrouble = String;
+
+/// Runs [`MANAGED_APPLY_SCRIPT`](vexel_protocol::MANAGED_APPLY_SCRIPT) in `cmd`.
+fn run_managed_apply(
+    cmd: Command,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<Option<SwitchTrouble>, String> {
+    let (tx, rx) = mpsc::channel();
+    let forward = evt_tx.clone();
+    let log = thread::spawn(move || {
+        let mut log = String::new();
+        for ev in rx {
+            if let WorkerEvent::TaskLog(line) = &ev {
+                log.push_str(line);
+                log.push('\n');
+            }
+            let _ = forward.send(ev);
+        }
+        log
+    });
+    let res = run_cmd_streaming_both(cmd, &tx);
+    drop(tx);
+    let log = log.join().unwrap_or_default();
+    res?;
+    Ok(
+        vexel_protocol::switched_with_errors(&log).map(|units| match units {
+            Some(units) => vexel_i18n::tf("store.status.units_failed", &[("units", &units)]),
+            None => vexel_i18n::t("store.status.switch_errors"),
+        }),
+    )
+}
+
+/// The end of a change that worked. With `trouble` it is shown until it is dismissed.
+fn finished_change(done: String, trouble: Option<SwitchTrouble>) -> WorkerEvent {
+    match trouble {
+        Some(trouble) => WorkerEvent::TaskFinished {
+            ok: false,
+            message: format!("{done}, {trouble}"),
+        },
+        None => WorkerEvent::TaskFinished {
+            ok: true,
+            message: done,
+        },
+    }
+}
+
 /// Re-read the live `vexel-managed.nix`, apply `edit` to it and install it with a rebuild.
 /// Reading at apply time keeps concurrent changes from VEXEL Settings intact; the root
 /// script refuses to write if the file changed between this read and the write.
 fn update_managed_nix_streaming(
     edit: impl FnOnce(&mut vexel_protocol::VexelManagedConfig) -> Result<(), String>,
     evt_tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+) -> Result<Option<SwitchTrouble>, String> {
     let (current_raw, mut cfg) = vexel_protocol::read_managed_nix_for_edit()?;
     edit(&mut cfg)?;
     let staged = vexel_protocol::StagedManagedApply::new(&cfg, current_raw.as_deref())?;
     let args = staged.script_args(true);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match privileged_sh_cmd(vexel_protocol::MANAGED_APPLY_SCRIPT, &arg_refs) {
-        Ok(cmd) => run_cmd_streaming_both(cmd, evt_tx),
+        Ok(cmd) => run_managed_apply(cmd, evt_tx),
         Err(e) => Err(e),
     }
 }
 
-fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+fn run_nix_profile_add(
+    attr: &str,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<Option<SwitchTrouble>, String> {
     if vexel_protocol::is_vexel_os_managed_available() {
         let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
             "Declarative VEXEL OS mode: adding '{attr}' to /etc/nixos/vexel-managed.nix…"
@@ -1441,12 +1477,12 @@ fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), S
         vec!["profile", "install", &flake_ref]
     };
     match run_nix_nixpkgs_with_repair(&add_args, allow_unfree, evt_tx) {
-        Ok(()) => Ok(()),
         Err(err) if is_unknown_subcommand_err(&err) => {
             run_nix_nixpkgs_with_repair(&install_args, allow_unfree, evt_tx)
         }
-        Err(err) => Err(err),
+        res => res,
     }
+    .map(|()| None)
 }
 
 /// Removes a package from the user's Nix profile (or declaratively from `/etc/nixos/vexel-managed.nix` on VEXEL OS).
@@ -1454,7 +1490,10 @@ fn run_nix_profile_remove(
     element_key: &str,
     attr: &str,
     evt_tx: &Sender<WorkerEvent>,
-) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
+) -> (
+    Result<Option<SwitchTrouble>, String>,
+    Vec<InstalledProfilePkg>,
+) {
     if element_key.starts_with("managed:")
         || (vexel_protocol::is_vexel_os_managed_available()
             && vexel_protocol::VexelManagedConfig::load_default().has_package(attr))
@@ -1497,7 +1536,7 @@ fn run_nix_profile_remove(
             "Package '{attr}' is still present in nix profile after removal attempt"
         ));
     }
-    (res, list)
+    (res.map(|()| None), list)
 }
 
 fn is_unfree_err(err: &str) -> bool {
@@ -2881,6 +2920,35 @@ mod tests {
             Err("error: no network".into())
         });
         assert_eq!((res.is_err(), tries), (true, 1));
+    }
+
+    #[test]
+    fn a_service_that_did_not_start_is_named_after_an_installation() {
+        let run = |script: &str| {
+            let (tx, rx) = mpsc::channel();
+            let mut sh = Command::new("sh");
+            sh.args(["-euc", script]);
+            let trouble = run_managed_apply(sh, &tx);
+            (trouble, rx.try_iter().count())
+        };
+        let marker = "echo '==> switched to the new system, but activating it reported errors' >&2";
+
+        let units = "echo 'warning: the following units failed: foo.service' >&2";
+        let (trouble, lines) = run(&format!("echo building; {units}; {marker}"));
+        assert_eq!(lines, 3, "all output is still shown");
+        let end = finished_change("ripgrep installed".into(), trouble.unwrap());
+        let WorkerEvent::TaskFinished { ok, message } = end else {
+            unreachable!()
+        };
+        assert!(!ok, "the message must stay");
+        assert!(message.starts_with("ripgrep installed"), "{message}");
+        assert!(message.contains("foo.service"), "{message}");
+
+        assert!(matches!(run(marker).0, Ok(Some(_))));
+        assert_eq!(run("echo building").0, Ok(None));
+        assert!(run("echo 'error: boom' >&2; exit 1").0.is_err());
+        let end = finished_change("ripgrep installed".into(), None);
+        assert!(matches!(end, WorkerEvent::TaskFinished { ok: true, .. }));
     }
 
     #[test]

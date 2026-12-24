@@ -1008,9 +1008,13 @@ fn managed_apply_failure(log: &str, log_path: Option<&Path>) -> ManagedApplyFail
     }
 }
 
-/// The status text for a system that was switched while its activation reported errors: names
-/// the units that did not start, as far as the output does, and where the output was saved.
-fn switched_with_errors_text(log: &str, log_path: Option<&Path>) -> String {
+/// `None` if [`MANAGED_APPLY_SCRIPT`], which printed `log`, did all it should. Otherwise the new
+/// system is in place, but activating it reported errors: the units that did not start, as far
+/// as the output names them.
+pub fn switched_with_errors(log: &str) -> Option<Option<String>> {
+    if !log.contains(SWITCHED_WITH_ERRORS_MARKER) {
+        return None;
+    }
     let units = log
         .lines()
         .map(clean_log_line)
@@ -1019,8 +1023,14 @@ fn switched_with_errors_text(log: &str, log_path: Option<&Path>) -> String {
                 .map(|(_, units)| units.trim().to_string())
         })
         .find(|units| !units.is_empty());
+    Some(units)
+}
+
+/// The status text for a system that was switched while its activation reported errors: names
+/// the `units` that did not start and where the output was saved.
+fn switched_with_errors_text(units: Option<&str>, log: &str, log_path: Option<&Path>) -> String {
     let mut text = match units {
-        Some(units) => vexel_i18n::tf("sys.managed.applied_units_failed", &[("units", &units)]),
+        Some(units) => vexel_i18n::tf("sys.managed.applied_units_failed", &[("units", units)]),
         None => vexel_i18n::t("sys.managed.applied_with_errors"),
     };
     if let Some(path) = log_path.filter(|p| save_rebuild_log(p, log).is_ok()) {
@@ -1073,18 +1083,16 @@ pub fn apply_managed_nix_detailed(
     drop(staged);
 
     match out {
-        Ok((status, log)) if status.success() && log.contains(SWITCHED_WITH_ERRORS_MARKER) => Ok((
-            switched_with_errors_text(&log, rebuild_log_path().as_deref()),
-            merged,
-        )),
-        Ok((status, _)) if status.success() => Ok((
-            vexel_i18n::t(if rebuild {
-                "sys.managed.applied"
-            } else {
-                "sys.managed.saved"
-            }),
-            merged,
-        )),
+        Ok((status, log)) if status.success() => {
+            let text = match switched_with_errors(&log) {
+                Some(units) => {
+                    switched_with_errors_text(units.as_deref(), &log, rebuild_log_path().as_deref())
+                }
+                None if rebuild => vexel_i18n::t("sys.managed.applied"),
+                None => vexel_i18n::t("sys.managed.saved"),
+            };
+            Ok((text, merged))
+        }
         // The script's own refusal: the file is no longer what the edit was based on.
         Ok((status, _)) if status.code() == Some(MANAGED_APPLY_STALE) => Err(vexel_i18n::tf(
             "sys.managed.changed_meanwhile",
@@ -1273,15 +1281,17 @@ mod tests {
         );
         assert_eq!((code, file.as_str()), (0, "new\n"), "{log}");
         assert!(!log.contains("was restored"), "{log}");
-        assert!(log.contains(SWITCHED_WITH_ERRORS_MARKER), "{log}");
-        assert!(switched_with_errors_text(&log, None).contains("foo.service"));
+        let units = switched_with_errors(&log).expect("the marker");
+        assert_eq!(units.as_deref(), Some("foo.service"), "{log}");
+        assert!(switched_with_errors_text(units.as_deref(), &log, None).contains("foo.service"));
         assert_eq!(
-            switched_with_errors_text("bootloader trouble", None),
+            switched_with_errors_text(None, "bootloader trouble", None),
             vexel_i18n::t("sys.managed.applied_with_errors")
         );
 
-        let (code, _, file) = run_apply_script("ok", "ln -sfn \"$NEXT\" \"$PROFILE\"");
+        let (code, log, file) = run_apply_script("ok", "ln -sfn \"$NEXT\" \"$PROFILE\"");
         assert_eq!((code, file.as_str()), (0, "new\n"));
+        assert_eq!(switched_with_errors(&log), None);
     }
 
     #[test]
