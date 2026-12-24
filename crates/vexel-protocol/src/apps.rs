@@ -785,7 +785,11 @@ trim-trailing-whitespace {}\n",
                 "HOME / XDG_CONFIG_HOME not set".into(),
             ));
         };
-        atomic_write(&path, &self.to_kdl_string())
+        self.save_to_file(path)
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        atomic_write(path.as_ref(), &self.to_kdl_string())
     }
 }
 

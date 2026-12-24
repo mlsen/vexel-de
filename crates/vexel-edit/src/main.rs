@@ -1,5 +1,6 @@
 mod editor;
 mod project_search;
+mod settings;
 mod syntax;
 mod ui;
 
@@ -52,6 +53,7 @@ use crate::editor::{
     read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, Nav, ProjectTree,
     SaveConflict, SearchResult, VimMode,
 };
+use crate::settings::SettingsFile;
 use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
 
 /// Listed at once, on the way to opening the sidebar.
@@ -97,6 +99,7 @@ struct EditApp {
 
     theme: Theme,
     app_cfg: EditAppConfig,
+    settings_file: SettingsFile,
     settings_modal: SettingsModalState,
     font_pt: f32,
     tabs: Vec<EditorBuffer>,
@@ -195,19 +198,36 @@ impl EditApp {
         buf.set_cua(cua);
     }
 
-    fn apply_app_cfg(&mut self, save: bool) {
-        self.font_pt = self.app_cfg.font_size.clamp(8.0, 26.0);
-        self.cua_mode = self.app_cfg.cua_mode;
-        let cfg = self.app_cfg.clone();
+    /// Puts `self.app_cfg` into effect.
+    fn apply_app_cfg(&mut self) {
         for tab in &mut self.tabs {
-            Self::apply_cfg_to_buffer(tab, &cfg, self.cua_mode);
-        }
-        if save {
-            if let Err(err) = self.app_cfg.save() {
-                warn!(error = %err, "failed to save edit.kdl");
-            }
+            Self::apply_cfg_to_buffer(tab, &self.app_cfg, self.cua_mode);
         }
         self.dirty = true;
+    }
+
+    /// The user changed `self.app_cfg` in the settings.
+    fn app_cfg_changed(&mut self) {
+        self.apply_app_cfg();
+        if let Err(err) = self.settings_file.save(&self.app_cfg) {
+            warn!(error = %err, "failed to save edit.kdl");
+        }
+    }
+
+    /// Takes over what another window changed in the settings. What this window changed for
+    /// itself (Ctrl and plus, the button in the status line) stays.
+    fn reload_app_cfg(&mut self) {
+        let Some(new) = self.settings_file.refresh(&self.app_cfg) else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.app_cfg, new);
+        if self.font_pt == old.font_size {
+            self.font_pt = self.app_cfg.font_size;
+        }
+        if self.cua_mode == old.cua_mode {
+            self.cua_mode = self.app_cfg.cua_mode;
+        }
+        self.apply_app_cfg();
     }
 
     fn build_settings_rows(app_cfg: &EditAppConfig) -> Vec<SettingRow> {
@@ -275,6 +295,8 @@ impl EditApp {
     }
 
     fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        // The file is written whole: first take over what changed in it meanwhile.
+        self.reload_app_cfg();
         match action {
             SettingsModalHit::Close => {
                 self.settings_modal.close();
@@ -282,30 +304,34 @@ impl EditApp {
             }
             SettingsModalHit::Reset => {
                 self.app_cfg = EditAppConfig::default();
-                self.apply_app_cfg(true);
+                self.font_pt = self.app_cfg.font_size;
+                self.cua_mode = self.app_cfg.cua_mode;
+                self.app_cfg_changed();
             }
             SettingsModalHit::Step(1, dir) => {
                 let next = (self.app_cfg.font_size + (dir as f32) * 0.5).clamp(8.0, 26.0);
                 self.app_cfg.font_size = (next * 2.0).round() / 2.0;
-                self.apply_app_cfg(true);
+                self.font_pt = self.app_cfg.font_size;
+                self.app_cfg_changed();
             }
             SettingsModalHit::Choice(2, val) => {
                 if let Ok(tw) = val.parse::<usize>() {
                     self.app_cfg.tab_width = tw.clamp(1, 8);
-                    self.apply_app_cfg(true);
+                    self.app_cfg_changed();
                 }
             }
             SettingsModalHit::Choice(3, val) => {
                 self.app_cfg.cua_mode = val == "cua";
-                self.apply_app_cfg(true);
+                self.cua_mode = self.app_cfg.cua_mode;
+                self.app_cfg_changed();
             }
             SettingsModalHit::Toggle(4) => {
                 self.app_cfg.show_numbers = !self.app_cfg.show_numbers;
-                self.apply_app_cfg(true);
+                self.app_cfg_changed();
             }
             SettingsModalHit::Toggle(5) => {
                 self.app_cfg.relative_numbers = !self.app_cfg.relative_numbers;
-                self.apply_app_cfg(true);
+                self.app_cfg_changed();
             }
             SettingsModalHit::Toggle(6) => {
                 self.app_cfg.sidebar_open = !self.app_cfg.sidebar_open;
@@ -313,11 +339,11 @@ impl EditApp {
                 if self.sidebar_open {
                     self.refresh_project_entries();
                 }
-                self.apply_app_cfg(true);
+                self.app_cfg_changed();
             }
             SettingsModalHit::Toggle(7) => {
                 self.app_cfg.trim_trailing_whitespace = !self.app_cfg.trim_trailing_whitespace;
-                self.apply_app_cfg(true);
+                self.app_cfg_changed();
             }
             _ => {}
         }
@@ -680,6 +706,7 @@ impl EditApp {
 
         // 0b. App Settings Modal (`Ctrl+,` toggles, `Esc` closes)
         if ctrl && !alt && !shift && sym == Keysym::comma {
+            self.reload_app_cfg();
             self.settings_modal.toggle();
             self.dirty = true;
             return false;
@@ -1570,6 +1597,8 @@ impl KeyboardHandler for EditApp {
     ) {
         // Back from another window: that is when other programs had their chance.
         self.check_disk_changes();
+        // Perhaps from another editor window with its settings open.
+        self.reload_app_cfg();
     }
     fn leave(
         &mut self,
@@ -2097,7 +2126,7 @@ fn main() {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let app_cfg = EditAppConfig::load();
+    let (settings_file, app_cfg) = SettingsFile::load();
     for tab in &mut tabs {
         EditApp::apply_cfg_to_buffer(tab, &app_cfg, app_cfg.cua_mode);
     }
@@ -2136,6 +2165,7 @@ fn main() {
         cmd_input: TextInput::new(),
         cua_mode: app_cfg.cua_mode,
         app_cfg,
+        settings_file,
         settings_modal: SettingsModalState::new(),
         pending_close: None,
         pending_save: None,
