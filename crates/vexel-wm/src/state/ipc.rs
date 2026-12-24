@@ -1,5 +1,19 @@
 use super::*;
 
+/// Of `windows`, the one shown on `output` that comes first in `mru`. A visible window that
+/// never had the focus counts only when there is no other.
+fn last_used_window(
+    windows: Vec<WindowInfo>,
+    mru: &[u64],
+    active_desktop: u8,
+    output: &str,
+) -> Option<WindowInfo> {
+    windows
+        .into_iter()
+        .filter(|w| w.output == output && !w.minimized && (w.sticky || w.desktop == active_desktop))
+        .min_by_key(|w| mru.iter().position(|&id| id == w.id).unwrap_or(usize::MAX))
+}
+
 impl VexelState {
     pub fn list_window_infos(&self) -> Vec<WindowInfo> {
         let focused = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
@@ -48,6 +62,16 @@ impl VexelState {
 
         list.sort_by_key(|w| w.id);
         list
+    }
+
+    /// The visible window on `output` that was used last.
+    fn last_used_window_on_output(&self, output: &str) -> Option<WindowInfo> {
+        last_used_window(
+            self.list_window_infos(),
+            &self.window_mru,
+            self.active_desktop,
+            output,
+        )
     }
 
     pub fn list_layer_surface_infos(&self) -> Vec<LayerSurfaceInfo> {
@@ -405,10 +429,19 @@ impl VexelState {
                 // The output under the pointer. A layer surface without an output is mapped
                 // there too, so vexel-shot's overlay shows the monitor it covers (it used to
                 // get whichever output rendered first).
-                self.pending_screenshot_output = self.active_output().map(|o| o.name());
+                // The reply names it, and the window in use there: once the overlay is up it
+                // has the keyboard and no window counts as focused any more.
+                let output = self.active_output().map(|o| o.name());
+                let window = output
+                    .as_deref()
+                    .and_then(|name| self.last_used_window_on_output(name));
+                self.pending_screenshot_output = output.clone();
                 self.pending_screenshot = Some(PathBuf::from(&path));
                 self.mark_dirty();
-                IpcResponse::ok(req.id, json!({ "queued": path }))
+                IpcResponse::ok(
+                    req.id,
+                    json!({ "queued": path, "output": output, "window": window }),
+                )
             }
             IpcMethod::CaptureWindowThumbnail { id, path } => {
                 self.pending_window_thumb = Some((id, PathBuf::from(&path)));
@@ -509,6 +542,96 @@ impl VexelState {
                 ),
                 Err(msg) => IpcResponse::err(req.id, -32000, msg),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::make_test_state;
+    use super::*;
+    use smithay::output::{Mode as OutputMode, PhysicalProperties, Subpixel};
+
+    fn window(id: u64, output: &str, desktop: u8) -> WindowInfo {
+        WindowInfo {
+            id,
+            app_id: String::new(),
+            title: String::new(),
+            output: output.into(),
+            desktop,
+            focused: false,
+            minimized: false,
+            sticky: false,
+            snap: None,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    #[test]
+    fn the_last_used_window_is_looked_for_on_the_wanted_output_only() {
+        let pick = |windows: Vec<WindowInfo>, mru: &[u64], output: &str| {
+            last_used_window(windows, mru, 1, output).map(|w| w.id)
+        };
+        let windows = || {
+            vec![
+                window(1, "DP-1", 1),
+                window(2, "DP-1", 1),
+                window(3, "HDMI-A-1", 1),
+                window(4, "DP-1", 2),
+            ]
+        };
+        assert_eq!(pick(windows(), &[4, 3, 2, 1], "DP-1"), Some(2));
+        assert_eq!(pick(windows(), &[4, 1, 2, 3], "DP-1"), Some(1));
+        assert_eq!(pick(windows(), &[1, 2, 4], "HDMI-A-1"), Some(3));
+        assert_eq!(pick(windows(), &[1, 2, 3, 4], "eDP-1"), None);
+
+        let mut hidden = windows();
+        hidden[1].minimized = true;
+        hidden[3].sticky = true;
+        assert_eq!(pick(hidden.clone(), &[2, 4, 1], "DP-1"), Some(4));
+        hidden[3].sticky = false;
+        assert_eq!(pick(hidden, &[2, 4, 1], "DP-1"), Some(1));
+    }
+
+    #[test]
+    fn a_screenshot_reply_names_the_output_it_is_taken_from() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        let second = Output::new(
+            "TEST-2".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VEXEL".into(),
+                model: "Test".into(),
+            },
+        );
+        second.change_current_state(
+            Some(OutputMode {
+                size: (2560, 1440).into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        state.outputs.push(second);
+        state.relayout_outputs();
+
+        for (x, name) in [(100.0, "TEST-1"), (2600.0, "TEST-2")] {
+            state.pointer_location = (x, 100.0).into();
+            let resp = state.handle_ipc_request(IpcRequest::new(
+                1,
+                IpcMethod::CaptureScreen {
+                    path: "/nonexistent/shot.rgba".into(),
+                },
+            ));
+            let result = resp.result.unwrap();
+            assert_eq!(result["output"], name);
+            assert!(result["window"].is_null());
+            assert_eq!(state.pending_screenshot_output.as_deref(), Some(name));
         }
     }
 }
