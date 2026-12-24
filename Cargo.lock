@@ -3119,6 +3119,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",

@@ -228,6 +228,18 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
     }))
 }
 
+/// How many cells of the screen `ch` takes at cell `at` of its line: a tab reaches to the
+/// next tab stop, CJK characters and emoji take two, combining marks none of their own.
+pub fn char_cells(ch: char, at: usize, tab_width: usize) -> usize {
+    match ch {
+        '\t' => {
+            let tab_width = tab_width.max(1);
+            tab_width - at % tab_width
+        }
+        _ => unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1),
+    }
+}
+
 /// What the user does to the text key by key. Runs of one kind are undone together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditKind {
@@ -255,6 +267,7 @@ pub struct EditorBuffer {
     pub row: usize,
     pub col: usize,
     pub scroll_row: usize,
+    /// In cells, not characters: what is left of it is out of view.
     pub scroll_col: usize,
     pub modified: bool,
 
@@ -270,6 +283,8 @@ pub struct EditorBuffer {
     pub search_query: String,
     pub relative_numbers: bool,
     pub show_numbers: bool,
+    /// Distance of the tab stops, and the spaces of one indentation level.
+    pub tab_width: usize,
     pub trim_trailing_whitespace: bool,
     pub git_marks: HashMap<usize, GitLineMark>,
 
@@ -323,6 +338,7 @@ impl EditorBuffer {
             search_query: String::new(),
             relative_numbers: true,
             show_numbers: true,
+            tab_width: 4,
             trim_trailing_whitespace: false,
             git_marks: HashMap::new(),
             undo_stack: VecDeque::new(),
@@ -615,11 +631,59 @@ impl EditorBuffer {
         } else if self.row >= self.scroll_row + vr {
             self.scroll_row = self.row + 1 - vr;
         }
-        if self.col < self.scroll_col {
-            self.scroll_col = self.col;
-        } else if self.col >= self.scroll_col + vc {
-            self.scroll_col = self.col + 1 - vc;
+        let cell = self.cell_of(self.row, self.col);
+        // Of a wide character both cells, of a tab the first.
+        let under_cursor = self.lines[self.row].chars().nth(self.col);
+        let end = cell
+            + match under_cursor {
+                Some('\t') | None => 1,
+                Some(ch) => char_cells(ch, cell, self.tab_width).max(1),
+            };
+        if cell < self.scroll_col {
+            self.scroll_col = cell;
+        } else if end > self.scroll_col + vc {
+            self.scroll_col = end - vc;
         }
+    }
+
+    /// The cell of the screen, counted from the start of the line, where character `col`
+    /// of `row` begins.
+    fn cell_of(&self, row: usize, col: usize) -> usize {
+        self.lines.get(row).map_or(0, |line| {
+            line.chars()
+                .take(col)
+                .fold(0, |at, ch| at + char_cells(ch, at, self.tab_width))
+        })
+    }
+
+    /// The character of `row` that covers `cell`, or the length of the line behind its end.
+    fn col_of_cell(&self, row: usize, cell: usize) -> usize {
+        let Some(line) = self.lines.get(row) else {
+            return 0;
+        };
+        let (mut at, mut col) = (0, 0);
+        for ch in line.chars() {
+            at += char_cells(ch, at, self.tab_width);
+            if cell < at {
+                break;
+            }
+            col += 1;
+        }
+        col
+    }
+
+    /// Where a click on `cell` of `row` puts the cursor. The standard cursor stands
+    /// between characters: behind one that is hit in its right half (a tab, say).
+    pub fn col_for_click(&self, row: usize, cell: usize) -> usize {
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let col = self.col_of_cell(row, cell);
+        if self.cua && col < self.line_char_len(row) {
+            let (start, end) = (self.cell_of(row, col), self.cell_of(row, col + 1));
+            if 2 * (cell - start) >= end - start && end - start > 1 {
+                return col + 1;
+            }
+        }
+        col
     }
 
     pub fn push_undo(&mut self) {
@@ -910,12 +974,18 @@ impl EditorBuffer {
     }
 
     pub fn move_up(&mut self, n: usize) {
-        self.row = self.row.saturating_sub(n);
-        self.clamp_cursor();
+        self.move_to_row(self.row.saturating_sub(n));
     }
 
     pub fn move_down(&mut self, n: usize) {
-        self.row = (self.row + n).min(self.lines.len().saturating_sub(1));
+        self.move_to_row((self.row + n).min(self.lines.len().saturating_sub(1)));
+    }
+
+    /// Straight up or down as seen on the screen, whatever the lines are indented with.
+    fn move_to_row(&mut self, row: usize) {
+        let cell = self.cell_of(self.row, self.col);
+        self.row = row;
+        self.col = self.col_of_cell(row, cell);
         self.clamp_cursor();
     }
 
@@ -1018,6 +1088,42 @@ impl EditorBuffer {
         self.modified = true;
     }
 
+    /// Whether this file is indented with tabs: make insists on them, other files go on
+    /// the way they began.
+    fn uses_tabs(&self) -> bool {
+        const LINES_TO_LOOK_AT: usize = 5_000;
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(name.as_str(), "makefile" | "gnumakefile") || name.ends_with(".mk") {
+            return true;
+        }
+        let (mut tabs, mut spaces) = (0, 0);
+        for line in self.lines.iter().take(LINES_TO_LOOK_AT) {
+            tabs += usize::from(line.starts_with('\t'));
+            spaces += usize::from(line.starts_with("  "));
+        }
+        tabs > spaces || (tabs == spaces && name.ends_with(".go"))
+    }
+
+    /// One level of indentation.
+    fn indent_unit(&self) -> String {
+        if self.uses_tabs() {
+            "\t".into()
+        } else {
+            " ".repeat(self.tab_width.max(1))
+        }
+    }
+
+    /// The Tab key.
+    pub fn type_tab(&mut self) {
+        let indent = self.indent_unit();
+        self.type_text(&indent);
+    }
+
     pub fn insert_newline_autoindent(&mut self) {
         self.push_undo();
         let line = &self.lines[self.row];
@@ -1028,7 +1134,7 @@ impl EditorBuffer {
         let b = Self::byte_idx(line, self.col);
         let head_trimmed = line[..b].trim_end();
         if matches!(head_trimmed.chars().last(), Some('{' | ':' | '(' | '[')) {
-            indent.push_str("    ");
+            indent.push_str(&self.indent_unit());
         }
         let tail = self.lines[self.row].split_off(b);
         let new_line = format!("{indent}{tail}");
@@ -2133,6 +2239,66 @@ mod tests {
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tabs_and_wide_characters_take_their_cells() {
+        let buf = buffer_with(true, &["\tab\tc", "日本x"]);
+        // Tab stops every four cells: the second tab fills what "ab" leaves of its four.
+        let cells: Vec<usize> = (0..=5).map(|c| buf.cell_of(0, c)).collect();
+        assert_eq!(cells, [0, 4, 5, 6, 8, 9]);
+        let cols: Vec<usize> = (0..=9).map(|c| buf.col_of_cell(0, c)).collect();
+        assert_eq!(cols, [0, 0, 0, 0, 1, 2, 3, 3, 4, 5]);
+        assert_eq!(buf.cell_of(1, 2), 4);
+        assert_eq!(buf.col_of_cell(1, 3), 1);
+        // A click on the right half of a tab goes behind it, in Vim on it.
+        assert_eq!(buf.col_for_click(0, 1), 0);
+        assert_eq!(buf.col_for_click(0, 2), 1);
+        assert_eq!(buf.col_for_click(0, 4), 1);
+        assert_eq!(buf.col_for_click(0, 99), 5);
+        assert_eq!(
+            buffer_with(false, &["\tab"]).col_for_click(0, 3),
+            0,
+            "on the tab"
+        );
+
+        // Straight down from a tab-indented line to one indented with spaces.
+        let mut buf = buffer_with(true, &["\tab", "    cd"]);
+        buf.col = 1;
+        buf.move_down(1);
+        assert_eq!(buf.col, 4);
+        buf.move_up(1);
+        assert_eq!(buf.col, 1);
+
+        // A line of tabs scrolls by what it takes on the screen.
+        let mut buf = buffer_with(true, &[&"\t".repeat(30)]);
+        buf.move_line_end();
+        buf.ensure_visible(10, 80);
+        assert_eq!(buf.scroll_col, 120 + 1 - 80);
+    }
+
+    #[test]
+    fn indentation_follows_the_file() {
+        let mut buf = buffer_with(true, &["all:"]);
+        buf.path = Some("/tmp/Makefile".into());
+        buf.move_line_end();
+        buf.insert_newline_autoindent();
+        assert_eq!(buf.lines[1], "\t");
+        buf.type_text("cc");
+        buf.type_tab();
+        assert_eq!(buf.lines[1], "\tcc\t");
+
+        let mut buf = buffer_with(true, &["{", "\tone,", "}"]);
+        buf.type_tab();
+        assert_eq!(buf.lines[0], "\t{");
+
+        let mut buf = buffer_with(true, &["if x:", "  y"]);
+        buf.tab_width = 2;
+        buf.type_tab();
+        assert_eq!(buf.lines[0], "  if x:");
+        buf.move_line_end();
+        buf.insert_newline_autoindent();
+        assert_eq!(buf.lines[1], "    ");
     }
 
     #[test]

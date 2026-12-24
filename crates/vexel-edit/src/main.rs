@@ -186,6 +186,7 @@ impl EditApp {
     fn apply_cfg_to_buffer(buf: &mut EditorBuffer, cfg: &EditAppConfig, cua: bool) {
         buf.show_numbers = cfg.show_numbers;
         buf.relative_numbers = cfg.relative_numbers;
+        buf.tab_width = cfg.tab_width.clamp(1, 8);
         buf.trim_trailing_whitespace = cfg.trim_trailing_whitespace;
         buf.set_cua(cua);
     }
@@ -970,8 +971,7 @@ impl EditApp {
                     return true;
                 }
                 Keysym::Tab => {
-                    let spaces = " ".repeat(self.app_cfg.tab_width.clamp(1, 8));
-                    self.buf_mut().type_text(&spaces);
+                    self.buf_mut().type_tab();
                     self.sync_visible();
                     self.dirty = true;
                     return true;
@@ -1652,9 +1652,7 @@ impl PointerHandler for EditApp {
                         continue;
                     }
                     if self.selecting {
-                        let sr = self.buf().scroll_row;
-                        let sc = self.buf().scroll_col;
-                        if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, sr, sc) {
+                        if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, self.buf()) {
                             let b = self.buf_mut();
                             if b.visual_anchor.is_none() {
                                 b.visual_anchor = Some((b.row, b.col));
@@ -1819,9 +1817,7 @@ impl PointerHandler for EditApp {
                         }
                         continue;
                     }
-                    let sr = self.buf().scroll_row;
-                    let sc = self.buf().scroll_col;
-                    if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, sr, sc) {
+                    if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, self.buf()) {
                         let click_count = match self.last_doc_click {
                             Some((t, pos, n))
                                 if t.elapsed() < Duration::from_millis(380) && pos == (r, c) =>

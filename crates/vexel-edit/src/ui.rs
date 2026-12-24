@@ -8,7 +8,8 @@ use vexel_ui::{
 };
 
 use crate::editor::{
-    find_ascii_ci, DiskChange, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode,
+    char_cells, find_ascii_ci, DiskChange, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit,
+    VimMode,
 };
 use crate::syntax::{tokenize_line, TokenKind};
 
@@ -62,6 +63,68 @@ pub struct ProjectSearchOverlay<'a> {
     pub input: &'a mut TextInput,
     pub hits: &'a [ProjectHit],
     pub selected: usize,
+}
+
+/// A character in the visible part of a line.
+struct VisibleChar {
+    /// Index and byte offset in the line.
+    col: usize,
+    byte: usize,
+    ch: char,
+    /// First cell, counted from the start of the line, and how many it takes.
+    cell: usize,
+    cells: usize,
+}
+
+/// The visible part of a line, `visible_cols` cells from `scroll_col` on.
+#[derive(Default)]
+struct VisibleLine {
+    chars: Vec<VisibleChar>,
+    /// Index and cell of what follows the characters looked at: the end of the line, or
+    /// something right of the visible part.
+    end: (usize, usize),
+}
+
+impl VisibleLine {
+    /// Only the visible window of the line is kept: collecting the whole line (and indexing
+    /// it with `scroll_col`) panicked for every line shorter than the horizontal scroll
+    /// offset and cost O(line length) memory per frame.
+    fn fill(&mut self, line: &str, scroll_col: usize, visible_cols: usize, tab_width: usize) {
+        self.chars.clear();
+        self.end = (0, 0);
+        for (col, (byte, ch)) in line.char_indices().enumerate() {
+            let cell = self.end.1;
+            if cell >= scroll_col + visible_cols {
+                break;
+            }
+            let cells = char_cells(ch, cell, tab_width);
+            if cell + cells > scroll_col {
+                self.chars.push(VisibleChar {
+                    col,
+                    byte,
+                    ch,
+                    cell,
+                    cells,
+                });
+            }
+            self.end = (col + 1, cell + cells);
+        }
+    }
+
+    fn get(&self, col: usize) -> Option<&VisibleChar> {
+        let first = self.chars.first()?.col;
+        self.chars.get(col.checked_sub(first)?)
+    }
+
+    /// The cell where character `col` begins; anything left of the visible part is 0,
+    /// behind the end of the line every column is one cell.
+    fn cell_of(&self, col: usize) -> usize {
+        match self.get(col) {
+            Some(c) => c.cell,
+            None if col < self.end.0 => 0,
+            None => self.end.1 + (col - self.end.0),
+        }
+    }
 }
 
 struct HitRect {
@@ -160,21 +223,15 @@ impl EditRenderer {
         None
     }
 
-    pub fn pixel_to_doc(
-        &self,
-        px: f32,
-        py: f32,
-        scroll_row: usize,
-        scroll_col: usize,
-    ) -> Option<(usize, usize)> {
+    pub fn pixel_to_doc(&self, px: f32, py: f32, buf: &EditorBuffer) -> Option<(usize, usize)> {
         if (py as i32) < self.editor_y0 || (px as i32) < self.sidebar_w {
             return None;
         }
         let rel_y = (py as i32 - self.editor_y0).max(0);
-        let row = scroll_row + (rel_y / self.cell_h.max(1)) as usize;
+        let row = buf.scroll_row + (rel_y / self.cell_h.max(1)) as usize;
         let rel_x = (px as i32 - self.sidebar_w - self.gutter_w).max(0);
-        let col = scroll_col + (rel_x / self.cell_w.max(1)) as usize;
-        Some((row, col))
+        let cell = buf.scroll_col + (rel_x / self.cell_w.max(1)) as usize;
+        Some((row, buf.col_for_click(row, cell)))
     }
 
     fn ensure_atlas(&mut self, text: &mut TextEngine, font: &str, size_px: f32) {
@@ -683,9 +740,8 @@ impl EditRenderer {
         let bar_cursor = buf.has_bar_cursor();
         let vis_range = buf.selection();
         let search_lc = buf.search_query.to_ascii_lowercase();
-        let search_chars = search_lc.chars().count();
         let matching_bracket = buf.find_matching_bracket_within(BRACKET_SCAN_BUDGET_BYTES);
-        let mut win: Vec<char> = Vec::with_capacity(self.visible_cols);
+        let mut vis = VisibleLine::default();
 
         let tok_color = |kind: TokenKind| -> Color {
             match kind {
@@ -787,25 +843,18 @@ impl EditRenderer {
                 }
             }
 
-            // Only the visible window of the line is decoded. Collecting the whole line (and
-            // indexing it with `scroll_col`) panicked for every line shorter than the
-            // horizontal scroll offset and cost O(line length) memory per frame.
             let line = &buf.lines[doc_r];
-            win.clear();
-            let (mut win_b0, mut win_b1) = (line.len(), line.len());
-            for (b, ch) in line
-                .char_indices()
-                .skip(buf.scroll_col)
-                .take(self.visible_cols)
-            {
-                if win.is_empty() {
-                    win_b0 = b;
+            vis.fill(line, buf.scroll_col, self.visible_cols, buf.tab_width);
+            let (cell_w, cell_h) = (self.cell_w, self.cell_h);
+            let (first_cell, last_cell) = (buf.scroll_col, buf.scroll_col + self.visible_cols);
+            let cell_x = |cell: usize| code_x0 + (cell - first_cell) as i32 * cell_w;
+            let highlight = |canvas: &mut Canvas, from: usize, to: usize, color: Color| {
+                let (from, to) = (from.max(first_cell), to.min(last_cell));
+                if to > from {
+                    let width = (to - from) as i32 * cell_w;
+                    canvas.fill_rect_fast(cell_x(from), py, width, cell_h, color);
                 }
-                win_b1 = b + ch.len_utf8();
-                win.push(ch);
-            }
-            // Line length as far as this row can show it (exact when the line ends on screen).
-            let line_len_vis = buf.scroll_col + win.len();
+            };
             let tokens = if line.len() <= MAX_HIGHLIGHT_LINE_BYTES {
                 tokenize_line(line, buf.lang)
             } else {
@@ -813,59 +862,51 @@ impl EditRenderer {
             };
 
             // Search match highlights on this line (visible window only)
-            if !search_lc.is_empty() && !win.is_empty() {
+            if let (false, Some(first), Some(last)) =
+                (search_lc.is_empty(), vis.chars.first(), vis.chars.last())
+            {
                 let q = search_lc.as_bytes();
-                let mut from = win_b0.saturating_sub(q.len() - 1);
-                while let Some(abs_b) = find_ascii_ci(line.as_bytes(), q, from) {
-                    if abs_b >= win_b1 {
+                let mut from = first.byte.saturating_sub(q.len() - 1);
+                while let Some(start) = find_ascii_ci(line.as_bytes(), q, from) {
+                    if start > last.byte {
                         break;
                     }
-                    let c_start = if abs_b >= win_b0 {
-                        buf.scroll_col + line[win_b0..abs_b].chars().count()
-                    } else {
-                        buf.scroll_col - line[abs_b..win_b0].chars().count()
-                    };
-                    for mc in c_start..(c_start + search_chars) {
-                        if mc >= buf.scroll_col && mc < buf.scroll_col + self.visible_cols {
-                            let sx = code_x0 + (mc - buf.scroll_col) as i32 * self.cell_w;
-                            canvas.fill_rect_fast(sx, py, self.cell_w, self.cell_h, match_hl);
-                        }
+                    from = start + q.len();
+                    let hit = vis.chars.partition_point(|c| c.byte < start)
+                        ..vis.chars.partition_point(|c| c.byte < from);
+                    if let [a, .., b] | [a @ b] = &vis.chars[hit] {
+                        highlight(canvas, a.cell, b.cell + b.cells, match_hl);
                     }
-                    from = abs_b + q.len();
                 }
             }
 
             // Visual selection highlight
             if let Some(((r0, c0), (r1, c1))) = vis_range {
                 if doc_r >= r0 && doc_r <= r1 {
-                    let (sc, ec) = if buf.mode == VimMode::VisualLine {
-                        (0, line_len_vis.max(1))
-                    } else if r0 == r1 {
-                        (c0, c1)
-                    } else if doc_r == r0 {
-                        (c0, line_len_vis.max(1))
-                    } else if doc_r == r1 {
-                        (0, c1)
+                    let by_line = buf.mode == VimMode::VisualLine;
+                    let from = if by_line || doc_r > r0 {
+                        0
                     } else {
-                        (0, line_len_vis.max(1))
+                        vis.cell_of(c0)
                     };
-                    let s_vis = sc.max(buf.scroll_col);
-                    let e_vis = ec.min(buf.scroll_col + self.visible_cols);
-                    if e_vis > s_vis {
-                        let hx = code_x0 + (s_vis - buf.scroll_col) as i32 * self.cell_w;
-                        let hw = (e_vis - s_vis) as i32 * self.cell_w;
-                        canvas.fill_rect_fast(hx, py, hw, self.cell_h, sel_hl);
-                    }
+                    let to = if by_line || doc_r < r1 {
+                        vis.end.1.max(1)
+                    } else {
+                        vis.cell_of(c1)
+                    };
+                    highlight(canvas, from, to, sel_hl);
                 }
             }
 
             // Draw characters via pre-cached GlyphAtlas!
-            for (rel_c, &ch) in win.iter().enumerate() {
-                let doc_c = buf.scroll_col + rel_c;
-                if ch == ' ' || ch == '\t' {
+            for c in &vis.chars {
+                let (doc_c, ch) = (c.col, c.ch);
+                // Of a wide character cut off on the left there is no half to draw.
+                if ch == ' ' || ch == '\t' || c.cell < first_cell {
                     continue;
                 }
-                let px = code_x0 + (doc_c - buf.scroll_col) as i32 * self.cell_w;
+                let px = cell_x(c.cell);
+                let char_w = c.cells.max(1) as i32 * cell_w;
                 let tok = tokens.get(doc_c).copied().unwrap_or(TokenKind::Normal);
                 let bold = tok == TokenKind::Keyword;
                 let is_block_cursor = doc_r == buf.row
@@ -885,17 +926,11 @@ impl EditRenderer {
                     tok_color(tok)
                 };
                 if is_block_cursor {
-                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent);
+                    canvas.fill_rect_fast(px, py, char_w, self.cell_h, c_accent);
                 } else if is_match_bracket {
-                    canvas.fill_rect_fast(
-                        px,
-                        py,
-                        self.cell_w,
-                        self.cell_h,
-                        c_accent.with_alpha(48),
-                    );
+                    canvas.fill_rect_fast(px, py, char_w, self.cell_h, c_accent.with_alpha(48));
                     let bt = (1.0 * s).round().max(1.0) as i32;
-                    canvas.fill_rect_fast(px, py + self.cell_h - bt, self.cell_w, bt, c_accent);
+                    canvas.fill_rect_fast(px, py + self.cell_h - bt, char_w, bt, c_accent);
                 }
                 let g = self.get_glyph(text, ch, bold, code_px);
                 canvas.blit_alpha_mask(
@@ -909,11 +944,9 @@ impl EditRenderer {
             }
 
             // Draw cursor when on empty/end-of-line or in INSERT mode (bar cursor)
-            if doc_r == buf.row
-                && buf.col >= buf.scroll_col
-                && buf.col < buf.scroll_col + self.visible_cols
-            {
-                let px = code_x0 + (buf.col - buf.scroll_col) as i32 * self.cell_w;
+            let cursor_cell = vis.cell_of(buf.col);
+            if doc_r == buf.row && (first_cell..last_cell).contains(&cursor_cell) {
+                let px = cell_x(cursor_cell);
                 if bar_cursor {
                     canvas.fill_rect_fast(
                         px,
@@ -922,7 +955,7 @@ impl EditRenderer {
                         self.cell_h - 4,
                         c_ok,
                     );
-                } else if matches!(win.get(buf.col - buf.scroll_col), None | Some(' ' | '\t')) {
+                } else if matches!(vis.get(buf.col).map(|c| c.ch), None | Some(' ' | '\t')) {
                     canvas.fill_rect_fast(
                         px,
                         py,
@@ -1440,7 +1473,7 @@ mod tests {
             if matches!(h.hit, EditHit::ReloadFromDisk | EditHit::DismissDiskNotice) {
                 assert!(h.y + h.h <= with_bar.editor_y0 as f32 && h.x + h.w <= 900.0);
                 assert_eq!(with_bar.hit_test(h.x + 2.0, h.y + 2.0), Some(h.hit));
-                assert_eq!(with_bar.pixel_to_doc(h.x + 2.0, h.y + 2.0, 0, 0), None);
+                assert_eq!(with_bar.pixel_to_doc(h.x + 2.0, h.y + 2.0, &buf), None);
             }
         }
         // A deleted file cannot be reloaded.
@@ -1480,6 +1513,48 @@ mod tests {
             let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             assert_eq!(asked.disk_choice_at(x, y), Some(choice));
         }
+    }
+
+    #[test]
+    fn the_visible_part_of_a_line_is_measured_in_cells() {
+        let mut vis = VisibleLine::default();
+        let shown = |v: &VisibleLine| -> Vec<(char, usize)> {
+            v.chars.iter().map(|c| (c.ch, c.cell)).collect()
+        };
+        vis.fill("\ta日b", 0, 80, 4);
+        assert_eq!(shown(&vis), [('\t', 0), ('a', 4), ('日', 5), ('b', 7)]);
+        assert_eq!(vis.cell_of(4), 8, "the cursor behind the end");
+        assert_eq!(vis.cell_of(6), 10);
+        // Scrolled into the wide character, and cut on the right.
+        vis.fill("\ta日bcd", 6, 2, 4);
+        assert_eq!(shown(&vis), [('日', 5), ('b', 7)]);
+        assert_eq!(vis.cell_of(0), 0);
+        assert!(vis.cell_of(5) >= 8);
+        // Scrolled past the end.
+        vis.fill("ab", 10, 80, 4);
+        assert!(vis.chars.is_empty());
+        assert_eq!(vis.cell_of(2), 2);
+    }
+
+    #[test]
+    fn a_click_finds_the_character_that_is_drawn_there() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["\tab".into(), "日本".into()];
+        let r = render_buf(&buf);
+        let at = |row: i32, cell: i32| {
+            let x = r.sidebar_w + r.gutter_w + cell * r.cell_w + r.cell_w / 2;
+            let y = r.editor_y0 + row * r.cell_h + r.cell_h / 2;
+            r.pixel_to_doc(x as f32, y as f32, &buf)
+        };
+        assert_eq!(at(0, 3), Some((0, 0)));
+        assert_eq!(at(0, 4), Some((0, 1)));
+        assert_eq!(at(0, 40), Some((0, 3)));
+        assert_eq!(at(1, 3), Some((1, 1)));
+        assert_eq!(
+            at(9, 3),
+            Some((9, 1)),
+            "below the text: the last line's column"
+        );
     }
 
     /// Scrolling right on a long line used to panic (`chars[scroll_col..end]` with
