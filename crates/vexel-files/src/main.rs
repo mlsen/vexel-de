@@ -77,9 +77,9 @@ use vexel_protocol::{
     app_config_display_path, FilesAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, AxisInput, Canvas, InputKey, KeyRepeater, ScrollAccumulator,
-    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, InputKey, KeyRepeater, ModalFocus,
+    ModalKey, ScrollAccumulator, ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState,
+    TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -1056,6 +1056,8 @@ struct FilesApp {
     clipboard: Option<FileClipOp>,
     undo_stack: Vec<UndoOp>,
     pending_delete: Option<Vec<PathBuf>>,
+    /// The button Enter presses in the question about `pending_delete`.
+    delete_focus: ModalFocus,
     context_menu: Option<ContextMenuState>,
     context_target: Option<PathBuf>,
     net_dialog: Option<NetworkDialogState>,
@@ -3691,6 +3693,7 @@ impl FilesApp {
         }
         if !paths.is_empty() {
             self.pending_delete = Some(paths);
+            self.delete_focus = ModalFocus::initial(true);
             self.renderer.hovered_confirm = None;
             if !self.app_cfg.confirm_delete {
                 self.execute_permanent_delete();
@@ -4578,6 +4581,7 @@ impl FilesApp {
                 message: m.as_str(),
                 confirm_label: ok.as_str(),
                 cancel_label: ca.as_str(),
+                focus: self.delete_focus,
             });
 
         let modal_rows = if self.settings_modal.open {
@@ -4870,15 +4874,14 @@ impl KeyboardHandler for FilesApp {
 
         // 0a. Permanent Delete Confirmation Modal
         if self.pending_delete.is_some() {
-            match event.keysym {
-                Keysym::Escape => {
+            match self.delete_focus.handle_keysym(event.keysym.raw()) {
+                ModalKey::Cancel => {
                     self.pending_delete = None;
                     self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.execute_permanent_delete();
-                }
-                _ => {}
+                ModalKey::Confirm => self.execute_permanent_delete(),
+                ModalKey::Moved => self.dirty = true,
+                ModalKey::Ignored => {}
             }
             if self.dirty {
                 self.draw(qh);
@@ -6319,6 +6322,7 @@ fn main() {
         clipboard: None,
         undo_stack: Vec::new(),
         pending_delete: None,
+        delete_focus: ModalFocus::initial(true),
         context_menu: None,
         context_target: None,
         net_dialog: None,

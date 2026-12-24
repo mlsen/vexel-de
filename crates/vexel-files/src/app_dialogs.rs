@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::seat::keyboard::Keysym;
-use vexel_ui::{TextInput, TextInputEvent};
+use vexel_ui::{ModalFocus, ModalKey, TextInput, TextInputEvent};
 
 use crate::dialogs::{
     clamp_scroll, fitting_list_rows, BtnKind, DialogView, DlgButton, DlgHit, DlgRow, ListItem, Tone,
@@ -852,6 +852,7 @@ pub enum DialogKind {
         message: String,
         ok: String,
         action: ConfirmAction,
+        focus: ModalFocus,
     },
     Conflict {
         q: ConflictQuestion,
@@ -1015,13 +1016,19 @@ impl DialogKind {
                 width: 420.0,
             },
             DialogKind::Confirm {
-                title, message, ok, ..
+                title,
+                message,
+                ok,
+                focus,
+                ..
             } => DialogView {
                 title: title.clone(),
                 rows: vec![DlgRow::Text(message.clone(), Tone::Normal)],
                 buttons: vec![
-                    DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
-                    DlgButton::new(BTN_OK, ok.clone(), BtnKind::Danger),
+                    DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal)
+                        .focused(*focus == ModalFocus::Cancel),
+                    DlgButton::new(BTN_OK, ok.clone(), BtnKind::Danger)
+                        .focused(*focus == ModalFocus::Confirm),
                 ],
                 width: 420.0,
             },
@@ -1220,6 +1227,7 @@ impl FilesApp {
             message,
             ok,
             action,
+            focus: ModalFocus::initial(true),
         }));
     }
 
@@ -1251,6 +1259,29 @@ impl FilesApp {
         );
     }
 
+    fn confirm_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        let DialogKind::Confirm { action, focus, .. } = &mut state.kind else {
+            return Some(state);
+        };
+        let key = match ev {
+            DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => ModalKey::Cancel,
+            DlgEvent::Button(BTN_OK) => ModalKey::Confirm,
+            DlgEvent::Submit => focus.handle_keysym(Keysym::Return.raw()),
+            DlgEvent::Key(sym) => focus.handle_keysym(sym.raw()),
+            _ => ModalKey::Ignored,
+        };
+        match key {
+            ModalKey::Cancel => None,
+            ModalKey::Confirm => {
+                let action = action.clone();
+                self.dialog_layout = Default::default();
+                self.confirmed(action);
+                None
+            }
+            ModalKey::Moved | ModalKey::Ignored => Some(state),
+        }
+    }
+
     /// Routes one event into the open dialog.
     fn dialog_event(&mut self, ev: DlgEvent) {
         let Some(state) = self.dialog.take() else {
@@ -1273,16 +1304,7 @@ impl FilesApp {
                 }
                 _ => Some(state),
             },
-            DialogKind::Confirm { action, .. } => match ev {
-                DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
-                DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
-                    let action = action.clone();
-                    self.dialog_layout = Default::default();
-                    self.confirmed(action);
-                    None
-                }
-                _ => Some(state),
-            },
+            DialogKind::Confirm { .. } => self.confirm_event(state, ev),
             DialogKind::Conflict { .. } => self.conflict_event(state, ev),
             DialogKind::CloseBusy => match ev {
                 DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => {
@@ -1782,9 +1804,10 @@ impl FilesApp {
                         };
                         state.set_focus(Some(next));
                         self.dirty = true;
+                        return;
                     }
                 }
-                return;
+                return self.dialog_event(DlgEvent::Key(sym));
             }
             Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
                 return self.dialog_event(DlgEvent::Nav(sym));

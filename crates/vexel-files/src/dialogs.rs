@@ -110,6 +110,8 @@ pub struct DlgButton {
     pub label: String,
     pub kind: BtnKind,
     pub enabled: bool,
+    /// Enter presses it; shown by a ring.
+    pub focused: bool,
 }
 
 impl DlgButton {
@@ -119,7 +121,13 @@ impl DlgButton {
             label: label.into(),
             kind,
             enabled: true,
+            focused: false,
         }
+    }
+
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -762,6 +770,10 @@ pub fn render_dialog(
                 fill.with_alpha(((fill.a as u32 * alpha_mul) / 255) as u8),
             );
             canvas.stroke_rounded_rect(bx, by, bw, btn_h, r_sm, line_t, stroke);
+            if btn.focused {
+                let r = vexel_ui::UiRect::new(bx, by, bw, btn_h);
+                vexel_ui::draw_focus_ring(canvas, r, s, theme);
+            }
             text.draw_text(
                 canvas,
                 &btn.label,

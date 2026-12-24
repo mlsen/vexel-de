@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, draw_spinner, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign,
-    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_confirm_modal, draw_spinner, Canvas, Color, ModalFocus, ScrollbarHit, ScrollbarMetrics,
+    TextAlign, TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::fs_ops::{format_size, EntryKind, FileEntry, PlaceKind, SidebarPlace, SortColumn};
@@ -333,6 +333,7 @@ pub struct ConfirmModalView<'a> {
     pub message: &'a str,
     pub confirm_label: &'a str,
     pub cancel_label: &'a str,
+    pub focus: ModalFocus,
 }
 
 /// The bottom bar while vexel-files runs as a file picker (`--choose`).
@@ -4349,6 +4350,7 @@ impl FilesRenderer {
                 self.hovered_confirm == Some(true),
                 self.hovered_confirm == Some(false),
             );
+            cm.focus.draw(canvas, rects.0, rects.1, s, theme);
             self.confirm_rects = Some(rects);
         }
     }
