@@ -12,6 +12,7 @@ use vexel_ui::{
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
 use crate::ui::{
     describe_action, describe_window_rule, NewActionKind, SettingsHit, SettingsRenderer, UiState,
+    KB_ROW_H,
 };
 
 fn clean_label(raw: &str) -> &str {
@@ -2653,7 +2654,7 @@ impl SettingsRenderer {
         let tbl_y = cy + rh + 14.0 * s;
         canvas.fill_rect(x, tbl_y, w, 1.0, c_border.with_alpha(150));
         let tbl_h = (y + h - tbl_y).max(80.0);
-        let row_h = 34.0 * s;
+        let row_h = KB_ROW_H * s;
         let vis = (((tbl_h - 4.0 * s) / row_h).floor() as usize).max(1);
         self.kb_visible_rows = vis;
 

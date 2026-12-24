@@ -25,6 +25,8 @@ use crate::pages_users::{UserField, UserForm, UsersPageState};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 44.0;
+/// A row of the keyboard shortcut list.
+pub const KB_ROW_H: f32 = 34.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {

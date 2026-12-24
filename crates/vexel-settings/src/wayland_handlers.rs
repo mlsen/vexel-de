@@ -1064,55 +1064,58 @@ impl PointerHandler for SettingsApp {
                         self.mark_dirty();
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
                     if self.confirm_discard || self.tools_state.disk_dlg.confirm {
                         continue;
                     }
-                    let step = if vertical.discrete != 0 {
-                        vertical.discrete
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            1
-                        } else {
-                            -1
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
+                    // The offsets count in layout units, which are a bit larger than the
+                    // logical pixels a finger moves by.
+                    let unit = vexel_ui::ui_layout_scale(bs as f32) as f64 / bs;
+                    let scrolled =
+                        |offset: f32, max: f32, by: f64| (offset + by as f32).clamp(0.0, max);
+                    if self.open_dropdown.is_some() {
+                        let by = self.scroll.pixels(axis, 36.0 * unit) / unit;
+                        let max = self.renderer.dropdown_max_scroll;
+                        let next = scrolled(self.dropdown_scroll, max.max(0.0), by);
+                        if max > 0.5 && next != self.dropdown_scroll {
+                            self.dropdown_scroll = next;
+                            self.mark_dirty();
+                        }
+                    } else if ev.position.0 < SIDEBAR_W as f64 * unit
+                        && self.renderer.sidebar_max_scroll > 0.5
+                    {
+                        let by = self.scroll.pixels(axis, 36.0 * unit) / unit;
+                        let next =
+                            scrolled(self.sidebar_scroll, self.renderer.sidebar_max_scroll, by);
+                        if next != self.sidebar_scroll {
+                            self.sidebar_scroll = next;
+                            self.mark_dirty();
+                        }
+                    } else if self.page == SettingsPage::Keybinds {
+                        let row_px = KB_ROW_H as f64 * unit;
+                        let rows = self.scroll.rows(axis, row_px, 2.0);
+                        let vis = self.renderer.kb_visible_rows.max(1);
+                        let max = self.config.keybinds.len().saturating_sub(vis);
+                        let next = self
+                            .kb_scroll
+                            .min(max)
+                            .saturating_add_signed(rows as isize)
+                            .min(max);
+                        if next != self.kb_scroll {
+                            self.kb_scroll = next;
+                            self.mark_dirty();
                         }
                     } else {
-                        0
-                    };
-                    if step != 0 {
-                        if self.open_dropdown.is_some() {
-                            if self.renderer.dropdown_max_scroll > 0.5 {
-                                let next = (self.dropdown_scroll + step as f32 * 36.0)
-                                    .clamp(0.0, self.renderer.dropdown_max_scroll);
-                                if (next - self.dropdown_scroll).abs() > 0.1 {
-                                    self.dropdown_scroll = next;
-                                    self.mark_dirty();
-                                }
-                            }
-                        } else if ev.position.0 < SIDEBAR_W as f64
-                            && self.renderer.sidebar_max_scroll > 0.5
-                        {
-                            let next = (self.sidebar_scroll + step as f32 * 36.0)
-                                .clamp(0.0, self.renderer.sidebar_max_scroll);
-                            if (next - self.sidebar_scroll).abs() > 0.1 {
-                                self.sidebar_scroll = next;
-                                self.mark_dirty();
-                            }
-                        } else if self.page == SettingsPage::Keybinds {
-                            let total = self.config.keybinds.len();
-                            let vis = self.renderer.kb_visible_rows.max(1);
-                            let max_scroll = total.saturating_sub(vis);
-                            self.kb_scroll = (self.kb_scroll as isize + (step * 2) as isize)
-                                .clamp(0, max_scroll as isize)
-                                as usize;
+                        let by = self.scroll.pixels(axis, 44.0 * unit) / unit;
+                        let max = self.renderer.content_max_scroll;
+                        let next = scrolled(self.page_scroll, max.max(0.0), by);
+                        if max > 0.5 && next != self.page_scroll {
+                            self.page_scroll = next;
                             self.mark_dirty();
-                        } else if self.renderer.content_max_scroll > 0.5 {
-                            let next = (self.page_scroll + step as f32 * 44.0)
-                                .clamp(0.0, self.renderer.content_max_scroll);
-                            if (next - self.page_scroll).abs() > 0.1 {
-                                self.page_scroll = next;
-                                self.mark_dirty();
-                            }
                         }
                     }
                 }

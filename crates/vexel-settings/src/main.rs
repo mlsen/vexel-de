@@ -55,8 +55,8 @@ use vexel_protocol::{
     SnapZone, SystemStats, Theme, VexelConfig, WindowRule,
 };
 use vexel_ui::{
-    query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, AxisInput, Canvas, InputKey, KeyRepeater, ScrollAccumulator, ScrollbarHit,
+    TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -85,7 +85,7 @@ use crate::pages_tools::ToolsPageState;
 use crate::pages_users::{UserForm, UsersPageState};
 use crate::ui::{
     filtered_nav_pages, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState,
-    SIDEBAR_W,
+    KB_ROW_H, SIDEBAR_W,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -210,6 +210,7 @@ struct SettingsApp {
     dropdown_scroll: f32,
     page_scroll: f32,
     sidebar_scroll: f32,
+    scroll: ScrollAccumulator,
     confirm_discard: bool,
     dragging_scrollbar: Option<(bool, f32)>,
     wallpaper_tx: waker::WakeSender<Option<String>>,
@@ -512,6 +513,7 @@ impl SettingsApp {
     fn select_page(&mut self, p: SettingsPage) {
         self.page = p;
         self.page_scroll = 0.0;
+        self.scroll.reset();
         self.open_dropdown = None;
         self.dropdown_filter.clear();
         self.dropdown_filter.focused = false;
@@ -2457,6 +2459,7 @@ fn main() {
         dropdown_scroll: 0.0,
         page_scroll: 0.0,
         sidebar_scroll: 0.0,
+        scroll: ScrollAccumulator::default(),
         confirm_discard: false,
         dragging_scrollbar: None,
         wallpaper_tx,
