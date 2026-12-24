@@ -1161,7 +1161,9 @@ impl DiskRenderer {
                 let lbl = if nid == 0 {
                     tree.root_path.display().to_string()
                 } else {
-                    tree.node(nid).map(|n| n.name.clone()).unwrap_or_default()
+                    tree.node(nid)
+                        .map(|n| n.label().into_owned())
+                        .unwrap_or_default()
                 };
                 let is_last = nid == view.current_node;
                 let style = TextStyle {
@@ -1331,9 +1333,9 @@ impl DiskRenderer {
                             let lx = (rx + 5.0 * s).round() as i32;
                             let lw = (rw - 10.0 * s).round() as i32;
                             let name_txt = if node.is_dir {
-                                format!("{}/", node.name)
+                                format!("{}/", node.label())
                             } else {
-                                node.name.clone()
+                                node.label().into_owned()
                             };
                             text.draw_text_ellipsized(
                                 canvas,
@@ -1460,9 +1462,9 @@ impl DiskRenderer {
                             },
                         );
                         let sub_lbl = if cur.parent.is_some() {
-                            format!("↑ {}", cur.name)
+                            format!("↑ {}", cur.label())
                         } else {
-                            cur.name.clone()
+                            cur.label().into_owned()
                         };
                         text.draw_text_ellipsized(
                             canvas,
@@ -1507,7 +1509,7 @@ impl DiskRenderer {
                                 let sz_w = (96.0 * s).round() as i32;
                                 text.draw_text_ellipsized(
                                     canvas,
-                                    &ch.name,
+                                    &ch.label(),
                                     leg_x + (15.0 * s).round() as i32,
                                     ly,
                                     (leg_w - sz_w - (18.0 * s).round() as i32).max(24),
@@ -1783,9 +1785,9 @@ impl DiskRenderer {
                     );
 
                     let name_lbl = if child.is_dir {
-                        format!("{}/", child.name)
+                        format!("{}/", child.label())
                     } else {
-                        child.name.clone()
+                        child.label().into_owned()
                     };
                     text.draw_text_ellipsized(
                         canvas,

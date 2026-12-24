@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
@@ -38,12 +39,20 @@ impl VolumeInfo {
 
 #[derive(Debug, Clone)]
 pub struct DiskNode {
-    pub name: String,
+    /// As on the disk, which need not be UTF-8; see [`label`](Self::label).
+    pub name: OsString,
     pub is_dir: bool,
     pub size_bytes: u64,
     pub item_count: u64,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+}
+
+impl DiskNode {
+    /// The name to show. Only `name` leads back to the file.
+    pub fn label(&self) -> Cow<'_, str> {
+        self.name.to_string_lossy()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +77,7 @@ impl DiskTree {
     /// Reconstructs the full filesystem path for `node_id`. `None` for entries that are no
     /// longer in the tree because they, or a folder above them, were removed.
     pub fn full_path(&self, node_id: usize) -> Option<PathBuf> {
-        let mut parts: Vec<&str> = Vec::new();
+        let mut parts: Vec<&OsStr> = Vec::new();
         let mut cur = node_id;
         while cur != 0 {
             let node = self.nodes.get(cur)?;
@@ -87,7 +96,7 @@ impl DiskTree {
             let children = &self.nodes.get(cur)?.children;
             cur = *children
                 .iter()
-                .find(|&&c| seg.as_os_str() == self.nodes[c].name.as_str())?;
+                .find(|&&c| seg.as_os_str() == self.nodes[c].name)?;
         }
         (cur != 0).then_some(cur)
     }
@@ -661,7 +670,7 @@ pub fn list_mounted_volumes() -> Vec<VolumeInfo> {
 
 /// Intermediate owned tree built per worker thread before merging into the compact arena.
 struct TempNode {
-    name: String,
+    name: OsString,
     is_dir: bool,
     size_bytes: u64,
     item_count: u64,
@@ -739,11 +748,8 @@ fn scan_subtree_recursive(
     counters: &ScanCounters,
     depth: u32,
 ) -> TempNode {
-    // Lossy like the file names below, never the whole path: a node name is one path segment.
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+    // Never the whole path: a node name is one path segment.
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
 
     if cancel.cancelled() || depth >= MAX_SCAN_DEPTH {
         return TempNode {
@@ -806,7 +812,7 @@ fn scan_subtree_recursive(
             total_bytes = total_bytes.saturating_add(sz);
             total_items = total_items.saturating_add(1);
             children.push(TempNode {
-                name: entry.file_name().to_string_lossy().into_owned(),
+                name: entry.file_name(),
                 is_dir: false,
                 size_bytes: sz,
                 item_count: 1,
@@ -856,10 +862,8 @@ pub fn scan_directory_tree(
     let started = Instant::now();
     let root_name = root_path
         .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| root_path.display().to_string());
+        .unwrap_or(root_path.as_os_str())
+        .to_os_string();
 
     let Ok(root_meta) = fs::metadata(root_path) else {
         return DiskTree {
@@ -904,7 +908,7 @@ pub fn scan_directory_tree(
                 counters.bytes.fetch_add(sz, Ordering::Relaxed);
                 counters.files.fetch_add(1, Ordering::Relaxed);
                 top_files.push(TempNode {
-                    name: entry.file_name().to_string_lossy().into_owned(),
+                    name: entry.file_name(),
                     is_dir: false,
                     size_bytes: sz,
                     item_count: 1,
@@ -1587,6 +1591,23 @@ mod tests {
         assert_eq!((current, selected), (0, None));
         // The scanned folder itself is never removed.
         assert!(!tree.remove_and_follow(0, &mut current, &mut selected));
+    }
+
+    #[test]
+    fn names_that_are_no_utf8_lead_back_to_the_file() {
+        let tmp = std::env::temp_dir().join(format!("vexel_disk_latin1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let odd = tmp
+            .join(OsStr::from_bytes(b"gr\xfcn"))
+            .join(OsStr::from_bytes(b"\xe4.txt"));
+        fs::create_dir_all(odd.parent().unwrap()).unwrap();
+        fs::write(&odd, "x").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let tree = scan_directory_tree(&tmp, &ScanToken::never(), &tx, &None);
+        let id = tree.find_path(&odd).expect("found");
+        assert_eq!(tree.full_path(id).as_ref(), Some(&odd));
+        assert_eq!(tree.nodes[id].label(), "\u{fffd}.txt");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
