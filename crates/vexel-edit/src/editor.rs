@@ -1031,7 +1031,7 @@ impl EditorBuffer {
         let Some(ref path) = self.path else {
             return;
         };
-        let Some(dir) = path.parent() else {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return;
         };
         let Ok(out) = Command::new("git")
@@ -1041,7 +1041,8 @@ impl EditorBuffer {
                 dir
             })
             .args(["diff", "-U0", "--no-color", "--"])
-            .arg(path)
+            // git runs in the folder of the file: a relative path would start there again.
+            .arg(name)
             .output()
         else {
             return;
@@ -1980,6 +1981,34 @@ mod tests {
             save(&private);
             assert_eq!(xattr(&private, ACL), b"");
             assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o640);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_marks_show_for_a_relative_path() {
+        // The tests run in the folder of the crate; a relative path has to start there.
+        let dir = PathBuf::from("../../target").join(format!("edit-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let file = dir.join("src/m.txt");
+        fs::write(&file, "one\ntwo\n").unwrap();
+        // No git in the build sandbox: nothing to test.
+        if git(&["init", "-q"]) && git(&["add", "."]) && git(&["commit", "-q", "-m", "x"]) {
+            fs::write(&file, "one\nTWO\n").unwrap();
+            for path in [file.clone(), fs::canonicalize(&file).unwrap()] {
+                let buf = EditorBuffer::from_file(path).unwrap();
+                assert_eq!(buf.git_marks.get(&1), Some(&GitLineMark::Modified));
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }
