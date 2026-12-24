@@ -1712,7 +1712,6 @@ impl FilesApp {
                 }
                 fileops::JobEvent::Conflict(q) => {
                     self.pending_conflicts.push_back(q);
-                    self.show_next_conflict();
                 }
                 fileops::JobEvent::Done(res) => {
                     let Some(pos) = self.jobs.iter().position(|j| j.id == res.job_id) else {
@@ -6348,6 +6347,7 @@ fn main() {
         app.drain_network_events();
         app.drain_fileop_events();
         app.drain_job_events();
+        app.show_next_conflict(); // one may have waited for a name to be typed
         app.drain_dnd_events();
         app.drain_drive_events();
         app.drain_places();

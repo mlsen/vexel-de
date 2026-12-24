@@ -20,6 +20,7 @@ use crate::fileops::{ConflictChoice, ConflictQuestion, EntryInfo};
 use crate::fs_ops::{format_size, format_timestamp};
 use crate::mime::{self, DesktopApp};
 use crate::rename;
+use crate::ui::InputMode;
 use crate::{keysym_to_input_key, Closing, FilesApp};
 
 pub const BTN_CANCEL: u32 = 0;
@@ -857,7 +858,11 @@ pub struct DialogState {
     pub inputs: Vec<TextInput>,
     pub focus: Option<usize>,
     last_item_click: Option<(Instant, u32, usize)>,
+    quiet_until: Option<Instant>,
 }
+
+/// How long a dialog that opened by itself wants no key press before it takes any.
+const QUIET: Duration = Duration::from_millis(600);
 
 impl DialogState {
     pub fn new(kind: DialogKind) -> Self {
@@ -866,7 +871,22 @@ impl DialogState {
             inputs: Vec::new(),
             focus: None,
             last_item_click: None,
+            quiet_until: None,
         }
+    }
+
+    /// For a dialog the user did not ask for: keys meant for what was there before must
+    /// not answer it, so it takes none until the typing has paused.
+    fn unexpected(mut self) -> Self {
+        self.quiet_until = Some(Instant::now() + QUIET);
+        self
+    }
+
+    /// Whether a key pressed at `now` belongs to what was typed before.
+    fn ignores_key(&mut self, now: Instant) -> bool {
+        let ignore = self.quiet_until.is_some_and(|t| now < t);
+        self.quiet_until = ignore.then(|| now + QUIET);
+        ignore
     }
 
     pub fn with_inputs(mut self, texts: &[&str]) -> Self {
@@ -1028,7 +1048,7 @@ fn conflict_view(q: &ConflictQuestion, apply_all: bool) -> DialogView<'static> {
             DlgButton::new(
                 BTN_KEEP_BOTH,
                 vexel_i18n::t("files.ops.keep_both"),
-                BtnKind::Normal,
+                BtnKind::Primary,
             ),
             DlgButton::new(
                 BTN_REPLACE,
@@ -1037,7 +1057,7 @@ fn conflict_view(q: &ConflictQuestion, apply_all: bool) -> DialogView<'static> {
                 } else {
                     vexel_i18n::t("files.ops.replace")
                 },
-                BtnKind::Primary,
+                BtnKind::Normal,
             ),
         ],
         width: 470.0,
@@ -1125,16 +1145,25 @@ impl FilesApp {
         self.dirty = true;
     }
 
-    /// Shows the oldest pending conflict question if no other dialog is open.
+    /// Shows the oldest pending conflict question, once no other dialog is open and no
+    /// name or path is being typed (the main loop tries again).
     pub(crate) fn show_next_conflict(&mut self) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some()
+            || self.net_dialog.is_some()
+            || self.pending_delete.is_some()
+            || self.input_mode.takes_name()
+            || self.input_mode == InputMode::PathEdit
+        {
             return;
         }
         if let Some(q) = self.pending_conflicts.pop_front() {
-            self.open_dialog(DialogState::new(DialogKind::Conflict {
-                q,
-                apply_all: false,
-            }));
+            self.open_dialog(
+                DialogState::new(DialogKind::Conflict {
+                    q,
+                    apply_all: false,
+                })
+                .unexpected(),
+            );
         }
     }
 
@@ -1255,8 +1284,9 @@ impl FilesApp {
             }
             DlgEvent::Button(BTN_CANCEL) | DlgEvent::Cancel => ConflictChoice::Cancel,
             DlgEvent::Button(BTN_SKIP) => ConflictChoice::Skip,
-            DlgEvent::Button(BTN_KEEP_BOTH) => ConflictChoice::KeepBoth,
-            DlgEvent::Button(BTN_REPLACE) | DlgEvent::Submit => ConflictChoice::Replace,
+            // Enter loses nothing; replacing takes a click.
+            DlgEvent::Button(BTN_KEEP_BOTH) | DlgEvent::Submit => ConflictChoice::KeepBoth,
+            DlgEvent::Button(BTN_REPLACE) => ConflictChoice::Replace,
             _ => return Some(state),
         };
         let (job_id, all) = (q.job_id, *apply_all);
@@ -1686,6 +1716,13 @@ impl FilesApp {
 
     /// Handles a key while a dialog is open (all keys are consumed).
     pub(crate) fn dialog_key(&mut self, sym: Keysym, utf8: Option<&str>) {
+        if self
+            .dialog
+            .as_mut()
+            .is_some_and(|d| d.ignores_key(Instant::now()))
+        {
+            return;
+        }
         match sym {
             Keysym::Escape => return self.dialog_event(DlgEvent::Cancel),
             Keysym::Return | Keysym::KP_Enter => {
@@ -1737,5 +1774,45 @@ impl FilesApp {
             TextInputEvent::Moved => self.dirty = true,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_does_not_answer_a_conflict_question() {
+        let q = ConflictQuestion {
+            job_id: 1,
+            src: "/a/x".into(),
+            dst: "/b/x".into(),
+            src_info: None,
+            dst_info: None,
+        };
+        let view = conflict_view(&q, false);
+        let primary: Vec<u32> = view
+            .buttons
+            .iter()
+            .filter(|b| b.kind == BtnKind::Primary)
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(primary, [BTN_KEEP_BOTH]);
+
+        let kind = DialogKind::Conflict {
+            q,
+            apply_all: false,
+        };
+        let mut d = DialogState::new(kind).unexpected();
+        // Someone types on, a key every 300 ms, then looks up and presses Enter.
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            now += Duration::from_millis(300);
+            assert!(d.ignores_key(now));
+        }
+        now += QUIET;
+        assert!(!d.ignores_key(now));
+        assert!(!d.ignores_key(now), "awake for good");
+        assert!(!DialogState::new(DialogKind::CloseBusy).ignores_key(now));
     }
 }
