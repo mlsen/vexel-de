@@ -2517,7 +2517,18 @@ impl DiskRenderer {
         }
 
         if view.snapshots.is_empty() {
-            let card_h = (64.0 * s).round() as i32;
+            let hint = vexel_i18n::t("disk.snap.empty");
+            let style = TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: tiny_sz,
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Left,
+            };
+            let hint_w = inner_w - (24.0 * s).round() as i32;
+            let hint_h = text.measure_wrapped_height(&hint, hint_w, 1.4, style);
+            let card_h = (64.0 * s).round().max(hint_h as f32 + 24.0 * s) as i32;
             canvas.fill_rounded_rect(
                 (x0 + pad) as f32,
                 y as f32,
@@ -2535,21 +2546,15 @@ impl DiskRenderer {
                 1.0,
                 border,
             );
-            text.draw_text_ellipsized(
+            text.draw_text_wrapped(
                 canvas,
-                &vexel_i18n::t("disk.snap.empty"),
+                &hint,
                 x0 + pad + (12.0 * s).round() as i32,
-                y,
-                inner_w - (24.0 * s).round() as i32,
-                card_h,
-                TextStyle {
-                    font_family: Some(ui_font),
-                    monospace: false,
-                    size: tiny_sz,
-                    bold: false,
-                    color: text_sec,
-                    align: TextAlign::Left,
-                },
+                y + (card_h - hint_h) / 2,
+                hint_w,
+                hint_h.max(1),
+                1.4,
+                style,
             );
             return;
         }
