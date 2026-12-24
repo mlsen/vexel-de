@@ -83,6 +83,15 @@ fn path_label(path: &Path) -> String {
     format!("{head}…{tail}")
 }
 
+/// What F5 does in `tab`.
+fn refresh_hit(tab: DiskTab) -> DiskHit {
+    match tab {
+        DiskTab::Analyze => DiskHit::Rescan,
+        DiskTab::Cleanup => DiskHit::RefreshCleanup,
+        DiskTab::Snapshots => DiskHit::RefreshSnapshots,
+    }
+}
+
 struct ScanProgress {
     path: PathBuf,
     bytes: u64,
@@ -852,11 +861,9 @@ impl DiskApp {
                 self.dirty = true;
             }
             Keysym::r | Keysym::R | Keysym::F5 => {
-                if self.tab == DiskTab::Analyze {
-                    let p = self.active_scan_root.clone();
-                    self.start_scan(p);
-                } else {
-                    self.handle_click(DiskHit::RefreshCleanup);
+                // Like the buttons, which are off while something is running.
+                if self.tab == DiskTab::Analyze || self.cleanup_busy.is_none() {
+                    self.handle_click(refresh_hit(self.tab));
                 }
             }
             Keysym::BackSpace => {
@@ -1471,6 +1478,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f5_refreshes_the_open_tab() {
+        assert_eq!(refresh_hit(DiskTab::Analyze), DiskHit::Rescan);
+        assert_eq!(refresh_hit(DiskTab::Cleanup), DiskHit::RefreshCleanup);
+        assert_eq!(refresh_hit(DiskTab::Snapshots), DiskHit::RefreshSnapshots);
+    }
 
     #[test]
     fn dialogs_name_the_whole_path() {
