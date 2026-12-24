@@ -156,7 +156,10 @@ enum SysCmd {
     Event(SysEvent),
     SetVolume(u8),
     ToggleMute,
-    ToggleMicMute,
+    /// `announce`: the key was pressed, which has to show the result.
+    ToggleMicMute {
+        announce: bool,
+    },
     MediaControl(&'static str),
     SetBrightness(u8),
     RefreshAudio,
@@ -341,8 +344,9 @@ impl SystemWorker {
         self.change(SysCmd::ToggleMute);
     }
 
-    pub fn toggle_mic_mute(&self) {
-        let _ = self.queues.sys.send(SysCmd::ToggleMicMute);
+    /// `announce` sends the result to [`Self::poll_mic_muted`].
+    pub fn toggle_mic_mute(&self, announce: bool) {
+        let _ = self.queues.sys.send(SysCmd::ToggleMicMute { announce });
     }
 
     pub fn media_control(&self, action: &'static str) {
@@ -435,8 +439,8 @@ impl SystemWorker {
         Some(status)
     }
 
-    /// Whether the microphone is muted now, after it was switched. The inner `None`: there
-    /// is no microphone.
+    /// Whether the microphone is muted now, after its key was pressed. The inner `None`:
+    /// there is no microphone.
     pub fn poll_mic_muted(&self) -> Option<Option<bool>> {
         self.mic_rx.try_iter().last()
     }
@@ -555,6 +559,7 @@ struct Todo {
     /// Set if the key was pressed; `false` if the presses cancel each other out.
     toggle_mute: Option<bool>,
     toggle_mic: Option<bool>,
+    announce_mic: bool,
     media: Vec<&'static str>,
     audio_devices: bool,
     sink: Option<String>,
@@ -587,15 +592,23 @@ impl Todo {
                 self.toggle_mute = None;
             }
             SysCmd::ToggleMute => self.toggle_mute = Some(!self.toggle_mute.unwrap_or(false)),
-            SysCmd::ToggleMicMute => self.toggle_mic = Some(!self.toggle_mic.unwrap_or(false)),
+            SysCmd::ToggleMicMute { announce } => {
+                self.toggle_mic = Some(!self.toggle_mic.unwrap_or(false));
+                self.announce_mic |= announce;
+            }
             SysCmd::MediaControl(act) => self.media.push(act),
             SysCmd::SetBrightness(b) => self.brightness = Some(b),
             SysCmd::RefreshAudio => self.audio_devices = true,
             SysCmd::SetDefaultSink(name) => self.sink = Some(name),
             SysCmd::SetDefaultSource(name) => self.source = Some(name),
             SysCmd::SetPowerProfile(p) => self.profile = Some(p),
-            SysCmd::WifiSwitched(on) => status.wifi_enabled = on,
+            // The answer to the switch may come in the same batch and take it back.
+            SysCmd::WifiSwitched(on) => {
+                status.wifi_enabled = on;
+                self.answer = true;
+            }
             SysCmd::BluetoothSwitched(on) => {
+                self.answer = true;
                 status.bluetooth.powered = on;
                 status.bluetooth.connected_name = None;
             }
@@ -674,8 +687,10 @@ fn run_sys_worker(
             if toggle {
                 toggle_mic_mute_blocking();
             }
-            let _ = mic_tx.send(read_mic_muted());
-            crate::wake::notify();
+            if todo.announce_mic {
+                let _ = mic_tx.send(read_mic_muted());
+                crate::wake::notify();
+            }
         }
         if !todo.media.is_empty() {
             for act in todo.media {
@@ -1521,6 +1536,34 @@ mod tests {
         assert_eq!((louder.volume, louder.toggle_mute), (Some(40), None));
         let muted = batch(vec![SysCmd::SetVolume(40), mute()]);
         assert_eq!((muted.volume, muted.toggle_mute), (Some(40), Some(true)));
+        // The microphone key shows the result, the button in the panel does so itself.
+        let mic = |announce| SysCmd::ToggleMicMute { announce };
+        assert!(batch(vec![mic(true)]).announce_mic);
+        assert!(!batch(vec![mic(false)]).announce_mic);
+        let twice = batch(vec![mic(true), mic(false)]);
+        assert_eq!((twice.toggle_mic, twice.announce_mic), (Some(false), true));
+    }
+
+    #[test]
+    fn a_switch_that_did_not_work_is_shown_as_it_was() {
+        let mut status = SystemStatus::default();
+        let before = status.clone();
+        let mut todo = Todo::default();
+        todo.add(SysCmd::WifiSwitched(true), &mut status);
+        todo.add(
+            SysCmd::Network(NetStatus {
+                kind: before.net_kind,
+                label: before.net_label.clone(),
+                wifi_enabled: false,
+            }),
+            &mut status,
+        );
+        // Nothing changed for the worker, but the panel shows "on" by now.
+        assert_eq!(status, before);
+        assert!(todo.answer);
+        let mut todo = Todo::default();
+        todo.add(SysCmd::BluetoothSwitched(true), &mut status);
+        assert!(todo.answer);
     }
 
     #[test]

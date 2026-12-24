@@ -278,8 +278,6 @@ struct ShellApp {
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
     sys_worker: SystemWorker,
-    /// The microphone key was pressed and the answer to it is not in yet.
-    mic_key_pressed: bool,
     battery_watch: BatteryWatch,
     /// Id of the battery warning shown last, 0 if there is none.
     battery_notification: u32,
@@ -1392,9 +1390,7 @@ impl ShellApp {
             }
         }
         if let Some(muted) = self.sys_worker.poll_mic_muted() {
-            if std::mem::take(&mut self.mic_key_pressed) {
-                self.show_osd(OsdKind::Mic { muted }, qh);
-            }
+            self.show_osd(OsdKind::Mic { muted }, qh);
         }
         if let Some(items) = self.tray_worker.poll_latest() {
             if items != self.tray_items {
@@ -2217,8 +2213,7 @@ impl ShellApp {
             }
             "mic_mute" => {
                 // Shown once it is known whether the microphone is on or off now.
-                self.sys_worker.toggle_mic_mute();
-                self.mic_key_pressed = true;
+                self.sys_worker.toggle_mic_mute(true);
             }
             "media_play_pause" => {
                 self.sys_worker.media_control("play-pause");
@@ -2965,7 +2960,6 @@ fn main() {
         notify_daemon,
         system_status,
         sys_worker,
-        mic_key_pressed: false,
         battery_watch: BatteryWatch::default(),
         battery_notification: 0,
         tray_items: Vec::new(),

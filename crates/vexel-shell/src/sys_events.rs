@@ -3,7 +3,7 @@
 //! Instead of spawning `nmcli`, `bluetoothctl`, `playerctl`, `wpctl` and the Python
 //! `powerprofilesctl` every few seconds, the shell subscribes to change notifications:
 //!
-//! - **system bus:** `PropertiesChanged` from NetworkManager, BlueZ power-profiles-daemon
+//! - **system bus:** `PropertiesChanged` from NetworkManager, BlueZ, power-profiles-daemon
 //!   and UPower
 //! - **session bus:** MPRIS `PropertiesChanged` + player `NameOwnerChanged`
 //! - **audio:** one long-lived `pactl subscribe` child (works with PipeWire's pulse server)

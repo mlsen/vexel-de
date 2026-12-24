@@ -1056,7 +1056,7 @@ impl PointerHandler for ShellApp {
                                 self.sys_worker.set_default_source(name);
                             }
                             Some(QuickSettingsHit::AudioToggleMicMute) => {
-                                self.sys_worker.toggle_mic_mute();
+                                self.sys_worker.toggle_mic_mute(false);
                                 self.sys_worker.refresh_audio_devices();
                             }
                             Some(QuickSettingsHit::MediaPrev) => {
