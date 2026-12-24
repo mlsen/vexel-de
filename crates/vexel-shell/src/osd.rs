@@ -7,11 +7,26 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsdKind {
-    Volume { pct: u8, muted: bool },
-    Brightness { pct: u8 },
-    Desktop { current: u8, total: u8 },
-    Layout { code: [u8; 4], len: u8 },
-    MicToggle,
+    Volume {
+        pct: u8,
+        muted: bool,
+    },
+    Brightness {
+        pct: u8,
+    },
+    Desktop {
+        current: u8,
+        total: u8,
+    },
+    Layout {
+        code: [u8; 4],
+        len: u8,
+    },
+    /// `None`: there is no microphone.
+    Mic {
+        muted: Option<bool>,
+    },
+    /// Catalogue key of the text.
     Media(&'static str),
     Copied,
 }
@@ -172,7 +187,7 @@ pub fn render_osd(
             };
             (
                 "WS",
-                format!("Desktop {current}"),
+                vexel_i18n::tf("shell.osd.desktop", &[("desktop", &current.to_string())]),
                 format!("{current} / {total}"),
                 Some(pct),
                 accent,
@@ -182,20 +197,21 @@ pub fn render_osd(
             let s_code = std::str::from_utf8(&code[..len as usize]).unwrap_or("US");
             (
                 "KB",
-                format!("Layout: {s_code}"),
+                vexel_i18n::t("shell.osd.keyboard_layout"),
                 s_code.to_string(),
                 None,
                 accent,
             )
         }
-        OsdKind::MicToggle => (
-            "MIC",
-            "Microphone Mute".to_string(),
-            String::new(),
-            None,
-            warn,
-        ),
-        OsdKind::Media(lbl) => ("MED", lbl.to_string(), String::new(), None, accent),
+        OsdKind::Mic { muted } => {
+            let (key, col) = match muted {
+                Some(true) => ("shell.osd.mic_off", err),
+                Some(false) => ("shell.osd.mic_on", accent),
+                None => ("shell.osd.mic_missing", warn),
+            };
+            ("MIC", vexel_i18n::t(key), String::new(), None, col)
+        }
+        OsdKind::Media(key) => ("MED", vexel_i18n::t(key), String::new(), None, accent),
         OsdKind::Copied => (
             "OK",
             vexel_i18n::t("ux.copied_toast"),
@@ -337,5 +353,32 @@ mod tests {
         // Interior center must be painted opaque/semi-opaque
         let mid = ((OSD_HEIGHT * OSD_WIDTH * 2 + OSD_WIDTH) * 4) as usize;
         assert!(canvas.as_rgba_bytes()[mid + 3] > 200);
+    }
+
+    #[test]
+    fn microphone_and_media_keys_have_texts() {
+        for key in [
+            "mic_off",
+            "mic_on",
+            "mic_missing",
+            "media_play_pause",
+            "media_next",
+            "media_previous",
+            "keyboard_layout",
+        ] {
+            let key = format!("shell.osd.{key}");
+            assert_ne!(vexel_i18n::t(&key), key);
+        }
+
+        // On and off can be told apart at a glance.
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let mut text = TextEngine::new();
+        let mut render = |muted| {
+            let mut canvas = Canvas::new(OSD_WIDTH, OSD_HEIGHT).unwrap();
+            render_osd(&mut canvas, &mut text, &theme, OsdKind::Mic { muted }, 1.0);
+            canvas.as_rgba_bytes().to_vec()
+        };
+        assert_ne!(render(Some(true)), render(Some(false)));
     }
 }

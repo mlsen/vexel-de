@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::process::Output;
 use std::sync::atomic::Ordering;
@@ -236,10 +237,31 @@ impl Queues {
 /// seconds, and volume, brightness and media keys must not wait for that.
 pub struct SystemWorker {
     queues: Queues,
-    status_rx: Receiver<SystemStatus>,
+    status_rx: Receiver<(SystemStatus, Changes)>,
     net_rx: Receiver<NetUpdate>,
     bt_rx: Receiver<BtUpdate>,
     audio_rx: Receiver<AudioSnapshot>,
+    mic_rx: Receiver<Option<bool>>,
+    /// What the user changed here so far.
+    sent: Cell<Changes>,
+}
+
+/// Counts the user's changes to what the shell shows right away. A status that was read
+/// before the latest of them holds an older value.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Changes {
+    audio: u64,
+    brightness: u64,
+}
+
+impl Changes {
+    fn count(&mut self, cmd: &SysCmd) {
+        match cmd {
+            SysCmd::SetVolume(_) | SysCmd::ToggleMute => self.audio += 1,
+            SysCmd::SetBrightness(_) => self.brightness += 1,
+            _ => {}
+        }
+    }
 }
 
 impl SystemWorker {
@@ -247,10 +269,11 @@ impl SystemWorker {
         let (sys_tx, sys_cmds) = mpsc::channel::<SysCmd>();
         let (net_cmd_tx, net_cmds) = mpsc::channel::<NetCmd>();
         let (bt_cmd_tx, bt_cmds) = mpsc::channel::<BtCmd>();
-        let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
+        let (status_tx, status_rx) = mpsc::channel::<(SystemStatus, Changes)>();
         let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
         let (bt_tx, bt_rx) = mpsc::channel::<BtUpdate>();
         let (audio_tx, audio_rx) = mpsc::channel::<AudioSnapshot>();
+        let (mic_tx, mic_rx) = mpsc::channel::<Option<bool>>();
         let queues = Queues {
             sys: sys_tx,
             net: net_cmd_tx,
@@ -268,7 +291,7 @@ impl SystemWorker {
             .name("vexel-sys-worker".into())
             .spawn({
                 let coverage = Arc::clone(&coverage);
-                move || run_sys_worker(sys_cmds, &coverage, &status_tx, &audio_tx)
+                move || run_sys_worker(sys_cmds, &coverage, &status_tx, &audio_tx, &mic_tx)
             });
         let _ = thread::Builder::new()
             .name("vexel-net-worker".into())
@@ -290,7 +313,16 @@ impl SystemWorker {
             net_rx,
             bt_rx,
             audio_rx,
+            mic_rx,
+            sent: Cell::default(),
         }
+    }
+
+    fn change(&self, cmd: SysCmd) {
+        let mut sent = self.sent.get();
+        sent.count(&cmd);
+        self.sent.set(sent);
+        let _ = self.queues.sys.send(cmd);
     }
 
     pub fn request_refresh(&self) {
@@ -300,11 +332,11 @@ impl SystemWorker {
     }
 
     pub fn set_volume(&self, pct: u8) {
-        let _ = self.queues.sys.send(SysCmd::SetVolume(pct.min(100)));
+        self.change(SysCmd::SetVolume(pct.min(100)));
     }
 
     pub fn toggle_mute(&self) {
-        let _ = self.queues.sys.send(SysCmd::ToggleMute);
+        self.change(SysCmd::ToggleMute);
     }
 
     pub fn toggle_mic_mute(&self) {
@@ -324,10 +356,7 @@ impl SystemWorker {
     }
 
     pub fn set_brightness(&self, pct: u8) {
-        let _ = self
-            .queues
-            .sys
-            .send(SysCmd::SetBrightness(pct.clamp(2, 100)));
+        self.change(SysCmd::SetBrightness(pct.clamp(2, 100)));
     }
 
     pub fn toggle_bluetooth(&self, currently_powered: bool) {
@@ -389,12 +418,25 @@ impl SystemWorker {
         let _ = self.queues.sys.send(SysCmd::SetPowerProfile(profile));
     }
 
-    pub fn poll_latest(&self) -> Option<SystemStatus> {
-        let mut latest = None;
-        while let Ok(st) = self.status_rx.try_recv() {
-            latest = Some(st);
+    /// The latest status. Volume and brightness stay as in `shown` while a change the user
+    /// made is still on its way: what was read before it must not take a step back.
+    pub fn poll_latest(&self, shown: &SystemStatus) -> Option<SystemStatus> {
+        let (mut status, seen) = self.status_rx.try_iter().last()?;
+        let sent = self.sent.get();
+        if seen.audio < sent.audio {
+            status.volume_pct = shown.volume_pct;
+            status.muted = shown.muted;
         }
-        latest
+        if seen.brightness < sent.brightness {
+            status.brightness_pct = shown.brightness_pct;
+        }
+        Some(status)
+    }
+
+    /// Whether the microphone is muted now, after it was switched. The inner `None`: there
+    /// is no microphone.
+    pub fn poll_mic_muted(&self) -> Option<Option<bool>> {
+        self.mic_rx.try_iter().last()
     }
 
     pub fn poll_net_update(&self) -> Option<NetUpdate> {
@@ -498,17 +540,86 @@ impl Reads {
     }
 }
 
+/// What a batch of commands comes down to: of several values only the last one counts, of
+/// key presses every single one.
+#[derive(Default)]
+struct Todo {
+    reads: Reads,
+    /// The panel shows the user's choice already: answer with what is really so, even if
+    /// that is what it was before.
+    answer: bool,
+    volume: Option<u8>,
+    brightness: Option<u8>,
+    /// Set if the key was pressed; `false` if the presses cancel each other out.
+    toggle_mute: Option<bool>,
+    toggle_mic: Option<bool>,
+    media: Vec<&'static str>,
+    audio_devices: bool,
+    sink: Option<String>,
+    source: Option<String>,
+    profile: Option<PowerProfile>,
+}
+
+impl Todo {
+    fn add(&mut self, cmd: SysCmd, status: &mut SystemStatus) {
+        match cmd {
+            SysCmd::Refresh => {
+                self.reads = Reads::ALL;
+                self.answer = true;
+            }
+            SysCmd::Event(ev) => match ev {
+                SysEvent::Media => self.reads.media = true,
+                SysEvent::Audio => self.reads.audio = true,
+                SysEvent::Power => self.reads.power = true,
+                SysEvent::Battery => self.reads.battery = true,
+                SysEvent::Time => {
+                    crate::time::mark_time_changed();
+                    crate::wake::notify();
+                }
+                // Go to their own workers.
+                SysEvent::Net | SysEvent::Bluetooth => {}
+            },
+            SysCmd::SetVolume(v) => {
+                self.volume = Some(v);
+                // Setting the volume turns the sound on, whatever the mute key did before.
+                self.toggle_mute = None;
+            }
+            SysCmd::ToggleMute => self.toggle_mute = Some(!self.toggle_mute.unwrap_or(false)),
+            SysCmd::ToggleMicMute => self.toggle_mic = Some(!self.toggle_mic.unwrap_or(false)),
+            SysCmd::MediaControl(act) => self.media.push(act),
+            SysCmd::SetBrightness(b) => self.brightness = Some(b),
+            SysCmd::RefreshAudio => self.audio_devices = true,
+            SysCmd::SetDefaultSink(name) => self.sink = Some(name),
+            SysCmd::SetDefaultSource(name) => self.source = Some(name),
+            SysCmd::SetPowerProfile(p) => self.profile = Some(p),
+            SysCmd::WifiSwitched(on) => status.wifi_enabled = on,
+            SysCmd::BluetoothSwitched(on) => {
+                status.bluetooth.powered = on;
+                status.bluetooth.connected_name = None;
+            }
+            SysCmd::Network(net) => {
+                status.net_kind = net.kind;
+                status.net_label = net.label;
+                status.wifi_enabled = net.wifi_enabled;
+            }
+            SysCmd::Bluetooth(bt) => status.bluetooth = bt,
+        }
+    }
+}
+
 /// Volume, brightness, media, power profile and battery, plus putting together what the
 /// other workers report.
 fn run_sys_worker(
     commands: Receiver<SysCmd>,
     coverage: &EventCoverage,
-    status_tx: &Sender<SystemStatus>,
+    status_tx: &Sender<(SystemStatus, Changes)>,
     audio_tx: &Sender<AudioSnapshot>,
+    mic_tx: &Sender<Option<bool>>,
 ) {
     let mut status = SystemStatus::default();
+    let mut seen = Changes::default();
     Reads::ALL.update(&mut status);
-    if status_tx.send(status.clone()).is_err() {
+    if status_tx.send((status.clone(), seen)).is_err() {
         return;
     }
     crate::wake::notify();
@@ -528,92 +639,57 @@ fn run_sys_worker(
         }
 
         let before = status.clone();
-        let mut reads = Reads::default();
-        // The panel shows the user's choice already: answer with what is really so, even if
-        // that is what it was before.
-        let mut answer = false;
-        let mut volume: Option<u8> = None;
-        let mut bright: Option<u8> = None;
-        let mut toggle_mute = false;
-        let mut toggle_mic = false;
-        let mut media_ctrl: Option<&'static str> = None;
-        let mut audio_devices = false;
-        let mut sink: Option<String> = None;
-        let mut source: Option<String> = None;
-        let mut profile: Option<PowerProfile> = None;
-
+        let mut todo = Todo::default();
         for cmd in batch {
-            match cmd {
-                SysCmd::Refresh => {
-                    reads = Reads::ALL;
-                    answer = true;
-                }
-                SysCmd::Event(ev) => match ev {
-                    SysEvent::Media => reads.media = true,
-                    SysEvent::Audio => reads.audio = true,
-                    SysEvent::Power => reads.power = true,
-                    SysEvent::Battery => reads.battery = true,
-                    SysEvent::Time => {
-                        crate::time::mark_time_changed();
-                        crate::wake::notify();
-                    }
-                    // Go to their own workers.
-                    SysEvent::Net | SysEvent::Bluetooth => {}
-                },
-                SysCmd::SetVolume(v) => volume = Some(v),
-                SysCmd::ToggleMute => toggle_mute = !toggle_mute,
-                SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
-                SysCmd::MediaControl(act) => media_ctrl = Some(act),
-                SysCmd::SetBrightness(b) => bright = Some(b),
-                SysCmd::RefreshAudio => audio_devices = true,
-                SysCmd::SetDefaultSink(name) => sink = Some(name),
-                SysCmd::SetDefaultSource(name) => source = Some(name),
-                SysCmd::SetPowerProfile(p) => profile = Some(p),
-                SysCmd::WifiSwitched(on) => status.wifi_enabled = on,
-                SysCmd::BluetoothSwitched(on) => {
-                    status.bluetooth.powered = on;
-                    status.bluetooth.connected_name = None;
-                }
-                SysCmd::Network(net) => {
-                    status.net_kind = net.kind;
-                    status.net_label = net.label;
-                    status.wifi_enabled = net.wifi_enabled;
-                }
-                SysCmd::Bluetooth(bt) => status.bluetooth = bt,
-            }
+            seen.count(&cmd);
+            todo.add(cmd, &mut status);
         }
+        let Todo {
+            mut reads,
+            mut answer,
+            mut audio_devices,
+            ..
+        } = todo;
 
-        if let Some(pct) = volume {
+        if let Some(pct) = todo.volume {
             set_audio_volume_blocking(pct);
             reads.audio = true;
             answer = true;
         }
-        if let Some(pct) = bright {
+        if let Some(pct) = todo.brightness {
             set_brightness_blocking(pct);
             reads.brightness = true;
             answer = true;
         }
-        if toggle_mute {
-            toggle_audio_mute_blocking();
+        if let Some(toggle) = todo.toggle_mute {
+            if toggle {
+                toggle_audio_mute_blocking();
+            }
             reads.audio = true;
             answer = true;
         }
-        if toggle_mic {
-            toggle_mic_mute_blocking();
+        if let Some(toggle) = todo.toggle_mic {
+            if toggle {
+                toggle_mic_mute_blocking();
+            }
+            let _ = mic_tx.send(read_mic_muted());
+            crate::wake::notify();
         }
-        if let Some(act) = media_ctrl {
-            let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+        if !todo.media.is_empty() {
+            for act in todo.media {
+                let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+            }
             thread::sleep(Duration::from_millis(120));
             reads.media = true;
             answer = true;
         }
-        if let Some(name) = sink {
+        if let Some(name) = todo.sink {
             let _ = audio::set_default_sink(&name);
             audio_devices = true;
             reads.audio = true;
             answer = true;
         }
-        if let Some(name) = source {
+        if let Some(name) = todo.source {
             let _ = audio::set_default_source(&name);
             audio_devices = true;
         }
@@ -621,7 +697,7 @@ fn run_sys_worker(
             let _ = audio_tx.send(audio::query_audio_snapshot());
             crate::wake::notify();
         }
-        if let Some(p) = profile {
+        if let Some(p) = todo.profile {
             let _ = power::set_power_profile(p);
             reads.power = true;
             answer = true;
@@ -640,7 +716,7 @@ fn run_sys_worker(
         reads.update(&mut status);
         // Only wake the UI when something visible actually changed.
         if answer || status != before {
-            if status_tx.send(status.clone()).is_err() {
+            if status_tx.send((status.clone(), seen)).is_err() {
                 return;
             }
             crate::wake::notify();
@@ -955,6 +1031,20 @@ fn toggle_mic_mute_blocking() {
         &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"],
         t,
     );
+}
+
+fn read_mic_muted() -> Option<bool> {
+    let t = Duration::from_millis(900);
+    if let Some(out) = run_cmd_output_timeout("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"], t)
+        .filter(|o| o.status.success())
+    {
+        if let Some((_, muted)) = parse_wpctl_volume(&String::from_utf8_lossy(&out.stdout)) {
+            return Some(muted);
+        }
+    }
+    run_cmd_output_timeout("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"], t)
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("yes"))
 }
 
 fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
@@ -1339,18 +1429,93 @@ fn toggle_bluetooth_blocking(currently_powered: bool) {
 mod tests {
     use super::*;
 
+    fn worker(queues: Queues, status_rx: Receiver<(SystemStatus, Changes)>) -> SystemWorker {
+        SystemWorker {
+            queues,
+            status_rx,
+            net_rx: mpsc::channel().1,
+            bt_rx: mpsc::channel().1,
+            audio_rx: mpsc::channel().1,
+            mic_rx: mpsc::channel().1,
+            sent: Cell::default(),
+        }
+    }
+
+    #[test]
+    fn an_older_reading_does_not_undo_what_the_user_just_set() {
+        let (sys, sys_cmds) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let queues = Queues {
+            sys,
+            net: mpsc::channel().0,
+            bt: mpsc::channel().0,
+        };
+        let worker = worker(queues, status_rx);
+        let status = |volume_pct, brightness_pct| SystemStatus {
+            volume_pct,
+            brightness_pct: Some(brightness_pct),
+            ..SystemStatus::default()
+        };
+        let mut seen = Changes::default();
+        let mut shown = status(50, 50);
+
+        // The worker has handled the first press and is reading back when the second one comes.
+        worker.set_volume(55);
+        seen.count(&sys_cmds.try_recv().unwrap());
+        worker.set_volume(60);
+        shown.volume_pct = 60;
+        let mut read = status(55, 40);
+        read.net_label = "home".into();
+        status_tx.send((read, seen)).unwrap();
+        let next = worker.poll_latest(&shown).unwrap();
+        assert_eq!((next.volume_pct, next.brightness_pct), (60, Some(40)));
+        assert_eq!(next.net_label, "home");
+        shown = next;
+
+        worker.set_brightness(45);
+        shown.brightness_pct = Some(45);
+        seen.count(&sys_cmds.try_recv().unwrap());
+        status_tx.send((status(59, 40), seen)).unwrap();
+        let next = worker.poll_latest(&shown).unwrap();
+        assert_eq!((next.volume_pct, next.brightness_pct), (59, Some(45)));
+
+        // Once everything is handled, the real values count.
+        seen.count(&sys_cmds.try_recv().unwrap());
+        status_tx.send((status(59, 44), seen)).unwrap();
+        assert_eq!(worker.poll_latest(&shown), Some(status(59, 44)));
+        assert_eq!(worker.poll_latest(&shown), None);
+    }
+
+    #[test]
+    fn every_key_press_of_a_batch_counts() {
+        let batch = |cmds: Vec<SysCmd>| {
+            let mut todo = Todo::default();
+            for cmd in cmds {
+                todo.add(cmd, &mut SystemStatus::default());
+            }
+            todo
+        };
+        let media = SysCmd::MediaControl;
+        assert_eq!(
+            batch(vec![media("next"), media("next"), media("previous")]).media,
+            ["next", "next", "previous"]
+        );
+        let mute = || SysCmd::ToggleMute;
+        assert_eq!(batch(vec![mute(), mute(), mute()]).toggle_mute, Some(true));
+        assert_eq!(batch(vec![mute(), mute()]).toggle_mute, Some(false));
+        // "Louder" after "mute" turns the sound on; the other way round it stays off.
+        let louder = batch(vec![mute(), SysCmd::SetVolume(40)]);
+        assert_eq!((louder.volume, louder.toggle_mute), (Some(40), None));
+        let muted = batch(vec![SysCmd::SetVolume(40), mute()]);
+        assert_eq!((muted.volume, muted.toggle_mute), (Some(40), Some(true)));
+    }
+
     #[test]
     fn slow_actions_never_stand_in_front_of_volume_and_brightness() {
         let (sys, sys_cmds) = mpsc::channel();
         let (net, net_cmds) = mpsc::channel();
         let (bt, bt_cmds) = mpsc::channel();
-        let worker = SystemWorker {
-            queues: Queues { sys, net, bt },
-            status_rx: mpsc::channel().1,
-            net_rx: mpsc::channel().1,
-            bt_rx: mpsc::channel().1,
-            audio_rx: mpsc::channel().1,
-        };
+        let worker = worker(Queues { sys, net, bt }, mpsc::channel().1);
         worker.connect_wifi("home".into(), None);
         worker.toggle_vpn("u".into(), false);
         worker.disconnect_net_device("wlan0".into());

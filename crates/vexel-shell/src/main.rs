@@ -277,6 +277,8 @@ struct ShellApp {
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
     sys_worker: SystemWorker,
+    /// The microphone key was pressed and the answer to it is not in yet.
+    mic_key_pressed: bool,
     battery_watch: BatteryWatch,
     /// Id of the battery warning shown last, 0 if there is none.
     battery_notification: u32,
@@ -1313,7 +1315,7 @@ impl ShellApp {
     }
 
     fn drain_system_status(&mut self, qh: &QueueHandle<Self>) {
-        if let Some(next) = self.sys_worker.poll_latest() {
+        if let Some(next) = self.sys_worker.poll_latest(&self.system_status) {
             if next != self.system_status {
                 self.system_status = next;
                 self.sync_taskbar_status_fields();
@@ -1354,6 +1356,11 @@ impl ShellApp {
                 qs.state.audio_snapshot = snap;
                 qs.state.audio_loading = false;
                 qs.dirty = true;
+            }
+        }
+        if let Some(muted) = self.sys_worker.poll_mic_muted() {
+            if std::mem::take(&mut self.mic_key_pressed) {
+                self.show_osd(OsdKind::Mic { muted }, qh);
             }
         }
         if let Some(items) = self.tray_worker.poll_latest() {
@@ -2176,20 +2183,21 @@ impl ShellApp {
                 );
             }
             "mic_mute" => {
+                // Shown once it is known whether the microphone is on or off now.
                 self.sys_worker.toggle_mic_mute();
-                self.show_osd(OsdKind::MicToggle, qh);
+                self.mic_key_pressed = true;
             }
             "media_play_pause" => {
                 self.sys_worker.media_control("play-pause");
-                self.show_osd(OsdKind::Media("Play / Pause"), qh);
+                self.show_osd(OsdKind::Media("shell.osd.media_play_pause"), qh);
             }
             "media_next" => {
                 self.sys_worker.media_control("next");
-                self.show_osd(OsdKind::Media("Next Track"), qh);
+                self.show_osd(OsdKind::Media("shell.osd.media_next"), qh);
             }
             "media_prev" => {
                 self.sys_worker.media_control("previous");
-                self.show_osd(OsdKind::Media("Previous Track"), qh);
+                self.show_osd(OsdKind::Media("shell.osd.media_previous"), qh);
             }
             "bright_up" => {
                 if let Some(cur) = self.system_status.brightness_pct {
@@ -2906,6 +2914,7 @@ fn main() {
         notify_daemon,
         system_status,
         sys_worker,
+        mic_key_pressed: false,
         battery_watch: BatteryWatch::default(),
         battery_notification: 0,
         tray_items: Vec::new(),
