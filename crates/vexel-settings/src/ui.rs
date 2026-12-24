@@ -1716,7 +1716,7 @@ pub fn filtered_nav_pages(search_query: &str) -> Vec<SettingsPage> {
 mod tests {
     use super::*;
     use crate::backend::{bundled_theme_choices, read_host_info};
-    use vexel_protocol::sys::network::NetDeviceInfo;
+    use vexel_protocol::sys::network::{NetDeviceInfo, SavedConnection, WifiNetwork};
 
     /// Everything a page shows, with default content to be changed by the test.
     struct Window {
@@ -1933,6 +1933,49 @@ mod tests {
                     assert!(apart, "{name}: {a:?} {b:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_saved_connection_and_visible_network_can_be_reached() {
+        let mut window = Window::new();
+        let snap = &mut window.net.snapshot;
+        snap.available = true;
+        snap.wifi_enabled = true;
+        for i in 0..40 {
+            snap.saved_connections.push(SavedConnection {
+                name: format!("WLAN {i}"),
+                uuid: format!("u{i}"),
+                kind: "802-11-wireless".into(),
+                device: String::new(),
+                active: false,
+                autoconnect: true,
+                is_vpn: false,
+                ip4_method: "auto".into(),
+                ip4_addr: String::new(),
+                ip4_gateway: String::new(),
+                ip4_dns: String::new(),
+            });
+            snap.wifi_networks.push(WifiNetwork {
+                ssid: format!("WLAN {i}"),
+                bssid: String::new(),
+                signal: 60,
+                security: if i % 2 == 0 { "WPA2" } else { "" }.into(),
+                in_use: false,
+                saved: true,
+                freq_mhz: 5180,
+            });
+        }
+        let size = (1040, 740, 1.0);
+        window.draw("network-full", size, SettingsPage::Network, |_| {});
+        for hit in [
+            SettingsHit::NetWifiAction(39),
+            SettingsHit::NetDeleteConn("u39".into()),
+        ] {
+            assert!(
+                window.renderer.scroll_to_show(&hit, 0.0).is_some(),
+                "{hit:?}"
+            );
         }
     }
 

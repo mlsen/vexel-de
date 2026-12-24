@@ -718,7 +718,7 @@ impl SettingsRenderer {
                 c_accent,
                 c_border,
             );
-            for uri in snap.discovered_uris.iter().take(10) {
+            for uri in &snap.discovered_uris {
                 let rh = 40.0 * s;
                 text.draw_text_ellipsized(
                     canvas,

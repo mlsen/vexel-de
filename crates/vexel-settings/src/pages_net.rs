@@ -553,7 +553,7 @@ impl SettingsRenderer {
             cy += rh;
             self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
-            for (idx, ap) in snap.wifi_networks.iter().take(14).enumerate() {
+            for (idx, ap) in snap.wifi_networks.iter().enumerate() {
                 let rh = 46.0 * s;
                 if ap.in_use {
                     canvas.fill_rounded_rect(
@@ -959,7 +959,7 @@ impl SettingsRenderer {
             );
             self.track_bottom(cy + rh);
         } else {
-            for conn in snap.saved_connections.iter().take(16) {
+            for conn in &snap.saved_connections {
                 let rh = 44.0 * s;
                 let by = cy + (rh - 26.0 * s) * 0.5;
                 let kind_short = match conn.kind.as_str() {

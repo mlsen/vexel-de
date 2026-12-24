@@ -432,7 +432,7 @@ impl SettingsRenderer {
             );
             self.track_bottom(cy + rh);
         } else {
-            for dev in nearby.into_iter().take(14) {
+            for dev in nearby {
                 let rh = 46.0 * s;
                 let pair_hit = SettingsHit::BtPair(dev.mac.clone());
                 self.draw_action_btn(
