@@ -1172,6 +1172,8 @@ mount_point_move = "Ein eingehängtes Laufwerk kann nicht verschoben werden."
 read_crashed = "Ordner konnte nicht gelesen werden (interner Fehler)"
 source_gone = "„{path}“ gibt es nicht mehr"
 target_appeared = "Am Ziel ist inzwischen etwas mit diesem Namen aufgetaucht. Es wurde nicht angetastet."
+job_crashed = "Interner Fehler, der Vorgang wurde abgebrochen"
+mount_point_delete = "Ein eingehängtes Laufwerk wird nicht gelöscht. Bitte zuerst aushängen."
 
 [files.ops]
 conflict_title = "Datei existiert bereits"
@@ -1869,6 +1871,8 @@ delete = "Löschen"
 scanning_initial = "Scanne Verzeichnis..."
 scanning = "Scanne: {bytes} · {files} Dateien · {dirs} Ordner"
 ready = "{size} · {items} Objekte · gescannt in {ms} ms"
+removing = "Entferne \"{name}\"…"
+removing_row = "wird entfernt…"
 trashed = "\"{name}\" in den Papierkorb verschoben"
 deleted = "\"{name}\" endgültig gelöscht"
 
@@ -1957,6 +1961,9 @@ done_delete = "Konto gelöscht"
 [install.gpu]
 nvidia_too_old = "Diese NVIDIA-Karte ist zu alt für NVIDIAs Treiber. Sie läuft mit dem freien Treiber; lass die Auswahl auf „Auto“ oder dem anderen Grafikchip."
 
+[install.check]
+failed = "Auf den Datenträger wurde nichts geschrieben: Die Konfiguration für diesen Computer lässt sich so nicht bauen. Ändere die Auswahl unter Hardware & Profile und versuch es erneut. Grund: {reason}"
+
 [install.kb]
 applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern."
 not_live = "Keine Live-Sitzung: Das Layout gilt nur für das installierte System. Hier tippst du weiter mit {active}."
@@ -1966,6 +1973,7 @@ typing_with = "Getippt mit dem Tastaturlayout {layout}; ein anderes wählst du u
 [install.phase]
 bootloader = "Bootloader installieren…"
 cancelled = "Installation abgebrochen"
+checking = "Konfiguration prüfen; auf den Datenträger wird noch nichts geschrieben…"
 
 [install.quit]
 button = "Installer beenden"

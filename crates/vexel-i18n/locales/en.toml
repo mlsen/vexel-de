@@ -1172,6 +1172,8 @@ mount_point_move = "A mounted drive cannot be moved."
 read_crashed = "Could not read the folder (internal error)"
 source_gone = "“{path}” no longer exists"
 target_appeared = "Something with this name has appeared at the target in the meantime. It was left alone."
+job_crashed = "Internal error, the operation was stopped"
+mount_point_delete = "A mounted drive is not deleted. Please unmount it first."
 
 [files.ops]
 conflict_title = "File already exists"
@@ -1869,6 +1871,8 @@ delete = "Delete"
 scanning_initial = "Scanning directory..."
 scanning = "Scanning: {bytes} · {files} files · {dirs} folders"
 ready = "{size} · {items} items · scanned in {ms} ms"
+removing = "Removing \"{name}\"…"
+removing_row = "being removed…"
 trashed = "Moved \"{name}\" to Trash"
 deleted = "Permanently deleted \"{name}\""
 
@@ -1957,6 +1961,9 @@ done_delete = "Account deleted"
 [install.gpu]
 nvidia_too_old = "This NVIDIA card is too old for NVIDIA's driver. It works with the free driver; keep “Auto” or the other graphics chip selected."
 
+[install.check]
+failed = "Nothing was written to the disk: the configuration for this computer cannot be built like this. Change the selection under Hardware & Profiles and try again. Reason: {reason}"
+
 [install.kb]
 applied = "This session types with the layout now, the password fields included."
 not_live = "Not a live session: the layout only applies to the installed system. Here you keep typing with {active}."
@@ -1966,6 +1973,7 @@ typing_with = "Typed with the keyboard layout {layout}; pick another one under R
 [install.phase]
 bootloader = "Installing the boot loader…"
 cancelled = "Installation cancelled"
+checking = "Checking the configuration; nothing is written to the disk yet…"
 
 [install.quit]
 button = "Quit installer"
