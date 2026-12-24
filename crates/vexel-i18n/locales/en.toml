@@ -936,6 +936,9 @@ default_set = "Default app set to {app}"
 
 [sys.managed]
 applied = "VEXEL OS system configuration applied"
+applied_units_failed = "The new system is in place and your change is saved, but these services did not start: {units}."
+applied_with_errors = "The new system is in place and your change is saved, but switching to it reported errors."
+log_saved = "Log: {path}"
 saved = "Saved /etc/nixos/vexel-managed.nix"
 apply_failed = "Failed to apply /etc/nixos/vexel-managed.nix"
 script_failed = "Failed to run the apply script as root: {error}"

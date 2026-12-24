@@ -2897,7 +2897,8 @@ fn main() {
                         app.managed_nix_dirty = false;
                         app.managed_nix = applied.clone();
                         app.managed_nix_base = applied;
-                        app.set_status(msg);
+                        // May name services that did not start: leave time to read it.
+                        app.set_status_for(msg, Duration::from_secs(20));
                     }
                     // A failed rebuild or a declined password prompt: the switches keep the
                     // user's edits and Apply stays highlighted, so say why for a while. What

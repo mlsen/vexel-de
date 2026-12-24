@@ -612,7 +612,10 @@ pub fn system_flake_ref(flake_dir: &str) -> String {
 /// on (empty string = the file must not exist yet), `$3` `1` to run `nixos-rebuild switch`,
 /// `$4` the flake to build (see [`system_flake_ref`]; `/etc/nixos` when missing).
 /// Refuses to write when the live file changed since it was read, replaces it atomically
-/// (`mv` within `/etc/nixos`) and restores the previous file when the rebuild fails.
+/// (`mv` within `/etc/nixos`) and restores the previous file when the rebuild fails. A failure
+/// after the system profile was switched (typically a service that does not start) keeps the
+/// new file: the system was built from it, and with the old one the next rebuild would
+/// silently take the change back. The script then succeeds and says so in its last line.
 pub const MANAGED_APPLY_SCRIPT: &str = r#"set -eu
 export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
 src="$1"
@@ -640,11 +643,16 @@ cat "$src" > "$new"
 chmod 0644 "$new"
 mv -f "$new" "$target"
 if [ "$rebuild" = 1 ]; then
+  profile=/nix/var/nix/profiles/system
+  before=$(readlink -f "$profile" || true)
   echo "==> nixos-rebuild switch --flake $flake"
   if ! nixos-rebuild switch --flake "$flake"; then
-    if [ -n "$backup" ]; then mv -f "$backup" "$target"; else rm -f "$target"; fi
-    echo "nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored." >&2
-    exit 1
+    if [ "$(readlink -f "$profile" || true)" = "$before" ]; then
+      if [ -n "$backup" ]; then mv -f "$backup" "$target"; else rm -f "$target"; fi
+      echo "nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored." >&2
+      exit 1
+    fi
+    echo "==> switched to the new system, but activating it reported errors; /etc/nixos/vexel-managed.nix was kept." >&2
   fi
 fi
 if [ -n "$backup" ]; then rm -f "$backup"; fi
@@ -844,6 +852,10 @@ const MANAGED_APPLY_STALE: i32 = 3;
 /// What [`MANAGED_APPLY_SCRIPT`] prints before it starts the rebuild.
 const REBUILD_MARKER: &str = "==> nixos-rebuild";
 
+/// What [`MANAGED_APPLY_SCRIPT`] prints when the new system is in place, but activating it
+/// failed in part.
+const SWITCHED_WITH_ERRORS_MARKER: &str = "==> switched to the new system, but";
+
 /// Why applying `vexel-managed.nix` failed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedApplyFailure {
@@ -996,6 +1008,31 @@ fn managed_apply_failure(log: &str, log_path: Option<&Path>) -> ManagedApplyFail
     }
 }
 
+/// The status text for a system that was switched while its activation reported errors: names
+/// the units that did not start, as far as the output does, and where the output was saved.
+fn switched_with_errors_text(log: &str, log_path: Option<&Path>) -> String {
+    let units = log
+        .lines()
+        .map(clean_log_line)
+        .filter_map(|l| {
+            l.split_once("the following units failed:")
+                .map(|(_, units)| units.trim().to_string())
+        })
+        .find(|units| !units.is_empty());
+    let mut text = match units {
+        Some(units) => vexel_i18n::tf("sys.managed.applied_units_failed", &[("units", &units)]),
+        None => vexel_i18n::t("sys.managed.applied_with_errors"),
+    };
+    if let Some(path) = log_path.filter(|p| save_rebuild_log(p, log).is_ok()) {
+        text.push(' ');
+        text.push_str(&vexel_i18n::tf(
+            "sys.managed.log_saved",
+            &[("path", &path.display().to_string())],
+        ));
+    }
+    text
+}
+
 /// Runs `cmd` with stdout and stderr on one pipe, so the output keeps the order in which it
 /// was written.
 fn run_with_merged_output(
@@ -1036,6 +1073,10 @@ pub fn apply_managed_nix_detailed(
     drop(staged);
 
     match out {
+        Ok((status, log)) if status.success() && log.contains(SWITCHED_WITH_ERRORS_MARKER) => Ok((
+            switched_with_errors_text(&log, rebuild_log_path().as_deref()),
+            merged,
+        )),
         Ok((status, _)) if status.success() => Ok((
             vexel_i18n::t(if rebuild {
                 "sys.managed.applied"
@@ -1158,6 +1199,89 @@ mod tests {
             rebuild_flake_ref("/etc/nixos", Some(odd), "x"),
             "/etc/nixos"
         );
+    }
+
+    /// Runs the apply script in a sandbox directory with a `nixos-rebuild` made of `body`
+    /// (`$PROFILE` is the system profile). Returns exit status, output and the file after it.
+    fn run_apply_script(label: &str, body: &str) -> (i32, String, String) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("vexel-apply-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let etc = dir.join("etc");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&etc).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(etc.join("vexel-managed.nix"), "old\n").unwrap();
+        fs::write(dir.join("new"), "new\n").unwrap();
+        fs::write(dir.join("expected"), "old\n").unwrap();
+        for system in ["system-1", "system-2"] {
+            fs::create_dir(dir.join(system)).unwrap();
+        }
+        let profile = dir.join("profile");
+        symlink(dir.join("system-1"), &profile).unwrap();
+        let tool = bin.join("nixos-rebuild");
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nPROFILE={}\nNEXT={}\n{body}\n",
+                profile.display(),
+                dir.join("system-2").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = MANAGED_APPLY_SCRIPT
+            .replace("/etc/nixos", &etc.display().to_string())
+            .replace(
+                "/nix/var/nix/profiles/system",
+                &profile.display().to_string(),
+            )
+            .replace(
+                "export PATH=\"",
+                &format!("export PATH=\"{}:", bin.display()),
+            );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script, "apply"])
+            .arg(dir.join("new"))
+            .arg(dir.join("expected"))
+            .args(["1", "flake"]);
+        let (status, log) = run_with_merged_output(cmd).unwrap();
+        let file = fs::read_to_string(etc.join("vexel-managed.nix")).unwrap();
+        assert_eq!(
+            fs::read_dir(&etc).unwrap().count(),
+            1,
+            "no backup or staged file is left behind"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        (status.code().unwrap(), log, file)
+    }
+
+    #[test]
+    fn apply_script_keeps_the_file_the_running_system_was_built_from() {
+        // The build fails: nothing was switched, the old file comes back.
+        let (code, log, file) = run_apply_script("build", "echo 'error: boom' >&2; exit 1");
+        assert_eq!((code, file.as_str()), (1, "old\n"));
+        assert!(log.contains("was restored"), "{log}");
+
+        // The system was switched, then a service did not start.
+        let (code, log, file) = run_apply_script(
+            "activate",
+            "ln -sfn \"$NEXT\" \"$PROFILE\"\n\
+             echo 'warning: the following units failed: foo.service' >&2; exit 4",
+        );
+        assert_eq!((code, file.as_str()), (0, "new\n"), "{log}");
+        assert!(!log.contains("was restored"), "{log}");
+        assert!(log.contains(SWITCHED_WITH_ERRORS_MARKER), "{log}");
+        assert!(switched_with_errors_text(&log, None).contains("foo.service"));
+        assert_eq!(
+            switched_with_errors_text("bootloader trouble", None),
+            vexel_i18n::t("sys.managed.applied_with_errors")
+        );
+
+        let (code, _, file) = run_apply_script("ok", "ln -sfn \"$NEXT\" \"$PROFILE\"");
+        assert_eq!((code, file.as_str()), (0, "new\n"));
     }
 
     #[test]
