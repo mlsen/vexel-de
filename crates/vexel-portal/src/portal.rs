@@ -225,7 +225,8 @@ fn opt_accept_label(options: &Options) -> Option<String> {
             out.push(c);
         }
     }
-    Some(out)
+    // Without any text the file dialog has a better name for the button.
+    (!out.trim().is_empty()).then_some(out)
 }
 
 fn opt_path(options: &Options, key: &str) -> Option<PathBuf> {
@@ -393,5 +394,7 @@ mod tests {
         assert_eq!(label("a__b").as_deref(), Some("a_b"));
         assert_eq!(label("Öffnen_").as_deref(), Some("Öffnen"));
         assert_eq!(label("Importieren").as_deref(), Some("Importieren"));
+        assert_eq!(label(""), None);
+        assert_eq!(label("_"), None);
     }
 }
