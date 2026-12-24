@@ -62,14 +62,16 @@ use crate::notifications::{
 };
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
-use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
+use crate::popup_menu::{
+    render_tooltip, tray_menu_entries, PopupMenuAction, PopupMenuEntry, PopupMenuState,
+};
 use crate::quick_settings::{
     quick_settings_height, QuickSettingsHit, QuickSettingsState, QuickSettingsView, QS_WIDTH,
 };
 use crate::system::{NetKind, SystemStatus, SystemWorker};
 use crate::taskbar::{PinnedAppEntry, TaskbarDragVisual, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
-use crate::tray::{TrayItem, TrayMenuEntry, TrayWorker};
+use crate::tray::{TrayItem, TrayWorker};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -1200,8 +1202,22 @@ impl ShellApp {
     }
 
     fn execute_popup_action(&mut self, action: PopupMenuAction, qh: &QueueHandle<Self>) {
+        // The menu stays until its submenu is there to take its place.
+        if let PopupMenuAction::TraySubmenu {
+            service,
+            menu_path,
+            anchor_x,
+            path,
+            ..
+        } = action
+        {
+            self.tray_worker
+                .open_submenu(service, menu_path, anchor_x, path);
+            return;
+        }
         self.close_popup_menu();
         match action {
+            PopupMenuAction::TraySubmenu { .. } => {}
             PopupMenuAction::TrayMenuEvent {
                 service,
                 menu_path,
@@ -1344,39 +1360,17 @@ impl ShellApp {
                 }
             }
         }
-        if let Some(resp) = self.tray_worker.poll_menu() {
-            let service = resp.service.clone();
-            let menu_path = resp.menu_path.clone();
-            let entries: Vec<PopupMenuEntry> = resp
-                .entries
-                .into_iter()
-                .map(|e| match e {
-                    TrayMenuEntry::Separator => PopupMenuEntry::Separator,
-                    TrayMenuEntry::Item {
-                        id,
-                        label,
-                        enabled,
-                        checked,
-                    } => {
-                        let lower = label.to_ascii_lowercase();
-                        let danger = lower == "quit" || lower == "exit" || lower == "beenden";
-                        PopupMenuEntry::Item {
-                            label,
-                            shortcut: None,
-                            enabled,
-                            checked,
-                            danger,
-                            action: PopupMenuAction::TrayMenuEvent {
-                                service: service.clone(),
-                                menu_path: menu_path.clone(),
-                                item_id: id,
-                            },
-                        }
-                    }
-                })
-                .collect();
+        // A submenu whose menu was closed in the meantime is no longer wanted.
+        let menu_open = self.popup_menu.is_some();
+        if let Some(resp) = self
+            .tray_worker
+            .poll_menu()
+            .filter(|m| m.path.is_empty() || menu_open)
+        {
+            let anchor_x = resp.anchor_x;
+            let entries = tray_menu_entries(resp);
             let primary_out = self.primary_bar().map(|b| b.wl_output.clone());
-            self.open_popup_menu(entries, resp.anchor_x, None, primary_out.as_ref(), qh);
+            self.open_popup_menu(entries, anchor_x, None, primary_out.as_ref(), qh);
         }
     }
 

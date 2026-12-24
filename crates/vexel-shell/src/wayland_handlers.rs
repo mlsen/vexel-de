@@ -450,6 +450,16 @@ impl KeyboardHandler for ShellApp {
                     }
                     self.draw_dirty(qh);
                 }
+                Keysym::Left | Keysym::Right => {
+                    let forward = event.keysym == Keysym::Right;
+                    let act = self
+                        .popup_menu
+                        .as_ref()
+                        .and_then(|p| p.state.submenu_action(forward));
+                    if let Some(action) = act {
+                        self.execute_popup_action(action, qh);
+                    }
+                }
                 Keysym::Return | Keysym::KP_Enter => {
                     let act = self
                         .popup_menu

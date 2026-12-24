@@ -68,6 +68,8 @@ pub enum TrayMenuEntry {
         label: String,
         enabled: bool,
         checked: bool,
+        /// Opens further entries instead of doing something itself.
+        submenu: bool,
     },
 }
 
@@ -76,6 +78,8 @@ pub struct TrayMenuResponse {
     pub service: String,
     pub menu_path: String,
     pub anchor_x: i32,
+    /// Number and name of the submenus on the way here; empty for the menu itself.
+    pub path: Vec<(i32, String)>,
     pub entries: Vec<TrayMenuEntry>,
 }
 
@@ -84,6 +88,7 @@ pub enum TrayCommand {
     Activate {
         service: String,
         object_path: String,
+        menu_path: Option<String>,
         x: i32,
         y: i32,
     },
@@ -106,6 +111,12 @@ pub enum TrayCommand {
         anchor_x: i32,
         x: i32,
         y: i32,
+    },
+    FetchSubmenu {
+        service: String,
+        menu_path: String,
+        anchor_x: i32,
+        path: Vec<(i32, String)>,
     },
     TriggerMenuItem {
         service: String,
@@ -376,25 +387,34 @@ fn build_sni_item(
     }))
 }
 
-fn fetch_dbusmenu_entries(conn: &Connection, service: &str, menu_path: &str) -> Vec<TrayMenuEntry> {
+/// Reads the menu, or the submenu `parent` of it (0 is the menu itself).
+fn fetch_dbusmenu_entries(
+    conn: &Connection,
+    service: &str,
+    menu_path: &str,
+    parent: i32,
+) -> Vec<TrayMenuEntry> {
     let Ok(proxy) = Proxy::new(conn, service, menu_path, "com.canonical.dbusmenu") else {
         return Vec::new();
     };
     // Notify app before reading layout (some Qt/GTK apps populate lazily in AboutToShow)
-    let _: Result<bool, _> = proxy.call("AboutToShow", &(0i32,));
+    let _: Result<bool, _> = proxy.call("AboutToShow", &(parent,));
 
     let prop_names: Vec<&str> = Vec::new();
     let Ok((_rev, root)) = proxy
         .call::<_, _, (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>(
             "GetLayout",
-            &(0i32, 2i32, prop_names),
+            &(parent, 2i32, prop_names),
         )
     else {
         return Vec::new();
     };
+    parse_menu_items(root.2)
+}
 
+fn parse_menu_items(children: Vec<OwnedValue>) -> Vec<TrayMenuEntry> {
     let mut entries = Vec::new();
-    for child_val in root.2 {
+    for child_val in children {
         let Ok(st) = Structure::try_from(child_val) else {
             continue;
         };
@@ -442,15 +462,39 @@ fn fetch_dbusmenu_entries(conn: &Connection, service: &str, menu_path: &str) -> 
             .and_then(|v| i32::try_from(v).ok())
             .map(|n| n == 1)
             .unwrap_or(false);
+        let has_children = matches!(fields.get(2), Some(Value::Array(a)) if !a.is_empty());
+        let submenu = has_children
+            || props
+                .get("children-display")
+                .and_then(|v| <&str>::try_from(v).ok())
+                == Some("submenu");
 
         entries.push(TrayMenuEntry::Item {
             id,
             label,
             enabled,
             checked,
+            submenu,
         });
     }
     entries
+}
+
+/// Whether the program answered that it has no `Activate` (libappindicator offers a menu
+/// only). A program that is merely slow must not get its menu opened on top.
+fn activate_not_offered(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            name.as_str() != "org.freedesktop.DBus.Error.NoReply"
+        }
+        zbus::Error::FDO(err) => matches!(
+            **err,
+            zbus::fdo::Error::UnknownMethod(_)
+                | zbus::fdo::Error::UnknownInterface(_)
+                | zbus::fdo::Error::NotSupported(_)
+        ),
+        _ => false,
+    }
 }
 
 fn query_host_watcher_items(conn: &Connection) -> Vec<String> {
@@ -683,6 +727,7 @@ impl TrayWorker {
                         Ok(TrayCommand::Activate {
                             service,
                             object_path,
+                            menu_path,
                             x,
                             y,
                         }) => {
@@ -692,7 +737,20 @@ impl TrayWorker {
                                 object_path.as_str(),
                                 "org.kde.StatusNotifierItem",
                             ) {
-                                let _: Result<(), _> = proxy.call("Activate", &(x, y));
+                                let activated: Result<(), _> = proxy.call("Activate", &(x, y));
+                                match (activated, menu_path) {
+                                    (Err(err), Some(menu_path)) if activate_not_offered(&err) => {
+                                        pending.push_front(TrayCommand::FetchMenu {
+                                            service: service.clone(),
+                                            object_path: object_path.clone(),
+                                            menu_path,
+                                            anchor_x: x,
+                                            x,
+                                            y,
+                                        });
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         Ok(TrayCommand::SecondaryActivate {
@@ -735,14 +793,16 @@ impl TrayWorker {
                             x,
                             y,
                         }) => {
-                            let entries = fetch_dbusmenu_entries(&conn, &service, &menu_path);
+                            let entries = fetch_dbusmenu_entries(&conn, &service, &menu_path, 0);
                             if !entries.is_empty() {
                                 let _ = menu_tx.send(TrayMenuResponse {
                                     service,
                                     menu_path,
                                     anchor_x,
+                                    path: Vec::new(),
                                     entries,
                                 });
+                                crate::wake::notify();
                             } else if let Ok(proxy) = Proxy::new(
                                 &conn,
                                 service.as_str(),
@@ -753,6 +813,24 @@ impl TrayWorker {
                                     let _: Result<(), _> = proxy.call("SecondaryActivate", &(x, y));
                                 }
                             }
+                        }
+                        Ok(TrayCommand::FetchSubmenu {
+                            service,
+                            menu_path,
+                            anchor_x,
+                            path,
+                        }) => {
+                            let parent = path.last().map(|(id, _)| *id).unwrap_or(0);
+                            let entries =
+                                fetch_dbusmenu_entries(&conn, &service, &menu_path, parent);
+                            let _ = menu_tx.send(TrayMenuResponse {
+                                service,
+                                menu_path,
+                                anchor_x,
+                                path,
+                                entries,
+                            });
+                            crate::wake::notify();
                         }
                         Ok(TrayCommand::TriggerMenuItem {
                             service,
@@ -825,6 +903,7 @@ impl TrayWorker {
         let _ = self.cmd_tx.send(TrayCommand::Activate {
             service: item.service.clone(),
             object_path: item.object_path.clone(),
+            menu_path: item.menu_path.clone(),
             x,
             y,
         });
@@ -866,6 +945,21 @@ impl TrayWorker {
                 y,
             });
         }
+    }
+
+    pub fn open_submenu(
+        &self,
+        service: String,
+        menu_path: String,
+        anchor_x: i32,
+        path: Vec<(i32, String)>,
+    ) {
+        let _ = self.cmd_tx.send(TrayCommand::FetchSubmenu {
+            service,
+            menu_path,
+            anchor_x,
+            path,
+        });
     }
 
     pub fn trigger_menu_item(&self, service: String, menu_path: String, item_id: i32) {
@@ -956,6 +1050,60 @@ mod tests {
         let trimmed = pix.normalize_bounds();
         assert_eq!((trimmed.width, trimmed.height), (2, 2));
         assert!((trimmed.opaque_fill_ratio() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn icons_without_activate_are_recognised() {
+        let answer = |name: &str| {
+            let call = zbus::Message::method_call("/Item", "Activate")
+                .unwrap()
+                .build(&(1i32, 2i32))
+                .unwrap();
+            let reply = zbus::Message::error(&call.header(), name)
+                .unwrap()
+                .build(&"no such method")
+                .unwrap();
+            zbus::Error::from(reply)
+        };
+        let unknown = answer("org.freedesktop.DBus.Error.UnknownMethod");
+        assert!(activate_not_offered(&unknown), "{unknown:?}");
+        assert!(!activate_not_offered(&answer(
+            "org.freedesktop.DBus.Error.NoReply"
+        )));
+        let slow = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(!activate_not_offered(&zbus::Error::from(slow)));
+    }
+
+    #[test]
+    fn menu_items_with_children_are_submenus() {
+        type Props<'a> = HashMap<&'a str, Value<'a>>;
+        let item = |id: i32, props: Props<'static>, children: Vec<Value<'static>>| {
+            OwnedValue::try_from(Value::from((id, props, children))).unwrap()
+        };
+        let label = |l: &'static str| HashMap::from([("label", Value::from(l))]);
+        let child = Value::from((21i32, label("Office"), Vec::<Value<'_>>::new()));
+        let mut lazy = label("Recent");
+        lazy.insert("children-display", Value::from("submenu"));
+        let entries = parse_menu_items(vec![
+            item(1, label("_Settings"), Vec::new()),
+            item(2, label("VPN Connections"), vec![child]),
+            item(3, lazy, Vec::new()),
+        ]);
+        let entry = |id, label: &str, submenu| TrayMenuEntry::Item {
+            id,
+            label: label.into(),
+            enabled: true,
+            checked: false,
+            submenu,
+        };
+        assert_eq!(
+            entries,
+            [
+                entry(1, "Settings", false),
+                entry(2, "VPN Connections", true),
+                entry(3, "Recent", true),
+            ]
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::taskbar::HitRect;
+use crate::tray::{TrayMenuEntry, TrayMenuResponse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupMenuAction {
@@ -9,6 +10,14 @@ pub enum PopupMenuAction {
         service: String,
         menu_path: String,
         item_id: i32,
+    },
+    /// Shows a submenu of a tray menu, or goes `back` to the menu it belongs to.
+    TraySubmenu {
+        service: String,
+        menu_path: String,
+        anchor_x: i32,
+        path: Vec<(i32, String)>,
+        back: bool,
     },
     ToggleWindow(u64),
     MaximizeWindow(u64),
@@ -41,6 +50,75 @@ pub enum PopupMenuEntry {
         danger: bool,
         action: PopupMenuAction,
     },
+}
+
+/// The entries of a tray menu. A submenu starts with the way back to where it was opened.
+pub fn tray_menu_entries(menu: TrayMenuResponse) -> Vec<PopupMenuEntry> {
+    let submenu = |path: Vec<(i32, String)>, back: bool| PopupMenuAction::TraySubmenu {
+        service: menu.service.clone(),
+        menu_path: menu.menu_path.clone(),
+        anchor_x: menu.anchor_x,
+        path,
+        back,
+    };
+    let mut entries = Vec::with_capacity(menu.entries.len() + 2);
+    if let Some(((_, name), parents)) = menu.path.split_last() {
+        entries.push(PopupMenuEntry::Item {
+            label: format!("‹  {name}"),
+            shortcut: None,
+            enabled: true,
+            checked: false,
+            danger: false,
+            action: submenu(parents.to_vec(), true),
+        });
+        entries.push(PopupMenuEntry::Separator);
+    }
+    for entry in menu.entries {
+        entries.push(match entry {
+            TrayMenuEntry::Separator => PopupMenuEntry::Separator,
+            TrayMenuEntry::Item {
+                id,
+                label,
+                enabled,
+                checked,
+                submenu: true,
+            } => {
+                let mut path = menu.path.clone();
+                path.push((id, label.clone()));
+                PopupMenuEntry::Item {
+                    label,
+                    shortcut: Some("›".into()),
+                    enabled,
+                    checked,
+                    danger: false,
+                    action: submenu(path, false),
+                }
+            }
+            TrayMenuEntry::Item {
+                id,
+                label,
+                enabled,
+                checked,
+                submenu: false,
+            } => {
+                let lower = label.to_ascii_lowercase();
+                let danger = lower == "quit" || lower == "exit" || lower == "beenden";
+                PopupMenuEntry::Item {
+                    label,
+                    shortcut: None,
+                    enabled,
+                    checked,
+                    danger,
+                    action: PopupMenuAction::TrayMenuEvent {
+                        service: menu.service.clone(),
+                        menu_path: menu.menu_path.clone(),
+                        item_id: id,
+                    },
+                }
+            }
+        });
+    }
+    entries
 }
 
 pub struct PopupMenuState {
@@ -160,6 +238,18 @@ impl PopupMenuState {
         } else if next >= self.scroll_offset + 12 {
             self.scroll_offset = next.saturating_sub(11);
         }
+    }
+
+    /// What the right (`forward`) and left arrow keys do in a menu with submenus.
+    pub fn submenu_action(&self, forward: bool) -> Option<PopupMenuAction> {
+        let is = |action: &PopupMenuAction, want_back: bool| matches!(action, PopupMenuAction::TraySubmenu { back, .. } if *back == want_back);
+        if forward {
+            return self.selected_action().filter(|a| is(a, false));
+        }
+        self.entries.iter().find_map(|e| match e {
+            PopupMenuEntry::Item { action, .. } if is(action, true) => Some(action.clone()),
+            _ => None,
+        })
     }
 
     pub fn selected_action(&self) -> Option<PopupMenuAction> {
@@ -297,10 +387,11 @@ impl PopupMenuState {
                         );
                     }
 
-                    let sc_w = if shortcut.is_some() {
-                        (62.0 * s).round() as i32
-                    } else {
-                        0
+                    let sc_w = match shortcut {
+                        // The mark of a submenu needs no more than its own width.
+                        Some(sc) if sc.chars().count() == 1 => (14.0 * s).round() as i32,
+                        Some(_) => (62.0 * s).round() as i32,
+                        None => 0,
                     };
                     let lbl_x = rect.x + (8.0 * s) as i32 + if *checked { check_w } else { 0 };
                     let lbl_w = (rect.x + rect.w - lbl_x - sc_w - (8.0 * s) as i32).max(16);
@@ -502,6 +593,55 @@ mod tests {
         ]);
         assert_eq!(menu.entries.len(), 3);
         assert!(matches!(menu.entries[1], PopupMenuEntry::Separator));
+    }
+
+    #[test]
+    fn tray_submenus_lead_in_and_back_out() {
+        let item = |id, label: &str, submenu| TrayMenuEntry::Item {
+            id,
+            label: label.into(),
+            enabled: true,
+            checked: false,
+            submenu,
+        };
+        let response = |path: Vec<(i32, String)>, entries| TrayMenuResponse {
+            service: ":1.5".into(),
+            menu_path: "/Menu".into(),
+            anchor_x: 40,
+            path,
+            entries,
+        };
+        let target = |action: PopupMenuAction| match action {
+            PopupMenuAction::TraySubmenu { path, .. } => path,
+            other => panic!("{other:?}"),
+        };
+
+        let mut menu = PopupMenuState::new(tray_menu_entries(response(
+            Vec::new(),
+            vec![item(1, "Settings", false), item(2, "VPN", true)],
+        )));
+        assert_eq!(menu.entries.len(), 2);
+        assert_eq!(menu.submenu_action(false), None);
+        menu.hovered = Some(0);
+        assert_eq!(menu.submenu_action(true), None);
+        menu.hovered = Some(1);
+        let vpn = target(menu.submenu_action(true).unwrap());
+        assert_eq!(vpn, [(2, "VPN".to_string())]);
+
+        let menu = PopupMenuState::new(tray_menu_entries(response(
+            vpn,
+            vec![item(21, "Office", false), item(22, "More", true)],
+        )));
+        // Back, separator, two entries.
+        assert_eq!(menu.entries.len(), 4);
+        assert!(target(menu.submenu_action(false).unwrap()).is_empty());
+        assert!(matches!(
+            &menu.entries[2],
+            PopupMenuEntry::Item {
+                action: PopupMenuAction::TrayMenuEvent { item_id: 21, .. },
+                ..
+            }
+        ));
     }
 
     #[test]
