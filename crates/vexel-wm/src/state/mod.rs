@@ -2181,24 +2181,34 @@ impl VexelState {
         self.move_window_to_desktop(window, next);
     }
 
+    /// The monitor `delta` steps to the right (negative: left) of the one `window` is on,
+    /// going round at the ends. `None` if that is the same one.
+    fn neighbour_output(&self, window: &Window, delta: i8) -> Option<Output> {
+        // `outputs` starts with the primary monitor, wherever that one stands.
+        let mut row = self.outputs.clone();
+        row.sort_by_key(|o| {
+            let loc = self.output_geometry_or_default(Some(o)).loc;
+            (loc.x, loc.y)
+        });
+        let cur_out = self.destination_output(window)?;
+        let cur_idx = row.iter().position(|o| *o == cur_out)?;
+        let next_idx = (cur_idx as i32 + delta as i32).rem_euclid(row.len() as i32) as usize;
+        (next_idx != cur_idx).then(|| row.swap_remove(next_idx))
+    }
+
     pub fn move_window_to_monitor(&mut self, window: &Window, delta: i8) {
-        if self.outputs.len() <= 1 {
+        let Some(target_out) = self.neighbour_output(window, delta) else {
             return;
-        }
-        let cur_out = self.output_for_window(window);
-        let cur_idx = cur_out
-            .as_ref()
-            .and_then(|co| self.outputs.iter().position(|o| o == co))
-            .unwrap_or(0);
-        let n = self.outputs.len() as i32;
-        let next_idx = (cur_idx as i32 + delta as i32).rem_euclid(n) as usize;
-        if next_idx == cur_idx {
-            return;
-        }
-        let target_out = self.outputs[next_idx].clone();
+        };
+        let cur_out = self.destination_output(window);
         self.sync_window_preferred_scale(window, &target_out);
-        if let Some(zone) = self.window_snap(window) {
-            self.snap_window_on_output(window, Some(&target_out), zone);
+        if self.window_is_fullscreen(window) {
+            self.raise_window(window);
+            self.refit_fullscreen_window(window, &target_out);
+        } else if let Some(zone) = self.window_snap(window) {
+            // Not `snap_window_on_output`: that would restore a maximized window.
+            self.raise_window(window);
+            self.apply_snap(window, Some(&target_out), zone, false);
         } else {
             let old_area = self.usable_work_area_for(cur_out.as_ref());
             let new_area = self.usable_work_area_for(Some(&target_out));
@@ -2241,7 +2251,7 @@ impl VexelState {
                 self.snap_window(window, SnapZone::BottomRight);
             }
             Some(SnapZone::BottomLeft | SnapZone::BottomRight) => {
-                let out = self.output_for_window(window);
+                let out = self.destination_output(window);
                 let area = self.usable_work_area_for(out.as_ref());
                 let tb_h = if self.window_has_ssd(window) {
                     self.theme.geometry.titlebar_height.max(26) as i32
@@ -2305,19 +2315,23 @@ impl VexelState {
             (Some(SnapZone::BottomRight), SnapZone::Maximize) => {
                 self.snap_window(window, SnapZone::Right);
             }
-            (Some(SnapZone::Left), SnapZone::Left) if self.outputs.len() > 1 => {
-                self.move_window_to_monitor(window, -1);
-                let out = self.output_for_window(window);
-                self.snap_window_on_output(window, out.as_ref(), SnapZone::Right);
+            (Some(SnapZone::Left), SnapZone::Left) => {
+                self.snap_onto_neighbour(window, -1, SnapZone::Right);
             }
-            (Some(SnapZone::Right), SnapZone::Right) if self.outputs.len() > 1 => {
-                self.move_window_to_monitor(window, 1);
-                let out = self.output_for_window(window);
-                self.snap_window_on_output(window, out.as_ref(), SnapZone::Left);
+            (Some(SnapZone::Right), SnapZone::Right) => {
+                self.snap_onto_neighbour(window, 1, SnapZone::Left);
             }
             _ => {
                 self.snap_window(window, requested);
             }
+        }
+    }
+
+    /// Already at the edge of its monitor: over to the near half of the next one.
+    fn snap_onto_neighbour(&mut self, window: &Window, delta: i8, zone: SnapZone) {
+        if let Some(target_out) = self.neighbour_output(window, delta) {
+            self.sync_window_preferred_scale(window, &target_out);
+            self.snap_window_on_output(window, Some(&target_out), zone);
         }
     }
 
@@ -2920,7 +2934,7 @@ impl VexelState {
     }
 
     pub fn snap_window(&mut self, window: &Window, zone: SnapZone) {
-        let out = self.output_for_window(window);
+        let out = self.destination_output(window);
         self.snap_window_on_output(window, out.as_ref(), zone);
     }
 
@@ -4570,11 +4584,10 @@ mod tests {
         assert_eq!(state.focused_window().as_ref(), Some(&c));
     }
 
-    #[test]
-    fn removing_an_output_closes_its_layer_surfaces() {
-        let (_ev, mut display, mut state) = make_test_state();
-        let second = Output::new(
-            "TEST-2".into(),
+    /// One more monitor, to the right of the others.
+    fn add_output(state: &mut VexelState, name: &str, size: (i32, i32)) -> Output {
+        let output = Output::new(
+            name.into(),
             PhysicalProperties {
                 size: (600, 340).into(),
                 subpixel: Subpixel::Unknown,
@@ -4582,18 +4595,94 @@ mod tests {
                 model: "Test".into(),
             },
         );
-        let mode = OutputMode {
-            size: (1920, 1080).into(),
-            refresh: 60_000,
-        };
-        second.change_current_state(
-            Some(mode),
+        output.change_current_state(
+            Some(OutputMode {
+                size: size.into(),
+                refresh: 60_000,
+            }),
             Some(Transform::Normal),
             Some(smithay::output::Scale::Fractional(1.0)),
             None,
         );
-        state.outputs.push(second.clone());
+        state.outputs.push(output.clone());
         state.relayout_outputs();
+        output
+    }
+
+    /// Where the window is going to be once the client has its new size.
+    fn destination(state: &VexelState, window: &Window) -> Rectangle<i32, Logical> {
+        let loc = match meta_of(state, window).pending_location {
+            Some((_, loc, _)) => loc,
+            None => state.space.element_location(window).unwrap(),
+        };
+        Rectangle::new(loc, asked_size(window))
+    }
+
+    #[test]
+    fn windows_keep_their_state_on_the_way_to_another_monitor() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        let first = state.primary_output().unwrap();
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
+        let geometry = |state: &VexelState, o: &Output| state.space.output_geometry(o).unwrap();
+
+        state.snap_window(&window, SnapZone::Maximize);
+        state.move_window_to_monitor(&window, 1);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+        assert_eq!(destination(&state, &window), geometry(&state, &second));
+        // Pressed again before the client followed: on to the next one, round the end.
+        state.move_window_to_monitor(&window, 1);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+        assert_eq!(destination(&state, &window), geometry(&state, &first));
+
+        state.set_window_fullscreen(&window, Some(&first), true);
+        state.move_window_to_monitor(&window, 1);
+        assert!(state.window_is_fullscreen(&window));
+        assert_eq!(destination(&state, &window), geometry(&state, &second));
+    }
+
+    #[test]
+    fn snapping_on_at_the_edge_goes_to_the_monitor_on_that_side() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        add_output(&mut state, "TEST-2", (1920, 1080));
+        add_output(&mut state, "TEST-3", (1280, 1024));
+        // From left to right: TEST-1, TEST-2 (primary), TEST-3.
+        state.outputs.swap(0, 1);
+        let half = |state: &VexelState, name: &str, right: bool| {
+            let mut g = state
+                .space
+                .output_geometry(&state.output_by_name(name).unwrap())
+                .unwrap();
+            g.size.w /= 2;
+            g.loc.x += if right { g.size.w } else { 0 };
+            g
+        };
+
+        state.smart_keyboard_snap(&window, SnapZone::Right);
+        assert_eq!(destination(&state, &window), half(&state, "TEST-1", true));
+        for (name, right) in [
+            ("TEST-2", false),
+            ("TEST-2", true),
+            ("TEST-3", false),
+            ("TEST-3", true),
+            ("TEST-1", false),
+        ] {
+            state.smart_keyboard_snap(&window, SnapZone::Right);
+            assert_eq!(destination(&state, &window), half(&state, name, right));
+        }
+        for (name, right) in [("TEST-3", true), ("TEST-3", false), ("TEST-2", true)] {
+            state.smart_keyboard_snap(&window, SnapZone::Left);
+            assert_eq!(destination(&state, &window), half(&state, name, right));
+        }
+    }
+
+    #[test]
+    fn removing_an_output_closes_its_layer_surfaces() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
         let first = state.primary_output().unwrap();
         let second_geo = state.space.output_geometry(&second).unwrap();
 
