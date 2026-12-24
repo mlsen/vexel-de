@@ -173,16 +173,7 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
     let _ = std::thread::Builder::new()
         .name("vexel-fileop".into())
         .spawn(move || {
-            let mut w = Worker {
-                id,
-                cancel: worker_cancel,
-                events,
-                answers: answer_rx,
-                policy_file: None,
-                policy_dir: None,
-                progress: Progress::default(),
-                last_report: Instant::now() - PROGRESS_EVERY,
-            };
+            let mut w = Worker::new(id, worker_cancel, events, answer_rx);
             let result = w.run(spec);
             let _ = w.events.send(JobEvent::Done(result));
             crate::waker::wake();
@@ -291,23 +282,22 @@ enum Abort {
 }
 
 impl Worker {
-    /// FIFOs are recreated (reading one would block until a writer appears);
-    /// sockets and device nodes cannot be copied as data and are an error.
-    fn copy_special(
-        &mut self,
-        src: &Path,
-        dst: &Path,
-        meta: &fs::Metadata,
-        replace: bool,
-    ) -> io::Result<()> {
-        use std::os::unix::fs::FileTypeExt;
-        self.progress.done_items += 1;
-        // Sockets and devices are an error, not skipped: a move to another drive
-        // would otherwise delete the source after "copying" nothing.
-        if replace && meta.file_type().is_fifo() {
-            let _ = remove_any(dst);
+    fn new(
+        id: u64,
+        cancel: Arc<AtomicBool>,
+        events: Sender<JobEvent>,
+        answers: Receiver<(ConflictChoice, bool)>,
+    ) -> Self {
+        Self {
+            id,
+            cancel,
+            events,
+            answers,
+            policy_file: None,
+            policy_dir: None,
+            progress: Progress::default(),
+            last_report: Instant::now() - PROGRESS_EVERY,
         }
-        crate::fs_ops::copy_special_node(src, dst, meta)
     }
 
     fn cancelled(&self) -> bool {
@@ -434,6 +424,11 @@ impl Worker {
                 }
             }
             self.progress.current = name.to_string_lossy().into_owned();
+            // Gone (cut and pasted before, deleted since): nothing to ask about.
+            if let Err(e) = fs::symlink_metadata(src) {
+                res.errors.push(source_error(src, &e));
+                continue;
+            }
             let mut dst = spec.dst_dir.join(&name);
             let mut replace = false;
             if fs::symlink_metadata(&dst).is_ok() {
@@ -490,59 +485,27 @@ impl Worker {
     }
 
     fn move_one(&mut self, src: &Path, dst: &Path, replace: bool) -> Result<io::Result<()>, Abort> {
-        let src_is_dir = fs::symlink_metadata(src)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let dst_is_dir = fs::symlink_metadata(dst)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if replace && src_is_dir && dst_is_dir {
+        // A source that is gone (cut, already pasted once) must fail before anything
+        // happens to the target.
+        let src_is_dir = match fs::symlink_metadata(src) {
+            Ok(m) => m.is_dir(),
+            Err(e) => return Ok(Err(e)),
+        };
+        if replace && src_is_dir && is_real_dir(dst) {
             // Merge: move the children one by one, then drop the emptied source.
-            let rd = match fs::read_dir(src) {
-                Ok(rd) => rd,
-                Err(e) => return Ok(Err(e)),
-            };
-            for entry in rd.flatten() {
-                if self.cancelled() {
-                    return Err(Abort::Cancelled);
-                }
-                let child_dst = dst.join(entry.file_name());
-                let mut child_replace = false;
-                let mut target = child_dst.clone();
-                if same_entry(&entry.path(), &child_dst) {
-                    continue;
-                }
-                if fs::symlink_metadata(&child_dst).is_ok() {
-                    match self.ask(&entry.path(), &child_dst) {
-                        ConflictChoice::Cancel => return Err(Abort::Cancelled),
-                        ConflictChoice::Skip => continue,
-                        ConflictChoice::KeepBoth => {
-                            target = unique_dest_path(dst, &entry.file_name().to_string_lossy());
-                        }
-                        ConflictChoice::Replace => child_replace = true,
-                    }
-                }
-                if let Err(e) = self.move_one(&entry.path(), &target, child_replace)? {
-                    return Ok(Err(e));
+            let ro_mode = crate::fs_ops::make_own_dir_writable(src);
+            let res = self.merge_children(src, dst);
+            if fs::remove_dir(src).is_err() {
+                if let Some(mode) = ro_mode {
+                    let _ = crate::fs_ops::set_mode(src, mode);
                 }
             }
-            let _ = fs::remove_dir(src);
-            return Ok(Ok(()));
+            return res;
         }
         if same_entry(src, dst) {
             return Ok(Ok(()));
         }
-        // A file (or link) replacing a file is one atomic rename. Removing the target
-        // first would lose it when the move then fails (source folder not writable,
-        // copy to another drive cancelled, ...). Only a folder that is in the way, or
-        // a file in the way of a folder, has to go first.
-        let in_place = replace && !src_is_dir && !dst_is_dir;
-        if replace && !in_place {
-            if let Err(e) = remove_any(dst) {
-                return Ok(Err(e));
-            }
-        }
-        match fs::rename(src, dst) {
+        match place(src, dst, replace, self.id) {
             Ok(()) => {
                 let (_, items) = measure(dst, 0);
                 self.progress.done_items += items;
@@ -550,29 +513,55 @@ impl Worker {
                 Ok(Ok(()))
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                // Other filesystem: copy, then delete the source. A failed or cancelled
-                // copy is removed again, unless the old target is still there (replaced
-                // in place: the copy only renames over it once it is complete).
-                match self.copy_tree(src, dst, in_place, 0) {
-                    Ok(Ok(())) => Ok(remove_any(src)),
-                    Ok(Err(e)) => {
-                        if !in_place {
-                            let _ = remove_any(dst);
-                        }
-                        Ok(Err(e))
-                    }
-                    Err(abort) => {
-                        if !in_place {
-                            let _ = remove_any(dst);
-                        }
-                        Err(abort)
-                    }
-                }
+                // Other filesystem: copy, then delete the source. The copy only gets
+                // its real name once it is complete, so a failed or cancelled one has
+                // nothing to clean up there: whatever has that name is not ours.
+                let copied = if src_is_dir {
+                    self.copy_dir_staged(src, dst, replace, 0)?
+                } else {
+                    self.copy_tree(src, dst, replace, 0)?
+                };
+                Ok(copied.and_then(|()| remove_any(src)))
             }
             Err(e) => Ok(Err(e)),
         }
     }
 
+    fn merge_children(&mut self, src: &Path, dst: &Path) -> Result<io::Result<()>, Abort> {
+        let entries = match list_dir(src) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        for entry in entries {
+            if self.cancelled() {
+                return Err(Abort::Cancelled);
+            }
+            let child_dst = dst.join(entry.file_name());
+            let mut child_replace = false;
+            let mut target = child_dst.clone();
+            if same_entry(&entry.path(), &child_dst) {
+                continue;
+            }
+            if fs::symlink_metadata(&child_dst).is_ok() {
+                match self.ask(&entry.path(), &child_dst) {
+                    ConflictChoice::Cancel => return Err(Abort::Cancelled),
+                    ConflictChoice::Skip => continue,
+                    ConflictChoice::KeepBoth => {
+                        target = unique_dest_path(dst, &entry.file_name().to_string_lossy());
+                    }
+                    ConflictChoice::Replace => child_replace = true,
+                }
+            }
+            if let Err(e) = self.move_one(&entry.path(), &target, child_replace)? {
+                return Ok(Err(e));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Copies `src` to `dst`. With `replace` a folder merges into an existing folder;
+    /// anything else that is there is only replaced by a complete copy. Without it
+    /// `dst` must not exist.
     fn copy_tree(
         &mut self,
         src: &Path,
@@ -590,17 +579,6 @@ impl Worker {
             Ok(m) => m,
             Err(e) => return Ok(Err(e)),
         };
-        if meta.file_type().is_symlink() {
-            let target = match fs::read_link(src) {
-                Ok(t) => t,
-                Err(e) => return Ok(Err(e)),
-            };
-            if replace {
-                let _ = remove_any(dst);
-            }
-            self.progress.done_items += 1;
-            return Ok(std::os::unix::fs::symlink(target, dst));
-        }
         if meta.is_dir() {
             if dst.starts_with(src) {
                 return Ok(Err(io::Error::new(
@@ -608,58 +586,124 @@ impl Worker {
                     "cannot copy a directory into itself",
                 )));
             }
-            let mut dst_exists = fs::symlink_metadata(dst).is_ok();
-            if dst_exists && !fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
-                // A file (or a symlink, which is not followed) is in the way of a
-                // directory: replacing removes it.
-                if let Err(e) = remove_any(dst) {
-                    return Ok(Err(e));
-                }
-                dst_exists = false;
-            }
-            if let Err(e) = fs::create_dir_all(dst) {
-                return Ok(Err(e));
-            }
-            self.progress.done_items += 1;
-            let rd = match fs::read_dir(src) {
-                Ok(rd) => rd,
-                Err(e) => return Ok(Err(e)),
+            return if replace && is_real_dir(dst) {
+                // An existing folder we merge into keeps its permissions.
+                self.progress.done_items += 1;
+                self.copy_children(src, dst, true, depth)
+            } else if replace {
+                // A file (or a symlink, which is not followed) is in the way.
+                self.copy_dir_staged(src, dst, true, depth)
+            } else {
+                self.copy_dir_new(src, dst, depth)
             };
-            for entry in rd.flatten() {
-                let child_src = entry.path();
-                let mut child_dst = dst.join(entry.file_name());
-                let mut child_replace = false;
-                if dst_exists && fs::symlink_metadata(&child_dst).is_ok() {
-                    match self.ask(&child_src, &child_dst) {
-                        ConflictChoice::Cancel => return Err(Abort::Cancelled),
-                        ConflictChoice::Skip => {
-                            let (bytes, items) = measure(&child_src, 0);
-                            self.progress.done_bytes += bytes;
-                            self.progress.done_items += items;
-                            continue;
-                        }
-                        ConflictChoice::KeepBoth => {
-                            child_dst = unique_dest_path(dst, &entry.file_name().to_string_lossy());
-                        }
-                        ConflictChoice::Replace => child_replace = true,
-                    }
-                }
-                if let Err(e) = self.copy_tree(&child_src, &child_dst, child_replace, depth + 1)? {
-                    return Ok(Err(e));
-                }
-            }
+        }
+        if meta.file_type().is_file() {
+            return self.copy_file(src, dst, &meta, replace);
+        }
+        // Symlinks, FIFOs, ...: made under a temp name as well, so replacing something
+        // does not lose it when this fails.
+        self.progress.done_items += 1;
+        let tmp = partial_path(dst, self.id);
+        let made = if meta.file_type().is_symlink() {
+            fs::read_link(src).and_then(|t| std::os::unix::fs::symlink(t, &tmp))
+        } else {
+            // FIFOs are recreated (reading one would block until a writer appears).
+            // Sockets and devices are an error, not skipped: a move to another drive
+            // would otherwise delete the source after "copying" nothing.
+            crate::fs_ops::copy_special_node(src, &tmp, &meta)
+        };
+        Ok(made.and_then(|()| {
+            place(&tmp, dst, replace, self.id).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+        }))
+    }
+
+    /// Copies the folder `src` to `dst`, which must not exist yet.
+    fn copy_dir_new(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        depth: usize,
+    ) -> Result<io::Result<()>, Abort> {
+        let made = fs::symlink_metadata(src).and_then(|m| {
+            fs::create_dir(dst).map_err(target_appeared)?;
+            Ok(m)
+        });
+        let meta = match made {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.progress.done_items += 1;
+        let res = self.copy_children(src, dst, false, depth)?;
+        if res.is_ok() {
             // Only now: a read-only source folder (e.g. from /nix/store) would
             // otherwise make its copy read-only before the children are in.
-            // An existing folder we merged into keeps its permissions.
-            if !dst_exists {
-                let _ = fs::set_permissions(dst, meta.permissions());
+            let _ = fs::set_permissions(dst, meta.permissions());
+        }
+        Ok(res)
+    }
+
+    /// [`Self::copy_dir_new`] under a temp name next to `dst`, renamed once it is
+    /// complete. On error or cancel only the temp folder is removed.
+    fn copy_dir_staged(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        replace: bool,
+        depth: usize,
+    ) -> Result<io::Result<()>, Abort> {
+        let tmp = partial_path(dst, self.id);
+        if fs::symlink_metadata(&tmp).is_ok() {
+            return Ok(Err(io::Error::from(io::ErrorKind::AlreadyExists)));
+        }
+        let res = self.copy_dir_new(src, &tmp, depth);
+        let res = match res {
+            Ok(Ok(())) => Ok(place(&tmp, dst, replace, self.id)),
+            other => other,
+        };
+        if !matches!(res, Ok(Ok(()))) {
+            let _ = remove_any(&tmp);
+        }
+        res
+    }
+
+    /// `merge`: `dst` was there before, so names in it may be taken.
+    fn copy_children(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        merge: bool,
+        depth: usize,
+    ) -> Result<io::Result<()>, Abort> {
+        let entries = match list_dir(src) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        for entry in entries {
+            let child_src = entry.path();
+            let mut child_dst = dst.join(entry.file_name());
+            let mut child_replace = false;
+            if merge && fs::symlink_metadata(&child_dst).is_ok() {
+                match self.ask(&child_src, &child_dst) {
+                    ConflictChoice::Cancel => return Err(Abort::Cancelled),
+                    ConflictChoice::Skip => {
+                        let (bytes, items) = measure(&child_src, 0);
+                        self.progress.done_bytes += bytes;
+                        self.progress.done_items += items;
+                        continue;
+                    }
+                    ConflictChoice::KeepBoth => {
+                        child_dst = unique_dest_path(dst, &entry.file_name().to_string_lossy());
+                    }
+                    ConflictChoice::Replace => child_replace = true,
+                }
             }
-            return Ok(Ok(()));
+            if let Err(e) = self.copy_tree(&child_src, &child_dst, child_replace, depth + 1)? {
+                return Ok(Err(e));
+            }
         }
-        if !meta.file_type().is_file() {
-            return Ok(self.copy_special(src, dst, &meta, replace));
-        }
-        self.copy_file(src, dst, &meta, replace)
+        Ok(Ok(()))
     }
 
     fn copy_file(
@@ -669,98 +713,146 @@ impl Worker {
         meta: &fs::Metadata,
         replace: bool,
     ) -> Result<io::Result<()>, Abort> {
+        let mut input = match File::open(src) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
         // Write next to the target and rename at the end: a cancelled or failed copy never
         // leaves a half file under the real name, and a replace is atomic.
         let tmp = partial_path(dst, self.id);
-        let res = (|| -> Result<io::Result<()>, Abort> {
-            let mut input = match File::open(src) {
-                Ok(f) => f,
+        // Exclusive (a second copy of the same name gets its own temp file) and
+        // private until the real permissions are set at the end.
+        let mut output = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let res = match self.copy_data(&mut input, &mut output, meta) {
+            Ok(Ok(())) => {
+                self.progress.done_items += 1;
+                Ok(place(&tmp, dst, replace, self.id))
+            }
+            other => other,
+        };
+        if !matches!(res, Ok(Ok(()))) {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    fn copy_data(
+        &mut self,
+        input: &mut File,
+        output: &mut File,
+        meta: &fs::Metadata,
+    ) -> Result<io::Result<()>, Abort> {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            if self.cancelled() {
+                return Err(Abort::Cancelled);
+            }
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Ok(Err(e)),
             };
-            // Exclusive (a second copy of the same name gets its own temp file) and
-            // private until the real permissions are set at the end.
-            let mut output = match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-            {
-                Ok(f) => f,
-                Err(e) => return Ok(Err(e)),
-            };
-            let mut buf = vec![0u8; CHUNK];
-            loop {
-                if self.cancelled() {
-                    return Err(Abort::Cancelled);
-                }
-                let n = match input.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if let Err(e) = output.write_all(&buf[..n]) {
-                    return Ok(Err(e));
-                }
-                self.progress.done_bytes += n as u64;
-                self.report(false);
-            }
-            let _ = output.set_permissions(meta.permissions());
-            if let Ok(mtime) = meta.modified() {
-                let _ = output.set_modified(mtime);
-            }
-            if let Err(e) = output.sync_all() {
+            if let Err(e) = output.write_all(&buf[..n]) {
                 return Ok(Err(e));
             }
-            Ok(Ok(()))
-        })();
-        match res {
-            Ok(Ok(())) => {
-                if !replace {
-                    self.progress.done_items += 1;
-                    let res = crate::fs_ops::rename_noreplace(&tmp, dst).map_err(|e| {
-                        if e.kind() == io::ErrorKind::AlreadyExists {
-                            io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                "target appeared while copying",
-                            )
-                        } else {
-                            e
-                        }
-                    });
-                    if res.is_err() {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                    return Ok(res);
-                }
-                if replace
-                    && fs::symlink_metadata(dst)
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false)
-                {
-                    if let Err(e) = crate::fs_ops::remove_dir_all_force(dst) {
-                        let _ = fs::remove_file(&tmp);
-                        return Ok(Err(e));
-                    }
-                }
-                self.progress.done_items += 1;
-                Ok(fs::rename(&tmp, dst))
-            }
-            other => {
-                let _ = fs::remove_file(&tmp);
-                other
-            }
+            self.progress.done_bytes += n as u64;
+            self.report(false);
         }
+        let _ = output.set_permissions(meta.permissions());
+        if let Ok(mtime) = meta.modified() {
+            let _ = output.set_modified(mtime);
+        }
+        Ok(output.sync_all())
     }
 }
 
-/// Temp name next to `dst`, unique per process, job and call, and never longer
-/// than the 255 bytes a file name may have (the target name is shortened in it).
+/// Every entry of `dir`. A read error half way is an error: taking the short list for
+/// the whole folder would let a move delete files it never copied.
+fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    fs::read_dir(dir)?.collect()
+}
+
+fn source_error(src: &Path, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        vexel_i18n::tf(
+            "files.err.source_gone",
+            &[("path", &src.display().to_string())],
+        )
+    } else {
+        format!("{}: {e}", src.display())
+    }
+}
+
+/// A folder itself, not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn target_appeared(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            vexel_i18n::t("files.err.target_appeared"),
+        )
+    } else {
+        e
+    }
+}
+
+/// Renames `src` to `dst`. Without `replace` nothing at `dst` is ever touched. With it
+/// a file replaces a file atomically; a folder in the way of a file (or the reverse) is
+/// moved aside first and deleted only after the rename worked, else it is put back.
+fn place(src: &Path, dst: &Path, replace: bool, job: u64) -> io::Result<()> {
+    let rename_new = || crate::fs_ops::rename_dir_aware(src, dst).map_err(target_appeared);
+    if !replace || fs::symlink_metadata(dst).is_err() {
+        return rename_new();
+    }
+    let src_is_dir = fs::symlink_metadata(src)?.is_dir();
+    match (src_is_dir, is_real_dir(dst)) {
+        (false, false) => return fs::rename(src, dst),
+        // Folders are merged by the callers, never replaced as a whole.
+        (true, true) => {
+            return Err(target_appeared(io::Error::from(
+                io::ErrorKind::AlreadyExists,
+            )))
+        }
+        _ => {}
+    }
+    let old = hidden_sibling(dst, job, "old");
+    crate::fs_ops::rename_noreplace(dst, &old)?;
+    if let Err(e) = rename_new() {
+        if crate::fs_ops::rename_noreplace(&old, dst).is_err() {
+            if let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) {
+                let free = unique_dest_path(dir, &name.to_string_lossy());
+                let _ = crate::fs_ops::rename_noreplace(&old, &free);
+            }
+        }
+        return Err(e);
+    }
+    remove_any(&old).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", old.display())))
+}
+
+/// Temp name of a copy in progress.
 fn partial_path(dst: &Path, job: u64) -> PathBuf {
+    hidden_sibling(dst, job, "part")
+}
+
+/// Hidden name next to `dst`, unique per process, job and call, and never longer
+/// than the 255 bytes a file name may have (the target name is shortened in it).
+fn hidden_sibling(dst: &Path, job: u64, ext: &str) -> PathBuf {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let suffix = format!(".{:x}-{job:x}-{n:x}.part", std::process::id());
+    let suffix = format!(".{:x}-{job:x}-{n:x}.{ext}", std::process::id());
     let name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1210,5 +1302,178 @@ mod tests {
         assert!(!dst.join("s.sock").exists());
         assert!(sock.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder on another filesystem than [`tmpdir`] (tmpfs), if there is one.
+    fn other_fs(tag: &str) -> Option<PathBuf> {
+        let d = Path::new("/dev/shm").join(format!("vexel-fileops-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&d).ok()?;
+        if same_device(&d, &std::env::temp_dir()) {
+            let _ = fs::remove_dir_all(&d);
+            return None;
+        }
+        Some(d)
+    }
+
+    fn worker() -> Worker {
+        Worker::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            mpsc::channel().0,
+            mpsc::channel().1,
+        )
+    }
+
+    fn mv(sources: Vec<PathBuf>, dst_dir: &Path) -> JobSpec {
+        JobSpec {
+            sources,
+            dst_dir: dst_dir.to_path_buf(),
+            is_move: true,
+            dst_name: None,
+        }
+    }
+
+    fn hidden_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with('.'))
+            .collect()
+    }
+
+    #[test]
+    fn moving_a_folder_again_that_is_already_there_keeps_it() {
+        let root = tmpdir("twice");
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(a.join("p")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("p/f"), "only copy").unwrap();
+        let replace = (ConflictChoice::Replace, false);
+        let (r, _) = run(mv(vec![a.join("p")], &b), replace);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        // The source is gone now: an error, no question, and the target stays.
+        let (r, asked) = run(mv(vec![a.join("p")], &b), replace);
+        assert_eq!((asked, r.errors.len(), r.count), (0, 1, 0));
+        assert_eq!(fs::read_to_string(b.join("p/f")).unwrap(), "only copy");
+        // Even if the source vanishes after the question was answered.
+        let res = worker().move_one(&a.join("p"), &b.join("p"), true);
+        assert!(matches!(res, Ok(Err(_))));
+        assert_eq!(fs::read_to_string(b.join("p/f")).unwrap(), "only copy");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_move_never_removes_a_target_another_job_made() {
+        let root = tmpdir("parallel");
+        let mut dirs = vec![root.join("same")];
+        dirs.extend(other_fs("parallel"));
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("dir")).unwrap();
+        fs::write(dst.join("film.bin"), "first job").unwrap();
+        fs::write(dst.join("dir/x"), "first job").unwrap();
+        for src in &dirs {
+            fs::create_dir_all(src.join("dir")).unwrap();
+            fs::write(src.join("film.bin"), "second job").unwrap();
+            fs::write(src.join("dir/x"), "second job").unwrap();
+            for cancel in [false, true] {
+                for name in ["film.bin", "dir"] {
+                    // Nothing was at the target when the job looked, so replace is off.
+                    let mut w = worker();
+                    w.cancel.store(cancel, Ordering::SeqCst);
+                    let res = w.move_one(&src.join(name), &dst.join(name), false);
+                    assert!(!matches!(res, Ok(Ok(()))), "{name} cancel={cancel}");
+                }
+                for f in ["film.bin", "dir/x"] {
+                    assert_eq!(fs::read_to_string(dst.join(f)).unwrap(), "first job");
+                    assert_eq!(fs::read_to_string(src.join(f)).unwrap(), "second job");
+                }
+            }
+        }
+        assert!(hidden_leftovers(&dst).is_empty());
+        for d in dirs.iter().chain([&root]) {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_failed_replace_puts_the_old_target_back() {
+        let root = tmpdir("putback");
+        let mut dirs = vec![root.join("same")];
+        dirs.extend(other_fs("putback"));
+        for src in &dirs {
+            let dst = root.join("dst");
+            fs::create_dir_all(src.join("d")).unwrap();
+            fs::create_dir_all(dst.join("f")).unwrap();
+            fs::write(src.join("d/new"), "new").unwrap();
+            fs::write(src.join("f"), "new").unwrap();
+            fs::write(dst.join("d"), "old").unwrap();
+            fs::write(dst.join("f/old"), "old").unwrap();
+            // A socket cannot be copied, so the move to another drive fails.
+            let _sock = std::os::unix::net::UnixListener::bind(src.join("d/s")).unwrap();
+            let all = (ConflictChoice::Replace, true);
+            let (r, asked) = run(mv(vec![src.join("d")], &dst), all);
+            assert_eq!(asked, 1);
+            if src.starts_with(&root) {
+                assert!(r.errors.is_empty(), "{:?}", r.errors);
+                assert_eq!(fs::read_to_string(dst.join("d/new")).unwrap(), "new");
+            } else {
+                assert_eq!(r.errors.len(), 1);
+                assert_eq!(fs::read_to_string(dst.join("d")).unwrap(), "old");
+                assert_eq!(fs::read_to_string(src.join("d/new")).unwrap(), "new");
+            }
+            // The reverse, a file replacing a folder, works everywhere.
+            let (r, _) = run(mv(vec![src.join("f")], &dst), all);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new");
+            assert!(!src.join("f").exists());
+            assert!(hidden_leftovers(&dst).is_empty());
+            let _ = fs::remove_dir_all(&dst);
+        }
+        for d in dirs.iter().chain([&root]) {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn moves_read_only_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let ro = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o555)).unwrap();
+        let root = tmpdir("romove");
+        let mut dirs = vec![root.join("same")];
+        dirs.extend(other_fs("romove"));
+        for src in &dirs {
+            let dst = root.join("dst");
+            fs::create_dir_all(src.join("ro/sub")).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(src.join("ro/sub/f"), "x").unwrap();
+            ro(&src.join("ro/sub"));
+            ro(&src.join("ro"));
+            // Over an old file of that name.
+            fs::write(dst.join("ro"), "old").unwrap();
+            let all = (ConflictChoice::Replace, true);
+            let (r, _) = run(mv(vec![src.join("ro")], &dst), all);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(fs::read_to_string(dst.join("ro/sub/f")).unwrap(), "x");
+            assert_eq!(
+                (mode(&dst.join("ro")), mode(&dst.join("ro/sub"))),
+                (0o555, 0o555)
+            );
+            assert!(!src.join("ro").exists());
+
+            // Merging a read-only folder into another one empties it as well.
+            fs::create_dir_all(src.join("m")).unwrap();
+            fs::create_dir_all(dst.join("m")).unwrap();
+            fs::write(src.join("m/1"), "1").unwrap();
+            ro(&src.join("m"));
+            let (r, _) = run(mv(vec![src.join("m")], &dst), all);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert!(dst.join("m/1").exists() && !src.join("m").exists());
+            let _ = crate::fs_ops::remove_dir_all_force(&dst);
+        }
+        for d in dirs.iter().chain([&root]) {
+            let _ = crate::fs_ops::remove_dir_all_force(d);
+        }
     }
 }

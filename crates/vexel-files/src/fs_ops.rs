@@ -702,29 +702,50 @@ fn unescape_octal(s: &str) -> String {
 /// on different filesystems (EXDEV) does it copy and then delete the source; any
 /// other rename error is returned as is.
 pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    match move_entry_inner(src, dst) {
+    with_movable_dir(src, dst, move_entry_inner)
+}
+
+/// [`rename_noreplace`] that also moves read-only folders of ours.
+pub fn rename_dir_aware(src: &Path, dst: &Path) -> io::Result<()> {
+    with_movable_dir(src, dst, rename_noreplace)
+}
+
+/// Runs `mv` (which moves `src` to `dst`) and helps it over read-only folders: a folder
+/// can only move to another parent if it is writable itself (its `..` entry changes).
+/// One of ours (a copy from /nix/store, Go's module cache) is made writable for the
+/// move and gets its mode back.
+fn with_movable_dir(
+    src: &Path,
+    dst: &Path,
+    mv: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match mv(src, dst) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            // A folder can only move to another parent if it is writable itself (its
-            // `..` entry changes). A read-only folder of ours (a copy from /nix/store,
-            // Go's module cache) is made writable for the move and gets its mode back.
-            let ro_mode = fs::symlink_metadata(src)
-                .ok()
-                .filter(|m| {
-                    m.is_dir() && m.mode() & 0o200 == 0 && m.uid() == unsafe { libc::geteuid() }
-                })
-                .map(|m| m.mode() & 0o7777);
-            let Some(mode) = ro_mode else {
+            let Some(mode) = make_own_dir_writable(src) else {
                 return Err(e);
             };
-            fs::set_permissions(src, fs::Permissions::from_mode(mode | 0o200))?;
-            let res = move_entry_inner(src, dst);
-            let at = if res.is_ok() { dst } else { src };
-            let _ = fs::set_permissions(at, fs::Permissions::from_mode(mode));
+            let res = mv(src, dst);
+            let _ = set_mode(if res.is_ok() { dst } else { src }, mode);
             res
         }
         other => other,
     }
+}
+
+/// Makes `dir` writable for us if it is a read-only folder of ours; returns its mode
+/// from before, to be put back with [`set_mode`].
+pub fn make_own_dir_writable(dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = fs::symlink_metadata(dir)
+        .ok()
+        .filter(|m| m.is_dir() && m.mode() & 0o200 == 0 && m.uid() == unsafe { libc::geteuid() })
+        .map(|m| m.mode() & 0o7777)?;
+    set_mode(dir, mode | 0o200).ok()?;
+    Some(mode)
+}
+
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 fn move_entry_inner(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1230,7 +1251,7 @@ pub fn extract_archive_with(
         if is_real_dir {
             let folder_name = only.file_name().to_string_lossy().into_owned();
             let final_dest = unique_dir_path(dest_dir, &folder_name);
-            return match rename_noreplace(&only_path, &final_dest) {
+            return match rename_dir_aware(&only_path, &final_dest) {
                 Ok(()) => {
                     let _ = remove_dir_all_force(&staging_dir);
                     Ok(final_dest)
@@ -1466,6 +1487,23 @@ mod tests {
         assert!(!list.is_empty());
         assert!(list[0].is_dir);
         assert!(list.iter().any(|e| e.name == "Cargo.toml"));
+    }
+
+    #[test]
+    fn extracts_an_archive_whose_only_folder_is_read_only() {
+        let tmp = env::temp_dir().join(format!("vexel-files-roextract-{}", std::process::id()));
+        let _ = remove_dir_all_force(&tmp);
+        let dir = tmp.join("src/pkg");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let archive = compress_to_tar_gz(&dir, &tmp).unwrap();
+        let out = extract_archive(&archive, &tmp).unwrap();
+        assert_eq!(out, tmp.join("pkg"));
+        assert_eq!(fs::read_to_string(out.join("f")).unwrap(), "x");
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
+        remove_dir_all_force(&tmp).unwrap();
     }
 
     #[test]

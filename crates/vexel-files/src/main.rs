@@ -2106,6 +2106,7 @@ impl FilesApp {
         };
         if is_cut {
             self.clipboard = None;
+            self.drop_cut_selection();
         }
         let verb = if is_cut {
             vexel_i18n::t("files.status.moved")

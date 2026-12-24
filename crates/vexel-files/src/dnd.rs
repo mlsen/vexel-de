@@ -204,6 +204,18 @@ impl FilesApp {
         self.copy_source = Some((source, paths, is_cut));
     }
 
+    /// Takes a cut that was just pasted off the Wayland clipboard: the files are no
+    /// longer where it says.
+    pub(crate) fn drop_cut_selection(&mut self) {
+        if !self.copy_source.as_ref().is_some_and(|(_, _, cut)| *cut) {
+            return;
+        }
+        if let Some(device) = self.data_device.as_ref() {
+            device.unset_selection(self.last_key_serial);
+        }
+        self.copy_source = None;
+    }
+
     /// Reads files from another app's clipboard selection into `dst_dir`.
     /// Returns `false` when the selection has no files.
     pub(crate) fn paste_from_wayland(&mut self, dst_dir: PathBuf) -> bool {
