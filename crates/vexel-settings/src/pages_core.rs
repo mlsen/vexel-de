@@ -11,6 +11,7 @@ use vexel_ui::{
 
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
 use crate::fields::TextField;
+use crate::keyboard::{self, KbLayout};
 use crate::ui::{
     describe_action, describe_window_rule, NewActionKind, SettingsHit, SettingsRenderer, UiState,
     KB_ROW_H,
@@ -1719,11 +1720,7 @@ impl SettingsRenderer {
         );
 
         let kb = &st.config.input.keyboard;
-        let active_lbl = if kb.variant.is_empty() {
-            kb.layout.clone()
-        } else {
-            format!("{} ({})", kb.layout, kb.variant)
-        };
+        let active_lbl = KbLayout::of(kb).code();
         let kb_hdr = vexel_i18n::tf("settings.input.keyboard_hdr", &[("active", &active_lbl)]);
 
         cy = self.draw_section_header(
@@ -1741,28 +1738,15 @@ impl SettingsRenderer {
 
         // Row 1: Keyboard Layout Dropdown
         let row_h = 54.0 * s;
-        let layouts: &[(&str, &str, &str)] = &[
-            ("de,us", "", "DE + US"),
-            ("de", "", "Deutsch (DE)"),
-            ("us", "altgr-intl", "US AltGr-Intl"),
-            ("us", "", "English (US)"),
-        ];
-        let cur_lay_lbl = layouts
-            .iter()
-            .find(|&&(l, v, _)| kb.layout == l && kb.variant == v)
-            .map(|&(_, _, lbl)| lbl.to_string())
-            .unwrap_or_else(|| active_lbl.clone());
-        let items: Vec<DropdownItem> = layouts
-            .iter()
-            .map(|&(lay, var, lbl)| DropdownItem {
-                label: lbl.to_string(),
-                sub: Some(if var.is_empty() {
-                    lay.to_string()
-                } else {
-                    format!("{lay}({var})")
-                }),
-                selected: kb.layout == lay && kb.variant == var,
-                hit: SettingsHit::SetKbLayout(lay, var),
+        let current = KbLayout::of(kb);
+        let cur_lay_lbl = current.label();
+        let items: Vec<DropdownItem> = keyboard::choices(&current, st.other_layouts)
+            .into_iter()
+            .map(|lay| DropdownItem {
+                label: lay.label(),
+                sub: Some(lay.code()),
+                selected: lay.same_as(&current),
+                hit: SettingsHit::SetKbLayout(lay),
             })
             .collect();
         let dd_w = 210.0 * s;
@@ -1782,7 +1766,7 @@ impl SettingsRenderer {
             &cur_lay_lbl,
             st.open_dropdown == Some(DropdownId::KbLayout),
             st.hovered == Some(&dd_hit),
-            false,
+            true,
             items,
             c_bg,
             c_surface,

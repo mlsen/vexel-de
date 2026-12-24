@@ -15,6 +15,7 @@ use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 use crate::design_b::{draw_sidebar_icon, DropdownId, PendingDropdown};
 use crate::disks::FsKind;
 use crate::fields::TextField;
+use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::Pal as DiskPal;
@@ -157,7 +158,7 @@ pub enum SettingsHit {
     SetNightLightTemp(u32),
     SetVrrMode(VrrMode),
     // Input (XKB & libinput)
-    SetKbLayout(&'static str, &'static str),
+    SetKbLayout(KbLayout),
     ToggleCapsEscape,
     StepRepeatDelay(i32),
     StepRepeatRate(i32),
@@ -401,6 +402,8 @@ pub struct UiState<'a> {
     pub new_combo_label: &'a str,
     pub new_action_kind: NewActionKind,
     pub focused_field: Option<TextField>,
+    /// Keyboard layouts used before that are not in the usual list.
+    pub other_layouts: &'a [KbLayout],
     // Page scroll, dropdowns & modals
     pub page_scroll: f32,
     pub sidebar_scroll: f32,
@@ -1786,6 +1789,7 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                other_layouts: &[],
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
                 open_dropdown: None,
@@ -2040,6 +2044,7 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                other_layouts: &[],
                 page_scroll,
                 sidebar_scroll: 0.0,
                 open_dropdown: if page == SettingsPage::Appearance {
@@ -2237,6 +2242,7 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                other_layouts: &[],
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
                 open_dropdown: None,

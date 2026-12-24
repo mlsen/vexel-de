@@ -5,6 +5,7 @@ mod config_file;
 mod design_b;
 mod disks;
 mod fields;
+mod keyboard;
 mod managed_state;
 mod pages_audio;
 mod pages_bt;
@@ -77,6 +78,7 @@ use crate::backend::{
 use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
 use crate::fields::TextField;
+use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::{actions_allowed, DiskForm, DiskJob};
@@ -208,6 +210,7 @@ struct SettingsApp {
     /// The text field on the page that was clicked last; [`Self::focused_field`] says
     /// whether it still gets the keys.
     focused_field: Option<TextField>,
+    other_layouts: Vec<KbLayout>,
     /// Scroll this into view after the next drawing.
     reveal: Option<SettingsHit>,
 
@@ -1726,19 +1729,24 @@ impl SettingsApp {
                     .spawn();
                 self.set_status(vexel_i18n::t("settings.status.updates_checking"));
             }
-            SettingsHit::SetKbLayout(layout, variant) => {
-                self.config.input.keyboard.layout = layout.to_string();
-                self.config.input.keyboard.variant = variant.to_string();
+            SettingsHit::SetKbLayout(KbLayout { layout, variant }) => {
+                // The layout left behind stays on offer, whatever it is.
+                keyboard::remember(
+                    &mut self.other_layouts,
+                    KbLayout::of(&self.config.input.keyboard),
+                );
+                self.config.input.keyboard.layout = layout.clone();
+                self.config.input.keyboard.variant = variant.clone();
                 self.save_and_apply();
                 if variant.is_empty() {
                     self.set_status(vexel_i18n::tf(
                         "settings.status.kb_layout_set",
-                        &[("layout", layout)],
+                        &[("layout", &layout)],
                     ));
                 } else {
                     self.set_status(vexel_i18n::tf(
                         "settings.status.kb_layout_variant_set",
-                        &[("layout", layout), ("variant", variant)],
+                        &[("layout", &layout), ("variant", &variant)],
                     ));
                 }
             }
@@ -2223,6 +2231,7 @@ impl SettingsApp {
             new_combo_label: &new_combo,
             new_action_kind: self.new_action_kind,
             focused_field,
+            other_layouts: &self.other_layouts,
             page_scroll: self.page_scroll,
             sidebar_scroll: self.sidebar_scroll,
             open_dropdown: self.open_dropdown,
@@ -2434,6 +2443,7 @@ fn main() {
         new_action_kind: NewActionKind::Spawn,
         new_cmd_input,
         focused_field: None,
+        other_layouts: Vec::new(),
         reveal: None,
 
         search_input,
