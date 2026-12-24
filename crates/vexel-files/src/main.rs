@@ -1568,10 +1568,7 @@ impl FilesApp {
                 self.reload_active_tab();
                 let targets: HashSet<&Path> = pairs.iter().map(|(_, to)| to.as_path()).collect();
                 self.tab_mut().active_mut().select_paths(&targets);
-                self.set_status(vexel_i18n::tf(
-                    "files.batch.done",
-                    &[("count", &pairs.len().to_string())],
-                ));
+                self.set_status(vexel_i18n::tn("files.batch.done", pairs.len()));
                 self.push_undo(UndoOp::Renames(pairs));
             }
             Err(e) => {
@@ -3415,11 +3412,7 @@ impl FilesApp {
             return;
         }
         let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-        let label = if entries.len() == 1 {
-            entries[0].name.clone()
-        } else {
-            format!("{} items", entries.len())
-        };
+        let label = app_dialogs::items_label(&paths);
         let qh = self.qh.clone();
         self.publish_clipboard(&qh, paths.clone(), is_cut);
         if is_cut {
@@ -4041,12 +4034,10 @@ impl FilesApp {
             }
             if !res.cancelled {
                 let mut line = if delete {
-                    vexel_i18n::tf(
-                        "files.unpack.done_deleted",
-                        &[
-                            ("count", &sum.extracted.to_string()),
-                            ("deleted", &sum.deleted.to_string()),
-                        ],
+                    format!(
+                        "{}, {}",
+                        vexel_i18n::tn("files.unpack.done", sum.extracted),
+                        vexel_i18n::tn("files.unpack.deleted", sum.deleted)
                     )
                 } else if let Some(out) = res.first.as_ref().filter(|_| sum.extracted == 1) {
                     vexel_i18n::tf(
@@ -4054,19 +4045,17 @@ impl FilesApp {
                         &[("name", &app_dialogs::file_name(out))],
                     )
                 } else {
-                    vexel_i18n::tf(
-                        "files.unpack.done",
-                        &[("count", &sum.extracted.to_string())],
-                    )
+                    vexel_i18n::tn("files.unpack.done", sum.extracted)
                 };
                 if sum.extracted == 0 && !res.errors.is_empty() {
                     return res; // the error is the status line
                 }
                 if let Some(err) = res.errors.first() {
                     line.push_str(" · ");
-                    line.push_str(&vexel_i18n::tf(
+                    line.push_str(&vexel_i18n::tnf(
                         "files.unpack.failed",
-                        &[("count", &res.errors.len().to_string()), ("error", err)],
+                        res.errors.len(),
+                        &[("error", err)],
                     ));
                 }
                 res.summary = Some(line);
@@ -4501,25 +4490,11 @@ impl FilesApp {
 
         let clip_desc = self.clipboard.as_ref().map(|op| match op {
             FileClipOp::Copy(paths) => {
-                let lbl = if paths.len() == 1 {
-                    paths[0]
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                } else {
-                    format!("{} items", paths.len())
-                };
+                let lbl = app_dialogs::items_label(paths);
                 vexel_i18n::tf("files.status.copied", &[("name", &lbl)])
             }
             FileClipOp::Cut(paths) => {
-                let lbl = if paths.len() == 1 {
-                    paths[0]
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                } else {
-                    format!("{} items", paths.len())
-                };
+                let lbl = app_dialogs::items_label(paths);
                 vexel_i18n::tf("files.status.clip_cut_short", &[("name", &lbl)])
             }
         });
@@ -6653,6 +6628,29 @@ mod tests {
 
     fn selected(p: &PaneState) -> Vec<String> {
         p.selected_entries().into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn every_text_is_in_the_catalogue() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut keys = 0;
+        for file in fs::read_dir(src).unwrap().flatten() {
+            let code = fs::read_to_string(file.path()).unwrap();
+            for key in code.split('"').filter(|t| {
+                t.starts_with("files.")
+                    && !["files.", "files.kdl"].contains(t)
+                    && t.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._".contains(&b))
+            }) {
+                keys += 1;
+                assert!(
+                    vexel_i18n::t(key) != key || vexel_i18n::tn(key, 2) != key,
+                    "{key} in {:?}",
+                    file.path()
+                );
+            }
+        }
+        assert!(keys > 100, "{keys}");
     }
 
     #[test]

@@ -516,9 +516,9 @@ pub fn copy_special_node(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Res
     if !meta.file_type().is_fifo() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!(
-                "{}: sockets and device files cannot be copied",
-                src.display()
+            vexel_i18n::tf(
+                "files.err.special_file",
+                &[("name", &src.display().to_string())],
             ),
         ));
     }
@@ -833,7 +833,9 @@ fn create_extract_staging_dir(dest_dir: &Path) -> Result<PathBuf, String> {
     for attempt in 0..64u32 {
         let cand = dest_dir.join(format!(".vexel-extract-{pid}-{nanos}-{attempt}"));
         if !cand.exists() {
-            fs::create_dir(&cand).map_err(|e| format!("Zielordner-Fehler: {e}"))?;
+            fs::create_dir(&cand).map_err(|e| {
+                vexel_i18n::tf("files.err.dest_folder", &[("error", &e.to_string())])
+            })?;
             return Ok(cand);
         }
     }
@@ -850,6 +852,14 @@ fn clear_dir_contents(dir: &Path) {
                 let _ = fs::remove_file(&p);
             }
         }
+    }
+}
+
+/// For a program that failed without saying why.
+pub fn exit_text(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(c) => vexel_i18n::tf("files.err.exit_code", &[("code", &c.to_string())]),
+        None => vexel_i18n::t("files.err.killed"),
     }
 }
 
@@ -870,7 +880,12 @@ fn run_extract_cmd(mut cmd: Command, cancel: &dyn Fn() -> bool) -> ToolAttempt {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return ToolAttempt::NotFound,
-        Err(e) => return ToolAttempt::Failed(format!("Archiv-Tool Fehler: {e}")),
+        Err(e) => {
+            return ToolAttempt::Failed(vexel_i18n::tf(
+                "files.err.extract_failed",
+                &[("error", &e.to_string())],
+            ))
+        }
     };
     // Read stderr on the side: a chatty tool must not block on a full pipe.
     let mut pipe = child.stderr.take();
@@ -905,14 +920,20 @@ fn run_extract_cmd(mut cmd: Command, cancel: &dyn Fn() -> bool) -> ToolAttempt {
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("");
-            if detail.is_empty() {
-                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen (Exit {:?})", st.code()))
+            let short = if detail.is_empty() {
+                exit_text(st)
             } else {
-                let short: String = detail.chars().take(90).collect();
-                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen: {short}"))
-            }
+                detail.chars().take(90).collect()
+            };
+            ToolAttempt::Failed(vexel_i18n::tf(
+                "files.err.extract_failed",
+                &[("error", &short)],
+            ))
         }
-        Err(e) => ToolAttempt::Failed(format!("Archiv-Tool Fehler: {e}")),
+        Err(e) => ToolAttempt::Failed(vexel_i18n::tf(
+            "files.err.extract_failed",
+            &[("error", &e.to_string())],
+        )),
     }
 }
 
@@ -1012,7 +1033,7 @@ pub fn extract_archive_with(
     cancel: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     if !archive.is_file() {
-        return Err("Archivdatei existiert nicht".into());
+        return Err(vexel_i18n::t("files.err.archive_gone"));
     }
     let head = crate::unpack::volume_head(archive).ok_or_else(|| {
         vexel_i18n::tf(
@@ -1065,21 +1086,20 @@ pub fn extract_archive_with(
 
     if !succeeded {
         let _ = remove_dir_all_force(&staging_dir);
-        return Err(first_failure
-            .unwrap_or_else(|| "Kein passendes Archiv-Tool gefunden (bsdtar / 7zz / tar)".into()));
+        return Err(first_failure.unwrap_or_else(|| vexel_i18n::t("files.err.no_extract_tool")));
     }
 
     let entries: Vec<fs::DirEntry> = fs::read_dir(&staging_dir)
         .map_err(|e| {
             let _ = remove_dir_all_force(&staging_dir);
-            format!("Entpack-Ordner konnte nicht gelesen werden: {e}")
+            vexel_i18n::tf("files.err.extract_failed", &[("error", &e.to_string())])
         })?
         .flatten()
         .collect();
 
     if entries.is_empty() {
         let _ = remove_dir_all_force(&staging_dir);
-        return Err("Archiv ist leer".into());
+        return Err(vexel_i18n::t("files.err.archive_empty"));
     }
 
     // Ignore macOS metadata folder when deciding if there is a single real top-level directory
@@ -1104,7 +1124,10 @@ pub fn extract_archive_with(
                 }
                 Err(e) => {
                     let _ = remove_dir_all_force(&staging_dir);
-                    Err(format!("Verschieben fehlgeschlagen: {e}"))
+                    Err(vexel_i18n::tf(
+                        "files.err.extract_place",
+                        &[("error", &e.to_string())],
+                    ))
                 }
             };
         }
@@ -1116,7 +1139,10 @@ pub fn extract_archive_with(
         Ok(()) => Ok(final_dest),
         Err(e) => {
             let _ = remove_dir_all_force(&staging_dir);
-            Err(format!("Umbenennen fehlgeschlagen: {e}"))
+            Err(vexel_i18n::tf(
+                "files.err.extract_place",
+                &[("error", &e.to_string())],
+            ))
         }
     }
 }
@@ -1140,16 +1166,13 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
         .arg("--")
         .arg(name)
         .status()
-        .map_err(|e| format!("tar konnte nicht gestartet werden: {e}"))?;
+        .map_err(|e| e.to_string())?;
 
     if status.success() {
         Ok(out_file)
     } else {
         let _ = fs::remove_file(&out_file);
-        Err(format!(
-            "Archivieren fehlgeschlagen (Exit {:?})",
-            status.code()
-        ))
+        Err(exit_text(status))
     }
 }
 

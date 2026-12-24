@@ -816,7 +816,7 @@ impl Worker {
         depth: usize,
     ) -> Result<io::Result<()>, Abort> {
         if depth >= MAX_DEPTH {
-            return Ok(Err(io::Error::other("maximum directory depth exceeded")));
+            return Ok(Err(io::Error::other(vexel_i18n::t("files.err.too_deep"))));
         }
         if self.cancelled() {
             return Err(Abort::Cancelled);
@@ -829,7 +829,7 @@ impl Worker {
             if dst.starts_with(src) {
                 return Ok(Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "cannot copy a directory into itself",
+                    vexel_i18n::t("files.err.copy_into_self"),
                 )));
             }
             return if replace && is_real_dir(dst) {

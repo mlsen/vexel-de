@@ -640,7 +640,10 @@ impl ZipWriter<'_> {
         self.pos += csize;
         if !zip64 && (csize > ZIP64_LIMIT || usize > ZIP64_LIMIT) {
             // Grew past 4 GiB while reading (file changed): cannot patch in place.
-            return Err(format!("{}: changed while archiving", path.display()));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_changed",
+                &[("name", &path.display().to_string())],
+            ));
         }
         let crc = hasher.finalize();
         self.patch(offset, name_b.len(), zip64, crc, csize, usize)
@@ -861,7 +864,12 @@ fn find_central_dir(f: &mut File) -> io::Result<(u64, u64)> {
     let mut tail = vec![0u8; tail_len as usize];
     f.seek(SeekFrom::Start(len - tail_len))?;
     f.read_exact(&mut tail)?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "no zip end record");
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            vexel_i18n::t("files.err.archive_damaged"),
+        )
+    };
     let eocd = (0..tail.len().saturating_sub(21))
         .rev()
         .find(|&i| le32(&tail, i) == 0x0605_4b50)
@@ -893,7 +901,7 @@ fn read_entries(f: &mut File) -> io::Result<Vec<ZipEntry>> {
         if le32(&h, 0) != 0x0201_4b50 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "bad central directory",
+                vexel_i18n::t("files.err.archive_damaged"),
             ));
         }
         let (nlen, xlen, clen) = (
@@ -981,7 +989,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     let mut links = Vec::new();
     for e in entries {
         let Some(rel) = safe_rel(&e.name, e.mode.is_some()) else {
-            return Err(format!("{}: unsafe path in archive", e.name));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_path",
+                &[("name", &e.name)],
+            ));
         };
         let target = dest.join(&rel);
         let is_dir = e.name.ends_with('/') || e.mode.is_some_and(|m| m & 0o170000 == 0o040000);
@@ -989,7 +1000,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             if is_dir {
                 continue; // "./" as written by bsdtar
             }
-            return Err(format!("{}: unsafe path in archive", e.name));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_path",
+                &[("name", &e.name)],
+            ));
         }
         if is_dir {
             fs::create_dir_all(&target).map_err(|er| er.to_string())?;
@@ -1003,7 +1017,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             .map_err(|er| er.to_string())?;
         f.read_exact(&mut lh).map_err(|er| er.to_string())?;
         if le32(&lh, 0) != 0x0403_4b50 {
-            return Err(format!("{}: bad local header", e.name));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_damaged_at",
+                &[("name", &e.name)],
+            ));
         }
         let data_at = e.offset + 30 + le16(&lh, 26) as u64 + le16(&lh, 28) as u64;
         f.seek(SeekFrom::Start(data_at))
@@ -1012,7 +1029,12 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
         let mut reader: Box<dyn Read> = match e.method {
             0 => Box::new(raw),
             8 => Box::new(flate2::read::DeflateDecoder::new(raw)),
-            m => return Err(format!("{}: compression method {m} not supported", e.name)),
+            m => {
+                return Err(vexel_i18n::tf(
+                    "files.err.archive_method",
+                    &[("name", &e.name), ("method", &m.to_string())],
+                ))
+            }
         };
         if e.mode.is_some_and(|m| m & 0o170000 == 0o120000) {
             let mut t = Vec::new();
@@ -1043,7 +1065,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             out.write_all(&buf[..n]).map_err(|er| er.to_string())?;
         }
         if hasher.finalize() != e.crc || total != e.usize {
-            return Err(format!("{}: checksum mismatch", e.name));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_damaged_at",
+                &[("name", &e.name)],
+            ));
         }
         if let Some(m) = e.mode {
             let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o777));
@@ -1054,7 +1079,10 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     // outside the target and is refused.
     for (rel, to) in links {
         if !parents_are_real(dest, &rel) {
-            return Err(format!("{}: unsafe path in archive", rel.display()));
+            return Err(vexel_i18n::tf(
+                "files.err.archive_path",
+                &[("name", &rel.display().to_string())],
+            ));
         }
         let at = dest.join(&rel);
         if let Some(parent) = at.parent() {

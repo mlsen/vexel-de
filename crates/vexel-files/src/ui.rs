@@ -1294,9 +1294,14 @@ impl FilesRenderer {
                     .map(|e| e.size)
                     .sum();
                 format!(
-                    "  ·  {} selected ({})",
-                    p.selected_set.len(),
-                    format_size(sel_bytes)
+                    "  ·  {}",
+                    vexel_i18n::tf(
+                        "files.status.selected",
+                        &[
+                            ("count", &p.selected_set.len().to_string()),
+                            ("size", &format_size(sel_bytes)),
+                        ],
+                    )
                 )
             } else {
                 p.selected_set

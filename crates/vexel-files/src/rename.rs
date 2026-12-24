@@ -239,7 +239,10 @@ fn with_stuck(msg: String, stuck: Vec<PathBuf>) -> String {
         return msg;
     }
     let list: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
-    format!("{msg} (not restored: {})", list.join(", "))
+    vexel_i18n::tf(
+        "files.err.rename_stuck",
+        &[("error", &msg), ("paths", &list.join(", "))],
+    )
 }
 
 #[cfg(test)]

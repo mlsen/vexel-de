@@ -5,7 +5,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::app_dialogs::file_name;
+use crate::app_dialogs::{file_name, n_items};
 use crate::fileops::{measure, move_item, remove_tree, JobResult, TaskCtx};
 use crate::trash;
 
@@ -25,11 +25,10 @@ fn start_item(ctx: &mut TaskCtx, path: &Path) {
     ctx.report(false);
 }
 
-/// "name" for one item, "n items" for more.
 fn label(res: &JobResult) -> String {
     match &res.first {
         Some(p) if res.count == 1 => file_name(p),
-        _ => vexel_i18n::tf("files.props.n_items", &[("count", &res.count.to_string())]),
+        _ => n_items(res.count),
     }
 }
 
@@ -97,10 +96,7 @@ pub fn empty_trash(ctx: &mut TaskCtx) -> JobResult {
     res.cancelled = ctx.cancelled();
     res.errors.extend(err);
     if res.errors.is_empty() {
-        res.summary = Some(vexel_i18n::tf(
-            "files.trash.emptied",
-            &[("count", &count.to_string())],
-        ));
+        res.summary = Some(vexel_i18n::tn("files.trash.emptied", count));
     }
     res
 }

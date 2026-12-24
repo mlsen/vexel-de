@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_ops::home_dir;
+use crate::fs_ops::{exit_text, home_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -540,7 +540,7 @@ impl TempCredFile {
             || password.contains(['\r', '\n', '\0'])
             || domain.contains(['\r', '\n', '\0'])
         {
-            return Err("Credentials enthalten ungültige Steuerzeichen".into());
+            return Err(vexel_i18n::t("files.err.net_bad_chars"));
         }
         let dir = env::var("XDG_RUNTIME_DIR")
             .ok()
@@ -558,7 +558,9 @@ impl TempCredFile {
             .write(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|e| format!("Credentials-Datei fehlgeschlagen: {e}"))?;
+            .map_err(|e| {
+                vexel_i18n::tf("files.err.net_credentials", &[("error", &e.to_string())])
+            })?;
         let write_res = writeln!(f, "username={username}")
             .and_then(|_| writeln!(f, "password={password}"))
             .and_then(|_| {
@@ -571,7 +573,10 @@ impl TempCredFile {
         if let Err(e) = write_res {
             drop(f);
             let _ = fs::remove_file(&path);
-            return Err(format!("Credentials schreiben fehlgeschlagen: {e}"));
+            return Err(vexel_i18n::tf(
+                "files.err.net_credentials",
+                &[("error", &e.to_string())],
+            ));
         }
         Ok(Self { path })
     }
@@ -630,7 +635,7 @@ fn run_cmd_err(out: &std::process::Output) -> String {
     } else if !stdout.is_empty() {
         stdout
     } else {
-        format!("Exit-Code {:?}", out.status.code())
+        exit_text(out.status)
     }
 }
 
@@ -643,7 +648,7 @@ fn run_cmd_err(out: &std::process::Output) -> String {
 pub fn mount_network_share(req: &ConnectRequest) -> Result<PathBuf, String> {
     let host = req.host.trim();
     if host.is_empty() {
-        return Err("Bitte einen Server / Hostnamen angeben.".into());
+        return Err(vexel_i18n::t("files.err.net_host"));
     }
 
     let share = match req.protocol {
@@ -721,7 +726,8 @@ fn mount_smb(
     };
 
     let mp = managed_mount_point(NetworkProtocol::Smb, host, share);
-    fs::create_dir_all(&mp).map_err(|e| format!("Mountpoint-Fehler: {e}"))?;
+    fs::create_dir_all(&mp)
+        .map_err(|e| vexel_i18n::tf("files.err.net_folder", &[("error", &e.to_string())]))?;
 
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
@@ -747,7 +753,12 @@ fn mount_smb(
         .args(["-o", &opts])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("mount fehlgeschlagen: {e}"))?;
+        .map_err(|e| {
+            vexel_i18n::tf(
+                "files.err.net_mount",
+                &[("proto", "SMB"), ("error", &e.to_string())],
+            )
+        })?;
 
     if out.status.success() {
         Ok(mp)
@@ -755,9 +766,21 @@ fn mount_smb(
         let _ = fs::remove_dir(&mp);
         let msg = run_cmd_err(&out);
         if msg.contains("mount.cifs") || msg.contains("unknown filesystem type 'cifs'") {
-            Err("SMB-Mount fehlgeschlagen: cifs-utils fehlt auf dem System.".into())
+            Err(vexel_i18n::tf(
+                "files.err.net_mount",
+                &[
+                    ("proto", "SMB"),
+                    (
+                        "error",
+                        &vexel_i18n::tf("files.err.tool_missing", &[("tool", "cifs-utils")]),
+                    ),
+                ],
+            ))
         } else {
-            Err(format!("SMB-Mount fehlgeschlagen: {msg}"))
+            Err(vexel_i18n::tf(
+                "files.err.net_mount",
+                &[("proto", "SMB"), ("error", &msg)],
+            ))
         }
     }
 }
@@ -767,14 +790,20 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
 
     if let Some(mut cmd) = privileged_command("mount") {
         let mp = managed_mount_point(NetworkProtocol::Nfs, host, export);
-        fs::create_dir_all(&mp).map_err(|e| format!("Mountpoint-Fehler: {e}"))?;
+        fs::create_dir_all(&mp)
+            .map_err(|e| vexel_i18n::tf("files.err.net_folder", &[("error", &e.to_string())]))?;
 
         let out = cmd
             .args(["-t", "nfs", "-o", "soft,timeo=50,retrans=2", &source])
             .arg(&mp)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("mount fehlgeschlagen: {e}"))?;
+            .map_err(|e| {
+                vexel_i18n::tf(
+                    "files.err.net_mount",
+                    &[("proto", "NFS"), ("error", &e.to_string())],
+                )
+            })?;
 
         if out.status.success() {
             return Ok(mp);
@@ -785,9 +814,21 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
         // If mount.nfs isn't installed, fall through to GVFS attempt if available
         if !has_command("gio") || !gvfs_runtime_dir().is_dir() {
             if err.contains("mount.nfs") || err.contains("bad option") {
-                return Err("NFS-Mount fehlgeschlagen: nfs-utils fehlt auf dem System.".into());
+                return Err(vexel_i18n::tf(
+                    "files.err.net_mount",
+                    &[
+                        ("proto", "NFS"),
+                        (
+                            "error",
+                            &vexel_i18n::tf("files.err.tool_missing", &[("tool", "nfs-utils")]),
+                        ),
+                    ],
+                ));
             }
-            return Err(format!("NFS-Mount fehlgeschlagen: {err}"));
+            return Err(vexel_i18n::tf(
+                "files.err.net_mount",
+                &[("proto", "NFS"), ("error", &err)],
+            ));
         }
     }
 
@@ -797,13 +838,21 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
             .args(["mount", &uri])
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("gio mount fehlgeschlagen: {e}"))?;
+            .map_err(|e| {
+                vexel_i18n::tf(
+                    "files.err.net_mount",
+                    &[("proto", "NFS"), ("error", &e.to_string())],
+                )
+            })?;
         if out.status.success() {
             if let Some(mp) = find_gvfs_mount_for(NetworkProtocol::Nfs, host, export) {
                 return Ok(mp);
             }
         }
-        return Err(format!("NFS-Mount fehlgeschlagen: {}", run_cmd_err(&out)));
+        return Err(vexel_i18n::tf(
+            "files.err.net_mount",
+            &[("proto", "NFS"), ("error", &run_cmd_err(&out))],
+        ));
     }
 
     Err(vexel_i18n::t("files.err.nfs_tools_missing"))
@@ -817,7 +866,9 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
                 .arg(&mount.mount_point)
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("gio unmount fehlgeschlagen: {e}"))?;
+                .map_err(|e| {
+                    vexel_i18n::tf("files.err.unmount_failed", &[("error", &e.to_string())])
+                })?;
             if out.status.success() {
                 Ok(())
             } else {
@@ -840,14 +891,20 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
                 }
             }
 
-            let mut cmd = privileged_command("umount")
-                .ok_or_else(|| "Weder pkexec noch run0 verfügbar".to_string())?;
+            let mut cmd = privileged_command("umount").ok_or_else(|| {
+                vexel_i18n::tf(
+                    "files.err.unmount_failed",
+                    &[("error", &vexel_i18n::t("files.err.no_admin"))],
+                )
+            })?;
             let out = cmd
                 .arg("--")
                 .arg(&mount.mount_point)
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("umount fehlgeschlagen: {e}"))?;
+                .map_err(|e| {
+                    vexel_i18n::tf("files.err.unmount_failed", &[("error", &e.to_string())])
+                })?;
             if out.status.success() {
                 cleanup_managed_mount_dir(&mount.mount_point);
                 Ok(())
@@ -878,15 +935,16 @@ pub fn discover_remote_shares(
 ) -> Result<Vec<String>, String> {
     let host = host.trim();
     if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
-        return Err("Bitte einen gültigen Server / Hostnamen eingeben.".into());
+        return Err(vexel_i18n::t("files.err.net_host"));
     }
 
     match protocol {
         NetworkProtocol::Smb => {
             if !has_command("smbclient") {
-                return Err(
-                    "smbclient nicht installiert (Freigabe bitte manuell eingeben).".into(),
-                );
+                return Err(vexel_i18n::tf(
+                    "files.err.net_probe_tool",
+                    &[("tool", "smbclient")],
+                ));
             }
             let _cred_guard;
             let mut cmd = Command::new("smbclient");
@@ -902,33 +960,42 @@ pub fn discover_remote_shares(
             let out = cmd
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("smbclient Fehler: {e}"))?;
+                .map_err(|e| vexel_i18n::tf("files.err.net_probe", &[("error", &e.to_string())]))?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let shares = parse_smbclient_shares(&stdout);
             if !shares.is_empty() {
                 Ok(shares)
             } else if !out.status.success() {
-                Err(format!("Freigaben nicht abrufbar: {}", run_cmd_err(&out)))
+                Err(vexel_i18n::tf(
+                    "files.err.net_probe",
+                    &[("error", &run_cmd_err(&out))],
+                ))
             } else {
-                Err(format!("Keine SMB-Freigaben auf {host} gefunden."))
+                Err(vexel_i18n::tf("files.err.net_no_shares", &[("host", host)]))
             }
         }
         NetworkProtocol::Nfs => {
             if !has_command("showmount") {
-                return Err("showmount nicht installiert (Export-Pfad manuell eingeben).".into());
+                return Err(vexel_i18n::tf(
+                    "files.err.net_probe_tool",
+                    &[("tool", "showmount")],
+                ));
             }
             let out = Command::new("showmount")
                 .args(["-e", "--no-headers", host])
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("showmount Fehler: {e}"))?;
+                .map_err(|e| vexel_i18n::tf("files.err.net_probe", &[("error", &e.to_string())]))?;
             if !out.status.success() {
-                return Err(format!("NFS-Exporte nicht abrufbar: {}", run_cmd_err(&out)));
+                return Err(vexel_i18n::tf(
+                    "files.err.net_probe",
+                    &[("error", &run_cmd_err(&out))],
+                ));
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
             let exports = parse_showmount_exports(&stdout);
             if exports.is_empty() {
-                Err(format!("Keine NFS-Exporte auf {host} gefunden."))
+                Err(vexel_i18n::tf("files.err.net_no_shares", &[("host", host)]))
             } else {
                 Ok(exports)
             }

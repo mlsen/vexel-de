@@ -391,13 +391,7 @@ fn props_view(d: &PropsDlg) -> DialogView<'static> {
             ));
         }
     } else {
-        rows.push(DlgRow::Text(
-            vexel_i18n::tf(
-                "files.props.n_items",
-                &[("count", &d.paths.len().to_string())],
-            ),
-            Tone::Heading,
-        ));
+        rows.push(DlgRow::Text(n_items(d.paths.len()), Tone::Heading));
         let parents: std::collections::HashSet<_> =
             d.paths.iter().filter_map(|p| p.parent()).collect();
         if parents.len() == 1 {
@@ -672,10 +666,7 @@ fn batch_rename_view(d: &BatchRenameDlg) -> DialogView<'static> {
     let changed = d.olds.iter().zip(&d.news).filter(|(o, n)| o != n).count();
     let bad = d.problems.iter().filter(|p| p.is_some()).count();
     rows.push(if bad > 0 {
-        DlgRow::Text(
-            vexel_i18n::tf("files.batch.problems", &[("count", &bad.to_string())]),
-            Tone::Error,
-        )
+        DlgRow::Text(vexel_i18n::tn("files.batch.problems", bad), Tone::Error)
     } else {
         DlgRow::Text(
             vexel_i18n::tf(
@@ -936,6 +927,18 @@ fn info_line(info: &Option<EntryInfo>) -> String {
         ),
         None => "—".into(),
     }
+}
+
+/// The name of a single file, "n items" for more.
+pub fn items_label(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => file_name(one),
+        _ => n_items(paths.len()),
+    }
+}
+
+pub fn n_items(count: usize) -> String {
+    vexel_i18n::tf("files.props.n_items", &[("count", &count.to_string())])
 }
 
 pub fn file_name(p: &std::path::Path) -> String {
