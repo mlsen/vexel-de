@@ -9,6 +9,7 @@ use crate::pdf::Bitmap;
 use crate::pdf_layout::PageRect;
 use crate::pdf_text::SearchMatch;
 use crate::pdf_view::{Fit, Load, PdfView, TextLayer, THUMB_W_LOGICAL};
+use crate::toolbar::{draw_buttons, icon, IconFn, ToolButton};
 use crate::ui::{Palette, Rect, STATUSBAR_H_LOGICAL, TOOLBAR_H_LOGICAL};
 
 const SEARCH_H_LOGICAL: f32 = 38.0;
@@ -154,11 +155,12 @@ impl PdfRenderer {
             }
         }
 
-        self.draw_toolbar(canvas, text, &pal, view);
+        let hint = self.draw_toolbar(canvas, text, &pal, view);
         if let Some(r) = rects.search {
             self.draw_search(canvas, text, &pal, theme, view, r);
         }
-        draw_statusbar(canvas, text, &pal, view, rects.statusbar, status_msg);
+        let status = hint.as_deref().unwrap_or(status_msg);
+        draw_statusbar(canvas, text, &pal, view, rects.statusbar, status);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -219,26 +221,13 @@ impl PdfRenderer {
         }
     }
 
-    fn button_width(text: &mut TextEngine, pal: &Palette, label: &str) -> i32 {
-        let st = TextStyle {
-            font_family: Some(&pal.ui_font),
-            monospace: false,
-            size: pal.small_sz,
-            bold: true,
-            color: pal.text_pri,
-            align: TextAlign::Center,
-        };
-        let tw = text.measure_width(label, st).ceil() as i32;
-        (tw + (14.0 * pal.s).round() as i32).max((30.0 * pal.s).round() as i32)
-    }
-
     fn draw_toolbar(
         &mut self,
         canvas: &mut Canvas,
         text: &mut TextEngine,
         pal: &Palette,
         view: &PdfView,
-    ) {
+    ) -> Option<String> {
         let s = pal.s;
         let tb = view.rects.toolbar;
         canvas.fill_rect_fast(tb.x, tb.y, tb.w, tb.h, pal.surface);
@@ -265,7 +254,13 @@ impl PdfRenderer {
             self.button(canvas, text, pal, r, lbl, hit, false, enabled);
             lx += bw + gap;
         }
-        let counter = if ready {
+        // In a narrow window the word "page" goes first.
+        let narrow = (tb.w as f32) < 760.0 * s;
+        let counter = if !ready {
+            String::new()
+        } else if narrow {
+            format!("{} / {total}", cur + 1)
+        } else {
             vexel_i18n::tf(
                 "view.pdf_page_of",
                 &[
@@ -273,8 +268,6 @@ impl PdfRenderer {
                     ("total", &total.to_string()),
                 ],
             )
-        } else {
-            String::new()
         };
         let counter_style = TextStyle {
             font_family: Some(&pal.mono_font),
@@ -290,98 +283,26 @@ impl PdfRenderer {
         text.draw_text(canvas, &counter, lx, btn_y, counter_w, btn_h, counter_style);
         lx += counter_w + gap;
 
-        // Right side, laid out right to left.
-        let mut rx = tb.w - (8.0 * s).round() as i32;
-        let place = |rx: &mut i32, w: i32| {
-            *rx -= w;
-            let r = Rect {
-                x: *rx,
-                y: btn_y,
-                w,
-                h: btn_h,
-            };
-            *rx -= gap;
-            r
-        };
-        let search_lbl = vexel_i18n::t("view.pdf_btn_search");
-        let pages_lbl = vexel_i18n::t("view.pdf_btn_pages");
-        let page_lbl = vexel_i18n::t("view.pdf_btn_fit_page");
-        let width_lbl = vexel_i18n::t("view.pdf_btn_fit_width");
-        let zoom_lbl = format!("{}%", (view.zoom * 100.0).round() as u32);
-        let w = Self::button_width(text, pal, &search_lbl);
-        let r = place(&mut rx, w);
-        self.button(
+        let right = tb.w - (8.0 * s).round() as i32;
+        let (edge, hint) = draw_buttons(
             canvas,
             text,
             pal,
-            r,
-            &search_lbl,
-            PdfHit::ToggleSearch,
-            view.search.is_some(),
-            ready,
+            &toolbar_buttons(pal, view, ready),
+            lx,
+            right,
+            tb.h,
+            self.hovered,
+            &mut self.hit_zones,
         );
-        let w = Self::button_width(text, pal, &pages_lbl);
-        let r = place(&mut rx, w);
-        self.button(
-            canvas,
-            text,
-            pal,
-            r,
-            &pages_lbl,
-            PdfHit::ToggleSidebar,
-            view.sidebar,
-            ready,
-        );
-        rx -= (4.0 * s).round() as i32;
-        let w = Self::button_width(text, pal, &page_lbl);
-        let r = place(&mut rx, w);
-        self.button(
-            canvas,
-            text,
-            pal,
-            r,
-            &page_lbl,
-            PdfHit::FitPage,
-            view.fit == Fit::Page,
-            ready,
-        );
-        let w = Self::button_width(text, pal, &width_lbl);
-        let r = place(&mut rx, w);
-        self.button(
-            canvas,
-            text,
-            pal,
-            r,
-            &width_lbl,
-            PdfHit::FitWidth,
-            view.fit == Fit::Width,
-            ready,
-        );
-        rx -= (4.0 * s).round() as i32;
-        let r = place(&mut rx, (30.0 * s).round() as i32);
-        self.button(canvas, text, pal, r, "+", PdfHit::ZoomIn, false, ready);
-        let w = Self::button_width(text, pal, "800%");
-        let r = place(&mut rx, w);
-        self.button(
-            canvas,
-            text,
-            pal,
-            r,
-            &zoom_lbl,
-            PdfHit::Zoom100,
-            false,
-            ready,
-        );
-        let r = place(&mut rx, (30.0 * s).round() as i32);
-        self.button(canvas, text, pal, r, "−", PdfHit::ZoomOut, false, ready);
 
         let name = view
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let name_w = rx - lx - (8.0 * s).round() as i32;
-        if name_w > 40 {
+        let name_w = edge - lx - (12.0 * s).round() as i32;
+        if name_w >= (40.0 * s).round() as i32 {
             text.draw_text_ellipsized(
                 canvas,
                 &name,
@@ -399,6 +320,7 @@ impl PdfRenderer {
                 },
             );
         }
+        hint
     }
 
     fn draw_search(
@@ -486,6 +408,53 @@ impl PdfRenderer {
             );
         }
     }
+}
+
+/// Buttons on the right of the PDF toolbar, from right to left.
+fn toolbar_buttons(pal: &Palette, view: &PdfView, ready: bool) -> [ToolButton<PdfHit>; 7] {
+    let t = vexel_i18n::t;
+    let on = |active: bool| active.then_some(pal.accent);
+    let button = |hit, label, draw: IconFn| ToolButton::new(hit, label, Some(draw), ready);
+    let zoom = format!("{}%", (view.zoom * 100.0).round() as u32);
+    [
+        ToolButton {
+            active: on(view.search.is_some()),
+            ..button(PdfHit::ToggleSearch, t("view.pdf_btn_search"), icon::search)
+        },
+        ToolButton {
+            active: on(view.sidebar),
+            expendable: 1,
+            ..button(
+                PdfHit::ToggleSidebar,
+                t("view.pdf_btn_pages"),
+                icon::sidebar,
+            )
+        },
+        ToolButton {
+            active: on(view.fit == Fit::Page),
+            group: true,
+            expendable: 2,
+            ..button(PdfHit::FitPage, t("view.pdf_btn_fit_page"), icon::fit)
+        },
+        ToolButton {
+            active: on(view.fit == Fit::Width),
+            expendable: 3,
+            ..button(
+                PdfHit::FitWidth,
+                t("view.pdf_btn_fit_width"),
+                icon::fit_width,
+            )
+        },
+        ToolButton {
+            group: true,
+            ..ToolButton::new(PdfHit::ZoomIn, "+".into(), None, ready)
+        },
+        ToolButton {
+            widest: Some("800%"),
+            ..ToolButton::new(PdfHit::Zoom100, zoom, None, ready)
+        },
+        ToolButton::new(PdfHit::ZoomOut, "−".into(), None, ready),
+    ]
 }
 
 fn search_status(view: &PdfView, pal: &Palette) -> (String, Color) {
@@ -836,5 +805,43 @@ mod tests {
         assert_eq!(full.viewport.x, side.w);
         assert_eq!(full.viewport.w + side.w, 1000);
         assert_eq!(side.y + side.h, full.statusbar.y);
+    }
+
+    #[test]
+    fn toolbar_never_overlaps_in_narrow_windows() {
+        vexel_i18n::init();
+        let theme: Theme =
+            toml::from_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let mut text = TextEngine::new();
+        let mut view = PdfView::open("/nonexistent/a.pdf".into(), std::sync::Arc::new(|| {}));
+        let page = crate::pdf::PageSize {
+            w_pt: 595.0,
+            h_pt: 842.0,
+        };
+        view.load = Load::Ready(crate::pdf::PdfInfo {
+            pages: vec![page; 1234],
+        });
+        for lang in ["de", "en"] {
+            vexel_i18n::set_locale(lang);
+            for scale in [1.0f64, 1.5, 2.0] {
+                for logical in [480.0, 520.0, 640.0, 960.0, 1600.0] {
+                    let w = (logical * scale) as u32;
+                    let mut canvas = Canvas::new(w, 700).unwrap();
+                    view.sync_window(w, 700, scale);
+                    let mut r = PdfRenderer::new();
+                    r.render(&mut canvas, &mut text, &theme, &mut view, "", scale as f32);
+                    let mut rects: Vec<Rect> = r.hit_zones.iter().map(|(r, _)| *r).collect();
+                    rects.sort_by_key(|r| r.x);
+                    assert!(rects.len() >= 7, "{lang} {logical}@{scale}: {rects:?}");
+                    for pair in rects.windows(2) {
+                        assert!(
+                            pair[0].x + pair[0].w <= pair[1].x,
+                            "{lang} {logical}@{scale}: {pair:?}"
+                        );
+                    }
+                }
+            }
+        }
+        vexel_i18n::init();
     }
 }

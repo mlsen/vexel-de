@@ -4,6 +4,7 @@ use vexel_ui::{
 };
 
 use crate::loader::DecodedImage;
+use crate::toolbar::{draw_buttons, icon, IconFn, ToolButton};
 
 pub const TOOLBAR_H_LOGICAL: i32 = 38;
 pub const STATUSBAR_H_LOGICAL: i32 = 26;
@@ -411,13 +412,14 @@ impl ViewRenderer {
                         if let (Some(bright), Some(dimmed)) =
                             (self.base_bright.as_mut(), self.base_dimmed.as_mut())
                         {
-                            draw_toolbar(
+                            let hint = draw_toolbar(
                                 bright,
                                 text,
                                 &pal,
                                 w,
                                 tb_h,
                                 Some(img),
+                                name,
                                 index,
                                 total,
                                 modified,
@@ -436,7 +438,7 @@ impl ViewRenderer {
                                 sb_h,
                                 Some(img),
                                 zoom,
-                                status_msg,
+                                hint.as_deref().unwrap_or(status_msg),
                             );
                             dimmed.copy_rect_from(bright, 0, 0, w, tb_h);
                             dimmed.copy_rect_from(bright, 0, h - sb_h, w, sb_h);
@@ -582,13 +584,14 @@ impl ViewRenderer {
             );
         }
 
-        draw_toolbar(
+        let hint = draw_toolbar(
             canvas,
             text,
             &pal,
             w,
             tb_h,
             current_img,
+            name,
             index,
             total,
             modified,
@@ -607,7 +610,7 @@ impl ViewRenderer {
             sb_h,
             current_img,
             zoom,
-            status_msg,
+            hint.as_deref().unwrap_or(status_msg),
         );
 
         if let Some(question) = question {
@@ -1067,6 +1070,7 @@ fn draw_toolbar(
     w: i32,
     tb_h: i32,
     current_img: Option<&DecodedImage>,
+    name: &str,
     index: usize,
     total: usize,
     modified: bool,
@@ -1075,7 +1079,7 @@ fn draw_toolbar(
     slideshow: bool,
     hovered: Option<ViewHit>,
     hit_zones: &mut Vec<(Rect, ViewHit)>,
-) {
+) -> Option<String> {
     let s = pal.s;
     canvas.fill_rect_fast(0, 0, w, tb_h, pal.surface);
     canvas.fill_rect_fast(0, tb_h - pal.line_t, w, pal.line_t, pal.border);
@@ -1163,332 +1167,31 @@ fn draw_toolbar(
     );
     lx += counter_w + gap;
 
-    // Right-side Edit + Zoom + Save Buttons (drawn right-to-left)
-    let mut rx = w - (8.0 * s).round() as i32;
-    let mut push_btn = |rx: &mut i32,
-                        label: &str,
-                        hit: ViewHit,
-                        highlight: bool,
-                        accent_fill: bool,
-                        enabled: bool| {
-        let st = TextStyle {
-            font_family: Some(&pal.ui_font),
-            monospace: false,
-            size: pal.small_sz,
-            // Measure bold whatever the state, so toggling highlight does not
-            // change the width and shift the buttons to the left.
-            bold: true,
-            color: pal.text_pri,
-            align: TextAlign::Center,
-        };
-        let tw = text.measure_width(label, st).ceil() as i32;
-        let bw = (tw + (14.0 * s).round() as i32).max((34.0 * s).round() as i32);
-        *rx -= bw;
-        let r = Rect {
-            x: *rx,
-            y: btn_y,
-            w: bw,
-            h: btn_h,
-        };
-        let hov = enabled && hovered == Some(hit);
-        let fill = if accent_fill && enabled {
-            if hov {
-                pal.accent.with_alpha(230)
-            } else {
-                pal.accent
-            }
-        } else if hov {
-            pal.hover_bg
-        } else {
-            pal.bar_bg
-        };
-        canvas.fill_rounded_rect(
-            r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, fill,
-        );
-        if !accent_fill {
-            canvas.stroke_rounded_rect(
-                r.x as f32,
-                r.y as f32,
-                r.w as f32,
-                r.h as f32,
-                pal.r_sm,
-                pal.line_t as f32,
-                if highlight { pal.warn_col } else { pal.border },
-            );
-        }
-        let fg = if !enabled {
-            pal.text_mut
-        } else if accent_fill {
-            pal.accent_txt
-        } else if highlight {
-            pal.warn_col
-        } else {
-            pal.text_pri
-        };
-        text.draw_text(
-            canvas,
-            label,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            TextStyle {
-                font_family: Some(&pal.ui_font),
-                monospace: false,
-                size: pal.small_sz,
-                bold: highlight || accent_fill,
-                color: fg,
-                align: TextAlign::Center,
-            },
-        );
-        if enabled {
-            hit_zones.push((r, hit));
-        }
-        *rx -= gap;
-    };
-
-    let has_img = current_img.is_some();
-    let copy_lbl = vexel_i18n::t("view.btn_copy");
-    let save_lbl = vexel_i18n::t("view.btn_save");
-    let reset_lbl = vexel_i18n::t("view.btn_reset");
-    let fit_lbl = vexel_i18n::t("view.btn_fit");
-    let slide_lbl = if slideshow {
-        vexel_i18n::t("view.btn_slideshow_on")
-    } else {
-        vexel_i18n::t("view.btn_slideshow_off")
-    };
-    let info_lbl = vexel_i18n::t("view.btn_info");
-    let crop_lbl = vexel_i18n::t("view.btn_crop");
-    push_btn(&mut rx, &copy_lbl, ViewHit::SaveCopy, false, false, has_img);
-    push_btn(&mut rx, &save_lbl, ViewHit::Save, false, modified, has_img);
-    // Always laid out (disabled until there is an edit): showing it only when
-    // modified shifted every button to its left, so a click aimed at "1:1"
-    // right after an edit hit "Reset" and threw the edit away.
-    push_btn(
-        &mut rx,
-        &reset_lbl,
-        ViewHit::ResetEdits,
+    let buttons = toolbar_buttons(
+        pal,
+        current_img.is_some(),
+        total,
         modified,
-        false,
-        has_img && modified,
-    );
-    rx -= (4.0 * s).round() as i32;
-    push_btn(&mut rx, "1:1", ViewHit::Zoom100, false, false, has_img);
-    push_btn(&mut rx, &fit_lbl, ViewHit::Fit, false, false, has_img);
-    rx -= (4.0 * s).round() as i32;
-    push_btn(
-        &mut rx,
-        &slide_lbl,
-        ViewHit::ToggleSlideshow,
-        slideshow,
-        false,
-        total > 1,
-    );
-    push_btn(
-        &mut rx,
-        &info_lbl,
-        ViewHit::ToggleInfo,
-        show_info,
-        false,
-        has_img,
-    );
-    push_btn(
-        &mut rx,
-        &crop_lbl,
-        ViewHit::ToggleCrop,
         crop_mode,
-        false,
-        has_img,
+        show_info,
+        slideshow,
     );
-    rx -= (4.0 * s).round() as i32;
-    // Draw FlipV, FlipH, RotateRight and RotateLeft with native vector glyphs instead of
-    // Unicode `⇅`/`⇄`/`↻`/`↺` so cosmic-text never falls back to system Noto fonts.
-    let mut push_icon_btn =
-        |rx: &mut i32,
-         text_suffix: Option<&str>,
-         hit: ViewHit,
-         enabled: bool,
-         draw_icon: fn(&mut Canvas, f32, f32, f32, Color)| {
-            let icon_box = (16.0 * s).round() as i32;
-            let suffix_w = text_suffix
-                .map(|lbl| {
-                    text.measure_width(
-                        lbl,
-                        TextStyle {
-                            font_family: Some(&pal.ui_font),
-                            monospace: false,
-                            size: pal.small_sz,
-                            bold: true,
-                            color: pal.text_pri,
-                            align: TextAlign::Left,
-                        },
-                    )
-                    .ceil() as i32
-                        + (4.0 * s).round() as i32
-                })
-                .unwrap_or(0);
-            let bw =
-                (icon_box + suffix_w + (14.0 * s).round() as i32).max((34.0 * s).round() as i32);
-            *rx -= bw;
-            let r = Rect {
-                x: *rx,
-                y: btn_y,
-                w: bw,
-                h: btn_h,
-            };
-            let hov = enabled && hovered == Some(hit);
-            let fill = if hov { pal.hover_bg } else { pal.bar_bg };
-            canvas.fill_rounded_rect(
-                r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, fill,
-            );
-            canvas.stroke_rounded_rect(
-                r.x as f32,
-                r.y as f32,
-                r.w as f32,
-                r.h as f32,
-                pal.r_sm,
-                pal.line_t as f32,
-                pal.border,
-            );
-            let fg = if enabled { pal.text_pri } else { pal.text_mut };
-            let content_w = icon_box + suffix_w;
-            let start_x = r.x as f32 + (r.w - content_w) as f32 * 0.5;
-            let icx = start_x + icon_box as f32 * 0.5;
-            let icy = r.y as f32 + r.h as f32 * 0.5;
-            draw_icon(canvas, icx, icy, s, fg);
-            if let Some(lbl) = text_suffix {
-                let tx = (start_x + icon_box as f32 + (3.0 * s)).round() as i32;
-                text.draw_text(
-                    canvas,
-                    lbl,
-                    tx,
-                    r.y,
-                    (r.x + r.w - tx).max(1),
-                    r.h,
-                    TextStyle {
-                        font_family: Some(&pal.ui_font),
-                        monospace: false,
-                        size: pal.small_sz,
-                        bold: false,
-                        color: fg,
-                        align: TextAlign::Left,
-                    },
-                );
-            }
-            if enabled {
-                hit_zones.push((r, hit));
-            }
-            *rx -= gap;
-        };
-
-    fn draw_flip_v(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
-        let sw = (1.5 * s).max(1.2);
-        let h = 5.2 * s;
-        let ah = 2.6 * s;
-        canvas.draw_line_aa(cx, cy - h, cx, cy + h, sw, col);
-        canvas.draw_polyline_aa(
-            &[(cx - ah, cy - h + ah), (cx, cy - h), (cx + ah, cy - h + ah)],
-            sw,
-            col,
-        );
-        canvas.draw_polyline_aa(
-            &[(cx - ah, cy + h - ah), (cx, cy + h), (cx + ah, cy + h - ah)],
-            sw,
-            col,
-        );
-    }
-
-    fn draw_flip_h(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
-        let sw = (1.5 * s).max(1.2);
-        let w = 5.2 * s;
-        let ah = 2.6 * s;
-        canvas.draw_line_aa(cx - w, cy, cx + w, cy, sw, col);
-        canvas.draw_polyline_aa(
-            &[(cx - w + ah, cy - ah), (cx - w, cy), (cx - w + ah, cy + ah)],
-            sw,
-            col,
-        );
-        canvas.draw_polyline_aa(
-            &[(cx + w - ah, cy - ah), (cx + w, cy), (cx + w - ah, cy + ah)],
-            sw,
-            col,
-        );
-    }
-
-    fn draw_rotate_cw(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
-        let sw = (1.5 * s).max(1.2);
-        let r = 4.6 * s;
-        let mut pts = Vec::with_capacity(14);
-        // 270 deg arc ending at top-right (-45 deg)
-        for i in 0..=12 {
-            let a = std::f32::consts::FRAC_PI_4 + (i as f32 / 12.0) * (1.5 * std::f32::consts::PI);
-            pts.push((cx + r * a.cos(), cy + r * a.sin()));
-        }
-        canvas.draw_polyline_aa(&pts, sw, col);
-        if let Some(&(ex, ey)) = pts.last() {
-            let ah = 2.6 * s;
-            canvas.draw_polyline_aa(
-                &[(ex - ah, ey - 0.5 * s), (ex, ey), (ex + 0.5 * s, ey - ah)],
-                sw,
-                col,
-            );
-        }
-    }
-
-    fn draw_rotate_ccw(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
-        let sw = (1.5 * s).max(1.2);
-        let r = 4.6 * s;
-        let mut pts = Vec::with_capacity(14);
-        // 270 deg CCW arc ending at top-left (-135 deg)
-        for i in 0..=12 {
-            let a = 3.0 * std::f32::consts::FRAC_PI_4
-                - (i as f32 / 12.0) * (1.5 * std::f32::consts::PI);
-            pts.push((cx + r * a.cos(), cy + r * a.sin()));
-        }
-        canvas.draw_polyline_aa(&pts, sw, col);
-        if let Some(&(ex, ey)) = pts.last() {
-            let ah = 2.6 * s;
-            canvas.draw_polyline_aa(
-                &[(ex + ah, ey - 0.5 * s), (ex, ey), (ex - 0.5 * s, ey - ah)],
-                sw,
-                col,
-            );
-        }
-    }
-
-    push_icon_btn(&mut rx, None, ViewHit::FlipV, has_img, draw_flip_v);
-    push_icon_btn(&mut rx, None, ViewHit::FlipH, has_img, draw_flip_h);
-    push_icon_btn(
-        &mut rx,
-        Some("90°"),
-        ViewHit::RotateRight,
-        has_img,
-        draw_rotate_cw,
-    );
-    push_icon_btn(
-        &mut rx,
-        Some("90°"),
-        ViewHit::RotateLeft,
-        has_img,
-        draw_rotate_ccw,
+    let right = w - (8.0 * s).round() as i32;
+    let (edge, hint) = draw_buttons(
+        canvas, text, pal, &buttons, lx, right, tb_h, hovered, hit_zones,
     );
 
-    // Center-left: Current Filename + "*" modified indicator
-    let name_w = (rx - lx - (8.0 * s).round() as i32).max(40);
-    if let Some(img) = current_img {
-        let fname = img
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let title_str = if modified {
-            vexel_i18n::tf("view.modified_suffix", &[("name", &fname)])
+    // Center-left: file name + modified indicator, as far as there is room
+    let name_w = edge - lx - (12.0 * s).round() as i32;
+    if name_w >= (40.0 * s).round() as i32 {
+        let title = if modified {
+            vexel_i18n::tf("view.modified_suffix", &[("name", name)])
         } else {
-            fname
+            name.to_string()
         };
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
-            &title_str,
+            &title,
             lx + (4.0 * s).round() as i32,
             btn_y,
             name_w,
@@ -1503,6 +1206,95 @@ fn draw_toolbar(
             },
         );
     }
+    hint
+}
+
+/// Buttons on the right of the image toolbar, from right to left.
+fn toolbar_buttons(
+    pal: &Palette,
+    has_img: bool,
+    total: usize,
+    modified: bool,
+    crop_mode: bool,
+    show_info: bool,
+    slideshow: bool,
+) -> [ToolButton<ViewHit>; 12] {
+    let t = vexel_i18n::t;
+    let on = |active: bool| active.then_some(pal.warn_col);
+    let slide = if slideshow {
+        (t("view.btn_slideshow_on"), icon::pause as IconFn)
+    } else {
+        (t("view.btn_slideshow_off"), icon::play as IconFn)
+    };
+    let button = |hit, label, draw, enabled| ToolButton::new(hit, label, Some(draw), enabled);
+    [
+        ToolButton {
+            hint: t("view.btn_save_as_copy"),
+            ..button(ViewHit::SaveCopy, t("view.btn_copy"), icon::copy, has_img)
+        },
+        ToolButton {
+            primary: modified,
+            ..button(ViewHit::Save, t("view.btn_save"), icon::save, has_img)
+        },
+        // Always laid out (disabled until there is an edit): showing it only when modified
+        // shifted every button to its left, so a click aimed at "1:1" right after an edit
+        // hit "Reset" and threw the edit away.
+        ToolButton {
+            active: on(modified),
+            ..button(
+                ViewHit::ResetEdits,
+                t("view.btn_reset"),
+                icon::reset,
+                has_img && modified,
+            )
+        },
+        ToolButton {
+            group: true,
+            expendable: 1,
+            ..ToolButton::new(ViewHit::Zoom100, "1:1".into(), None, has_img)
+        },
+        ToolButton {
+            expendable: 2,
+            ..button(ViewHit::Fit, t("view.btn_fit"), icon::fit, has_img)
+        },
+        ToolButton {
+            active: on(slideshow),
+            hint: t("view.hint_slideshow"),
+            group: true,
+            expendable: 6,
+            ..button(ViewHit::ToggleSlideshow, slide.0, slide.1, total > 1)
+        },
+        ToolButton {
+            active: on(show_info),
+            expendable: 3,
+            ..button(ViewHit::ToggleInfo, t("view.btn_info"), icon::info, has_img)
+        },
+        ToolButton {
+            active: on(crop_mode),
+            ..button(ViewHit::ToggleCrop, t("view.btn_crop"), icon::crop, has_img)
+        },
+        ToolButton {
+            hint: t("view.hint_flip_v"),
+            group: true,
+            expendable: 5,
+            ..button(ViewHit::FlipV, String::new(), icon::flip_v, has_img)
+        },
+        ToolButton {
+            hint: t("view.hint_flip_h"),
+            expendable: 4,
+            ..button(ViewHit::FlipH, String::new(), icon::flip_h, has_img)
+        },
+        ToolButton {
+            hint: t("view.hint_rotate_right"),
+            icon_with_label: true,
+            ..button(ViewHit::RotateRight, "90°".into(), icon::rotate_cw, has_img)
+        },
+        ToolButton {
+            hint: t("view.hint_rotate_left"),
+            icon_with_label: true,
+            ..button(ViewHit::RotateLeft, "90°".into(), icon::rotate_ccw, has_img)
+        },
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1861,5 +1653,58 @@ mod tests {
         );
         assert!(matches!(d3, RenderDamage::Partial(_)));
         assert!(renderer.prev_info_box.is_none());
+    }
+
+    #[test]
+    fn toolbar_never_overlaps_in_narrow_windows() {
+        vexel_i18n::init();
+        let theme = test_theme();
+        let mut text = TextEngine::new();
+        for lang in ["de", "en"] {
+            vexel_i18n::set_locale(lang);
+            for scale in [1.0f32, 1.5, 2.0] {
+                let pal = Palette::from_theme(&theme, scale);
+                let mut shown = Vec::new();
+                for logical in [480, 520, 640, 768, 960, 1120, 1600] {
+                    let w = (logical as f32 * scale) as i32;
+                    let mut canvas = Canvas::new(w as u32, 100).expect("canvas");
+                    let mut zones = Vec::new();
+                    let img = test_image(10, 10);
+                    draw_toolbar(
+                        &mut canvas,
+                        &mut text,
+                        &pal,
+                        w,
+                        80,
+                        Some(&img),
+                        "photo.png",
+                        9998,
+                        9999,
+                        true,
+                        false,
+                        false,
+                        true,
+                        None,
+                        &mut zones,
+                    );
+                    let mut rects: Vec<Rect> = zones.iter().map(|(r, _)| *r).collect();
+                    rects.sort_by_key(|r| r.x);
+                    assert!(rects[0].x >= 0, "{lang} {logical}@{scale}");
+                    for pair in rects.windows(2) {
+                        assert!(
+                            pair[0].x + pair[0].w <= pair[1].x,
+                            "{lang} {logical}@{scale}: {pair:?}"
+                        );
+                    }
+                    let has = |hit| zones.iter().any(|(_, h)| *h == hit);
+                    assert!(has(ViewHit::Save) && has(ViewHit::RotateRight));
+                    shown.push(zones.len());
+                }
+                assert!(shown.is_sorted(), "{shown:?}");
+                // Everything is there in half of a full HD screen.
+                assert_eq!(shown[4], 14, "{lang}@{scale}");
+            }
+        }
+        vexel_i18n::init();
     }
 }

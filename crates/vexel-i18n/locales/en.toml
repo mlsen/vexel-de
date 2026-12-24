@@ -1437,6 +1437,11 @@ btn_slideshow_on = "Slide ●"
 btn_slideshow_off = "Slide"
 btn_info = "Info"
 btn_crop = "Crop"
+hint_slideshow = "Slideshow"
+hint_rotate_left = "Rotate left"
+hint_rotate_right = "Rotate right"
+hint_flip_h = "Flip horizontally"
+hint_flip_v = "Flip vertically"
 modified_suffix = "{name}  ● modified"
 status_crop_too_small = "Selection too small to crop (min. 4×4 px)"
 status_cropped = "Cropped to {w} × {h} px (Ctrl+S to save)"
@@ -1968,6 +1973,14 @@ nvidia_too_old = "This NVIDIA card is too old for NVIDIA's driver. It works with
 
 [install.check]
 failed = "Nothing was written to the disk: the configuration for this computer cannot be built like this. Change the selection under Hardware & Profiles and try again. Reason: {reason}"
+
+[install.net]
+checking = "Checking the network…"
+no_internet = "Connected, but the package server cache.nixos.org does not answer (login page, firewall?)"
+still_checking = "The internet connection is still being checked. Try again in a moment."
+needed = "The installation downloads packages from the internet, but cache.nixos.org cannot be reached. Connect to a network under System Check."
+needed_or_offline = "cache.nixos.org cannot be reached. Connect to a network under System Check or turn on the offline installation there."
+lost = "Nothing was written to the disk: the package server cache.nixos.org cannot be reached. Check the connection under System Check and start the installation again."
 
 [install.kb]
 applied = "This session types with the layout now, the password fields included."

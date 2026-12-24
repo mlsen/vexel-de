@@ -1437,6 +1437,11 @@ btn_slideshow_on = "Dia ●"
 btn_slideshow_off = "Dia"
 btn_info = "Info"
 btn_crop = "Zuschneiden"
+hint_slideshow = "Diashow"
+hint_rotate_left = "Nach links drehen"
+hint_rotate_right = "Nach rechts drehen"
+hint_flip_h = "Waagerecht spiegeln"
+hint_flip_v = "Senkrecht spiegeln"
 modified_suffix = "{name}  ● geändert"
 status_crop_too_small = "Auswahl zu klein zum Zuschneiden (mind. 4×4 px)"
 status_cropped = "Zugeschnitten auf {w} × {h} px (Ctrl+S zum Speichern)"
@@ -1968,6 +1973,14 @@ nvidia_too_old = "Diese NVIDIA-Karte ist zu alt für NVIDIAs Treiber. Sie läuft
 
 [install.check]
 failed = "Auf den Datenträger wurde nichts geschrieben: Die Konfiguration für diesen Computer lässt sich so nicht bauen. Ändere die Auswahl unter Hardware & Profile und versuch es erneut. Grund: {reason}"
+
+[install.net]
+checking = "Netzwerk wird geprüft…"
+no_internet = "Verbunden, aber der Paket-Server cache.nixos.org antwortet nicht (Anmeldeseite, Firewall?)"
+still_checking = "Die Internetverbindung wird noch geprüft. Versuch es gleich noch einmal."
+needed = "Die Installation lädt Pakete aus dem Internet, aber cache.nixos.org ist nicht erreichbar. Verbinde dich unter System-Check mit einem Netzwerk."
+needed_or_offline = "cache.nixos.org ist nicht erreichbar. Verbinde dich unter System-Check mit einem Netzwerk oder schalte dort die Offline-Installation ein."
+lost = "Auf den Datenträger wurde nichts geschrieben: Der Paket-Server cache.nixos.org ist nicht erreichbar. Prüfe die Verbindung unter System-Check und starte die Installation erneut."
 
 [install.kb]
 applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern."

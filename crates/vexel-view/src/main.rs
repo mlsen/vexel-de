@@ -7,6 +7,7 @@ mod pdf_ui;
 mod pdf_view;
 mod save;
 mod session;
+mod toolbar;
 mod ui;
 mod waker;
 
@@ -880,12 +881,12 @@ impl ViewApp {
         let title = if let Some(ref pdf) = self.pdf {
             let fname = file_name(&pdf.path);
             format!("VEXEL View — {fname}")
-        } else if let Some(ref img) = self.session.current {
-            let fname = file_name(&img.path);
-            let star = if self.session.modified() { " *" } else { "" };
-            format!("VEXEL View — {fname}{star}")
-        } else {
+        } else if self.images.is_empty() {
             "VEXEL View".to_string()
+        } else {
+            // Also while the image loads or when it could not be read.
+            let star = if self.session.modified() { " *" } else { "" };
+            format!("VEXEL View — {}{star}", self.current_name())
         };
         if title != self.last_title {
             self.last_title = title.clone();
