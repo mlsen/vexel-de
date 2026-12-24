@@ -3842,7 +3842,7 @@ impl SettingsRenderer {
             c_accent,
             c_border,
         );
-        let shortcuts: [(&str, &str, &str); 6] = [
+        let shortcuts: [(&str, &str, &str); 7] = [
             (
                 "Super",
                 "Startmenü öffnen (Super antippen)",
@@ -3868,14 +3868,28 @@ impl SettingsRenderer {
                 "Screenshot, Anmerkungen, OCR (T) & Aufnahme (M)",
                 "Screenshot, annotations, OCR (T) & record (M)",
             ),
+            ("Alt + Tab", "Live-Fensterwechsel", "Live Window Switcher"),
             (
-                "Alt + Tab · Super + Ctrl + ←/→",
-                "Live-Fensterwechsel & Virtuelle Desktops",
-                "Live Window Switcher & Virtual Desktops",
+                "Super + Ctrl + ← / →",
+                "Virtuellen Desktop wechseln",
+                "Switch Virtual Desktops",
             ),
         ];
         let row_h = 34.0 * s;
-        let key_col_w = 210.0 * s;
+        let key_style = TextStyle {
+            font_family: mono_font,
+            monospace: true,
+            size: 11.2 * s,
+            bold: true,
+            color: c_accent,
+            align: TextAlign::Left,
+        };
+        let key_col_w = shortcuts
+            .iter()
+            .map(|(combo, ..)| text.measure_width(combo, key_style))
+            .fold(0.0, f32::max)
+            .ceil()
+            + 28.0 * s;
         for (combo, desc_de, desc_en) in shortcuts {
             canvas.fill_rounded_rect(
                 x,
@@ -3901,14 +3915,7 @@ impl SettingsRenderer {
                 cy as i32,
                 (key_col_w - 26.0 * s) as i32,
                 (row_h - 6.0 * s) as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 11.2 * s,
-                    bold: true,
-                    color: c_accent,
-                    align: TextAlign::Left,
-                },
+                key_style,
             );
             text.draw_text_ellipsized(
                 canvas,
@@ -3972,6 +3979,10 @@ impl SettingsRenderer {
             ),
         ];
         for (lbl, hit, bw, style) in btns {
+            if bx > x && bx + bw > x + w {
+                bx = x;
+                cy += bh + 8.0 * s;
+            }
             let hov = st.hovered == Some(&hit);
             self.draw_action_btn(
                 canvas,
