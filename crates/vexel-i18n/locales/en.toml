@@ -1189,6 +1189,15 @@ conflict_from = "Incoming version from {dir}"
 flushing = "finishing writing to the drive …"
 deleting = "Deleting"
 trashing = "To trash"
+cancelling = "Stopping …"
+closes_when_done = "Closes afterwards"
+
+[files.close]
+title = "Something is still running"
+msg = "Files are still being copied, moved, deleted or packed. If you stop now, only part of it is done."
+back = "Back"
+stop = "Stop and close"
+wait = "Close when done"
 
 [files.open_with]
 title = "Open with"

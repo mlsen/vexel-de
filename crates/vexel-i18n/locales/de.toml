@@ -1189,6 +1189,15 @@ conflict_from = "Neue Version aus {dir}"
 flushing = "wird fertig auf das Laufwerk geschrieben …"
 deleting = "Lösche"
 trashing = "In den Papierkorb"
+cancelling = "Wird abgebrochen …"
+closes_when_done = "Schließt danach"
+
+[files.close]
+title = "Es läuft noch etwas"
+msg = "Dateien werden noch kopiert, verschoben, gelöscht oder gepackt. Wenn du jetzt abbrichst, bleibt das nur zum Teil erledigt."
+back = "Zurück"
+stop = "Abbrechen und schließen"
+wait = "Schließen, wenn fertig"
 
 [files.open_with]
 title = "Öffnen mit"
