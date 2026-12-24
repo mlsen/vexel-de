@@ -225,7 +225,7 @@ impl Drop for ChangeInProgress {
 /// Keeps a second Store (say one opened while the first finishes without its window) from
 /// starting another change at the same time. Released on drop, or when the process ends.
 struct ChangeLock {
-    _file: Option<fs::File>,
+    file: Option<fs::File>,
 }
 
 impl ChangeLock {
@@ -247,7 +247,18 @@ impl ChangeLock {
                 return None;
             }
         }
-        Some(Self { _file: file })
+        Some(Self { file })
+    }
+}
+
+impl Drop for ChangeLock {
+    fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            // Closing alone would not do: a program started by another thread at this very
+            // moment still has a copy of the file until it runs.
+            // SAFETY: `f` is an open file for the duration of the call.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }
 
@@ -2559,22 +2570,11 @@ mod tests {
         }
         fs::write(dir.join("flake/flake.lock"), "old lock").unwrap();
         std::os::unix::fs::symlink(dir.join("old"), dir.join("profile")).unwrap();
-        for (tool, body) in [
-            (
-                "nix",
-                "case \"$*\" in *'flake update') printf 'new lock' > flake.lock;; esac",
-            ),
-            ("nixos-rebuild", rebuild),
-        ] {
+        let nix = "case \"$*\" in *'flake update') printf 'new lock' > flake.lock;; esac";
+        let rebuild = format!("cd '{}'\n{rebuild}", dir.display());
+        for (tool, body) in [("nix", nix), ("nixos-rebuild", &rebuild)] {
             let path = dir.join("bin").join(tool);
-            fs::write(
-                &path,
-                format!("#!/bin/sh\nset -e\ncd \"$(dirname \"$0\")/..\"\n{body}\n"),
-            )
-            .unwrap();
-            if tool == "nix" {
-                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            }
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir
