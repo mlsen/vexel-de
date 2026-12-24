@@ -417,94 +417,40 @@ impl EditorBuffer {
         }
     }
 
-    pub fn save(&mut self, override_path: Option<PathBuf>) -> Result<String, String> {
-        if let Some(p) = override_path {
-            self.lang = Language::from_path(Some(&p));
-            self.path = Some(p);
-        }
-        let Some(path) = self.path.clone() else {
+    /// Writes the text to its file, or to `new_path`, which is the buffer's file from then on.
+    pub fn save(&mut self, new_path: Option<PathBuf>) -> Result<String, String> {
+        let Some(path) = new_path.or_else(|| self.path.clone()) else {
             return Err(vexel_i18n::t("edit.err_no_filename"));
         };
-        let target_path = match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
-            }
-            _ => path.clone(),
-        };
-        let orig_meta = fs::metadata(&target_path).ok();
-        let orig_perms = orig_meta.as_ref().map(|m| m.permissions());
-        if let Some(parent) = target_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+        write_file(&path, self.file_content().as_bytes())?;
+        // Not before: after a failed save the buffer is what it was.
+        if self.path.as_ref() != Some(&path) {
+            self.lang = Language::from_path(Some(&path));
+            self.path = Some(path.clone());
         }
         if self.trim_trailing_whitespace {
             for line in &mut self.lines {
-                let trimmed_len = line.trim_end_matches([' ', '\t']).len();
-                if trimmed_len < line.len() {
-                    line.truncate(trimmed_len);
-                }
+                line.truncate(without_trailing_whitespace(line).len());
             }
             self.clamp_cursor();
         }
-        let content = self.file_content();
-        // Replacing the file by a rename would hand a file of another user to us and
-        // cut it off from its other hard links: such files are written in place.
-        let keep_inode = orig_meta.as_ref().is_some_and(|m| {
-            use std::os::unix::fs::MetadataExt;
-            m.is_file() && (m.nlink() > 1 || m.uid() != unsafe { libc::geteuid() })
-        });
-        if keep_inode {
-            write_in_place(&target_path, content.as_bytes())
-                .map_err(|e| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]))?;
-            return Ok(self.saved(&path));
-        }
-        let tmp_name = format!(
-            ".{}.vexel-edit.{}.tmp",
-            target_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".into()),
-            std::process::id()
-        );
-        let tmp = target_path.with_file_name(tmp_name);
-        let write_err =
-            |e: std::io::Error| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]);
-        let mut file = match fs::File::create(&tmp) {
-            Ok(f) => f,
-            // The folder takes no new files (not ours, /sys, a bind-mounted single
-            // file) but the file itself may be writable.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && orig_meta.is_some() => {
-                write_in_place(&target_path, content.as_bytes()).map_err(write_err)?;
-                return Ok(self.saved(&path));
-            }
-            Err(e) => return Err(write_err(e)),
-        };
-        // Synced before the rename: after a power cut the name must not point at an
-        // empty file. A failed write (disk full) leaves the original untouched.
-        if let Err(e) = file
-            .write_all(content.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(write_err(e));
-        }
-        drop(file);
-        if let Some(perms) = orig_perms {
-            let _ = fs::set_permissions(&tmp, perms);
-        }
-        fs::rename(&tmp, &target_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
-        })?;
         Ok(self.saved(&path))
     }
 
     /// The buffer as file content, with the line endings the file came with.
     fn file_content(&self) -> String {
         let eol = if self.crlf { "\r\n" } else { "\n" };
-        let mut content = self.lines.join(eol);
+        let mut content = String::with_capacity(self.lines.iter().map(|l| l.len() + 2).sum());
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                content.push_str(eol);
+            }
+            content.push_str(if self.trim_trailing_whitespace {
+                without_trailing_whitespace(line)
+            } else {
+                line
+            });
+        }
         // An empty buffer is an empty file, not a file holding one line break.
         if !self.no_final_newline && !content.is_empty() {
             content.push_str(eol);
@@ -1648,6 +1594,145 @@ pub fn read_wayland_clipboard() -> Option<String> {
     vexel_ui::read_clipboard_text()
 }
 
+fn without_trailing_whitespace(line: &str) -> &str {
+    line.trim_end_matches([' ', '\t'])
+}
+
+/// Writes `content` to `path`. A failed write (disk full, power cut) leaves the old file
+/// untouched wherever a new file can take its place unnoticed: same owner, group, rights.
+fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let write_err =
+        |e: std::io::Error| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]);
+    let target = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let old = fs::metadata(&target).ok();
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    // Replacing the file by a rename would hand a file of another user to us and
+    // cut it off from its other hard links: such files are written in place.
+    let keep_inode = old
+        .as_ref()
+        .is_some_and(|m| m.is_file() && (m.nlink() > 1 || m.uid() != unsafe { libc::geteuid() }));
+    if keep_inode {
+        return write_in_place(&target, content).map_err(write_err);
+    }
+    let tmp = target.with_file_name(format!(
+        ".{}.vexel-edit.{}.tmp",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into()),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if old.is_some() {
+        // Nobody else reads it before it has the rights of the old file.
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&tmp) {
+        Ok(f) => f,
+        // The folder takes no new files (not ours, /sys, a bind-mounted single
+        // file) but the file itself may be writable.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => {
+            return write_in_place(&target, content).map_err(write_err);
+        }
+        Err(e) => return Err(write_err(e)),
+    };
+    // Synced before the rename: after a power cut the name must not point at an
+    // empty file.
+    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(write_err(e));
+    }
+    if let Some(old) = &old {
+        // A group we are not in, attributes we may not set: only the old file has them.
+        if take_over_attributes(&target, old, &file).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return write_in_place(&target, content).map_err(write_err);
+        }
+    }
+    drop(file);
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
+    })
+}
+
+/// Gives `new` the group, access list, further attributes and permissions of the file `old`
+/// (whose metadata is `meta`), so that it can take its place.
+fn take_over_attributes(old: &Path, meta: &fs::Metadata, new: &fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    const ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+    let fd = new.as_raw_fd();
+    let check = |ret: libc::c_int| match ret {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    if new.metadata()?.gid() != meta.gid() {
+        check(unsafe { libc::fchown(fd, libc::uid_t::MAX, meta.gid()) })?;
+    }
+
+    let old = std::ffi::CString::new(old.as_os_str().as_bytes())?;
+    // SAFETY: the buffer has the length passed along; without one only a size is returned.
+    let names = read_sized(|buf, len| unsafe { libc::listxattr(old.as_ptr(), buf.cast(), len) })?;
+    let mut has_acl = false;
+    for name in names.split_inclusive(|&b| b == 0) {
+        let name = std::ffi::CStr::from_bytes_with_nul(name).map_err(std::io::Error::other)?;
+        // Labels of the security modules are theirs to set.
+        if name.to_bytes().starts_with(b"security.") {
+            continue;
+        }
+        let value = read_sized(|buf, len| unsafe {
+            libc::getxattr(old.as_ptr(), name.as_ptr(), buf.cast(), len)
+        })?;
+        check(unsafe {
+            libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+        })?;
+        has_acl |= name == ACL;
+    }
+    if !has_acl {
+        // The folder may give new files a list the old one does not have. No list, no harm.
+        unsafe { libc::fremovexattr(fd, ACL.as_ptr()) };
+    }
+    // Last: the calls above may change them.
+    new.set_permissions(meta.permissions())
+}
+
+/// Calls a function of the `listxattr` kind: first for the size, then for the data. Empty
+/// where the file system has no such attributes.
+fn read_sized(call: impl Fn(*mut u8, usize) -> libc::ssize_t) -> std::io::Result<Vec<u8>> {
+    let size = call(std::ptr::null_mut(), 0);
+    let mut data = vec![0; usize::try_from(size).unwrap_or(0)];
+    let read = if size > 0 {
+        call(data.as_mut_ptr(), data.len())
+    } else {
+        size
+    };
+    match usize::try_from(read) {
+        Ok(read) => {
+            data.truncate(read);
+            Ok(data)
+        }
+        Err(_) => match std::io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(Vec::new()),
+            e => Err(e),
+        },
+    }
+}
+
 /// Overwrites `path` itself (same inode: owner, hard links and permissions stay).
 fn write_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut f = fs::OpenOptions::new()
@@ -1775,6 +1860,126 @@ mod tests {
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
             res.unwrap();
             assert_eq!(fs::read_to_string(&f).unwrap(), "b\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_under_a_new_name_changes_nothing() {
+        let dir = save_dir("failed-save");
+        let own = dir.join("main.rs");
+        fs::write(&own, "fn a() {}   \n").unwrap();
+        let mut buf = EditorBuffer::from_file(own.clone()).unwrap();
+        buf.trim_trailing_whitespace = true;
+        // The "folder" is a file: nothing can be written there.
+        assert!(buf.save(Some(own.join("x.txt"))).is_err());
+        assert_eq!(buf.path.as_ref(), Some(&own));
+        assert_eq!(buf.lang, Language::Rust);
+        assert_eq!(buf.lines, ["fn a() {}   "]);
+        // The next save goes to the buffer's own file.
+        buf.save(None).unwrap();
+        assert_eq!(fs::read_to_string(&own).unwrap(), "fn a() {}\n");
+        assert_eq!(buf.lines, ["fn a() {}"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn xattr(path: &Path, name: &std::ffi::CStr) -> Vec<u8> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        read_sized(|buf, len| unsafe {
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buf.cast(), len)
+        })
+        .unwrap_or_default()
+    }
+
+    /// `false` where the file system of the test does not know the attribute.
+    fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        0 == unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        }
+    }
+
+    /// An access list as the kernel takes it: version 2, then tag, rights and id each.
+    /// The owner reads and writes, so does the user `uid`, everyone else gets nothing.
+    fn acl_for(uid: u32) -> Vec<u8> {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 6, uid),
+            (0x04, 0, u32::MAX),
+            (0x10, 6, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(rights.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        acl
+    }
+
+    #[test]
+    fn saving_keeps_group_access_list_and_attributes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const ACL: &std::ffi::CStr = c"system.posix_acl_access";
+        const DEFAULT_ACL: &std::ffi::CStr = c"system.posix_acl_default";
+        const NOTE: &std::ffi::CStr = c"user.note";
+        let dir = save_dir("attributes");
+        let save = |path: &Path| {
+            let mut buf = EditorBuffer::from_file(path.to_path_buf()).unwrap();
+            buf.lines = vec!["new".into()];
+            buf.save(None).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        };
+
+        // A group of ours that new files do not get.
+        let shared = dir.join("shared.txt");
+        fs::write(&shared, "old\n").unwrap();
+        let mut groups = [0 as libc::gid_t; 128];
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let own = fs::metadata(&shared).unwrap().gid();
+        let other = groups[..usize::try_from(n).unwrap_or(0)]
+            .iter()
+            .copied()
+            .find(|&g| g != own && std::os::unix::fs::chown(&shared, None, Some(g)).is_ok());
+        if let Some(gid) = other {
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o664)).unwrap();
+            save(&shared);
+            let meta = fs::metadata(&shared).unwrap();
+            assert_eq!(meta.gid(), gid);
+            assert_eq!(meta.mode() & 0o7777, 0o664);
+        }
+
+        // Someone else may write the file, and it carries a note.
+        let listed = dir.join("listed.txt");
+        fs::write(&listed, "old\n").unwrap();
+        let acl = acl_for(12_345);
+        if set_xattr(&listed, ACL, &acl) {
+            save(&listed);
+            assert_eq!(xattr(&listed, ACL), acl);
+        }
+        if set_xattr(&listed, NOTE, b"keep me") {
+            save(&listed);
+            assert_eq!(xattr(&listed, NOTE), b"keep me");
+        }
+
+        // A private file in a folder that opens new files to someone stays private.
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let private = folder.join("private.txt");
+        fs::write(&private, "old\n").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o640)).unwrap();
+        if set_xattr(&folder, DEFAULT_ACL, &acl) {
+            save(&private);
+            assert_eq!(xattr(&private, ACL), b"");
+            assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o640);
         }
         let _ = fs::remove_dir_all(&dir);
     }
