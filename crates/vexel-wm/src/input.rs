@@ -22,7 +22,7 @@ use smithay::{
     wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint},
 };
 use tracing::{info, warn};
-use vexel_protocol::{BindAction, Modifiers, SnapZone};
+use vexel_protocol::{BindAction, Keybind, Modifiers, SnapZone};
 
 use crate::cursors::cursor_icon_for_resize_edges;
 use crate::decorations::{hit_test, HitResult};
@@ -262,6 +262,28 @@ fn sym_matches(want_key: &str, sym: u32) -> bool {
     false
 }
 
+/// The shortcut on the pressed key. `sym` is what the key types with the modifiers held,
+/// `base_sym` what it types without them: `Super+Shift+1` is meant although Shift turns the 1
+/// into a symbol. A shortcut on the symbol itself goes first.
+fn find_keybind<'a>(
+    binds: &'a [Keybind],
+    modifiers: &ModifiersState,
+    sym: u32,
+    base_sym: Option<u32>,
+) -> Option<&'a Keybind> {
+    let find = |sym| {
+        binds
+            .iter()
+            .find(|b| mods_match(b.mods, modifiers) && sym_matches(&b.key, sym))
+    };
+    find(sym).or_else(|| {
+        // Only for Shift, which is part of the shortcut. AltGr is not: AltGr+Q is no Q.
+        let shift_only =
+            modifiers.shift && !modifiers.iso_level3_shift && !modifiers.iso_level5_shift;
+        base_sym.filter(|_| shift_only).and_then(find)
+    })
+}
+
 fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKeyEvent) {
     let serial = SERIAL_COUNTER.next_serial();
     let time = Event::time_msec(&event);
@@ -469,11 +491,12 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                         return FilterResult::Forward;
                     }
 
-                    for bind in &state.config.keybinds {
-                        if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
-                            matched_action = Some(bind.action.clone());
-                            return FilterResult::Intercept(());
-                        }
+                    let base_sym = handle.raw_syms().first().map(|s| s.raw());
+                    if let Some(bind) =
+                        find_keybind(&state.config.keybinds, modifiers, sym, base_sym)
+                    {
+                        matched_action = Some(bind.action.clone());
+                        return FilterResult::Intercept(());
                     }
                 }
             }
@@ -1331,6 +1354,7 @@ fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::Pointe
 mod tests {
     use super::*;
     use crate::state::tests::make_test_state;
+    use vexel_protocol::VexelConfig;
 
     #[test]
     fn holding_a_volume_or_brightness_key_goes_on_changing_it() {
@@ -1368,5 +1392,86 @@ mod tests {
         state.pressed_keys.push(mute);
         press_media_key(&mut state, mute, "osd vol_mute");
         assert_eq!(count(&mut state, "osd vol_mute", 300), 1);
+    }
+
+    #[test]
+    fn shortcuts_with_shift_and_a_digit_work_on_every_layout() {
+        const SHIFT: u32 = 50;
+        const ALTGR: u32 = 108;
+        const SUPER: u32 = 133;
+        const CTRL: u32 = 37;
+        // The keys 1, 2, 7 and Q.
+        let (one, two, seven, q) = (10, 11, 16, 24);
+
+        let (_event_loop, _display, mut state) = make_test_state();
+        // What the shortcuts in `keys` do when `held` and then `key` are pressed.
+        let mut press = |layout: &str, keys: &[&str], held: &[u32], key: u32| {
+            state.config.input.keyboard.layout = layout.into();
+            state.config.input.keyboard.variant = String::new();
+            state.apply_input_config();
+            let kdl: String = keys
+                .iter()
+                .map(|combo| format!("bind \"{combo}\" {{ close-focused; }}\n"))
+                .collect();
+            let config = VexelConfig::from_kdl_str(&format!("keybinds {{\n{kdl}}}")).unwrap();
+            let binds: Vec<Keybind> = keys
+                .iter()
+                .filter_map(|combo| config.keybinds.iter().find(|b| b.combo_string() == *combo))
+                .cloned()
+                .collect();
+            assert_eq!(binds.len(), keys.len());
+            let kb = state.seat.get_keyboard().unwrap();
+            let mut send = |code: u32, key_state| {
+                kb.input(
+                    &mut state,
+                    Keycode::new(code),
+                    key_state,
+                    SERIAL_COUNTER.next_serial(),
+                    0,
+                    |_, mods, handle| {
+                        let base = handle.raw_syms().first().map(|s| s.raw());
+                        let sym = handle.modified_sym().raw();
+                        FilterResult::Intercept(
+                            find_keybind(&binds, mods, sym, base).map(Keybind::combo_string),
+                        )
+                    },
+                )
+                .flatten()
+            };
+            for code in held {
+                send(*code, KeyState::Pressed);
+            }
+            let hit = send(key, KeyState::Pressed);
+            for code in held.iter().chain([&key]) {
+                send(*code, KeyState::Released);
+            }
+            hit
+        };
+
+        let desktops = ["Super+Ctrl+1", "Super+Ctrl+Shift+1", "Super+Ctrl+Shift+2"];
+        for layout in ["us", "de"] {
+            let held = [SUPER, CTRL, SHIFT];
+            let hit = press(layout, &desktops, &held, one);
+            assert_eq!(hit.as_deref(), Some("Super+Ctrl+Shift+1"), "{layout}");
+            let hit = press(layout, &desktops, &held, two);
+            assert_eq!(hit.as_deref(), Some("Super+Ctrl+Shift+2"), "{layout}");
+            let hit = press(layout, &desktops, &held[..2], one);
+            assert_eq!(hit.as_deref(), Some("Super+Ctrl+1"), "{layout}");
+            assert_eq!(press(layout, &desktops, &held, seven), None, "{layout}");
+        }
+
+        // On a German keyboard Shift+7 is the slash: its shortcut goes first, wherever it is.
+        let both = ["Super+Shift+7", "Super+Shift+slash"];
+        let hit = press("de", &both, &[SUPER, SHIFT], seven);
+        assert_eq!(hit.as_deref(), Some("Super+Shift+slash"));
+        let hit = press("us", &both, &[SUPER, SHIFT], seven);
+        assert_eq!(hit.as_deref(), Some("Super+Shift+7"));
+
+        // AltGr+Q types an @ and must not close the window.
+        let close = ["Super+q", "Super+Shift+q"];
+        assert_eq!(press("de", &close, &[SUPER, ALTGR], q), None);
+        assert_eq!(press("de", &close, &[SUPER, ALTGR, SHIFT], q), None);
+        let hit = press("de", &close, &[SUPER, SHIFT], q);
+        assert_eq!(hit.as_deref(), Some("Super+Shift+q"));
     }
 }
