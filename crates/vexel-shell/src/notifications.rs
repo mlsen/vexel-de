@@ -115,6 +115,7 @@ pub struct NotificationItem {
     pub transient: bool,
     pub timestamp: String,
     pub created_at: Instant,
+    /// When the toast goes away on its own, unless it is `persistent`.
     pub expires_at: Instant,
     /// `expire_timeout == 0`: stays until dismissed, so no countdown bar (and no ticking).
     pub persistent: bool,
@@ -122,6 +123,11 @@ pub struct NotificationItem {
 }
 
 impl NotificationItem {
+    /// Whether the toast is still up at `now`. Persistent ones stay until they are dismissed.
+    fn toast_visible(&self, now: Instant) -> bool {
+        !self.toast_dismissed && (self.persistent || self.expires_at > now)
+    }
+
     fn dbus_default_action(&self) -> Option<&str> {
         self.dbus_actions
             .iter()
@@ -732,9 +738,7 @@ impl NotificationStore {
             || dbus_actions
                 .iter()
                 .any(|(key, label)| key != DEFAULT_ACTION_KEY && !label.is_empty());
-        let dur = if persistent {
-            Duration::from_secs(3600)
-        } else if timeout_ms > 0 {
+        let dur = if timeout_ms > 0 {
             Duration::from_millis((timeout_ms as u64).clamp(1500, 15000))
         } else if has_button {
             Duration::from_secs(8)
@@ -865,7 +869,7 @@ impl NotificationStore {
         let now = Instant::now();
         self.items
             .iter()
-            .filter(|n| !n.toast_dismissed && n.expires_at > now)
+            .filter(|n| n.toast_visible(now))
             .take(3)
             .collect()
     }
@@ -880,6 +884,7 @@ impl NotificationStore {
         let now = Instant::now();
         self.active_toasts()
             .iter()
+            .filter(|n| !n.persistent)
             .map(|n| n.expires_at.saturating_duration_since(now))
             .min()
     }
@@ -919,7 +924,7 @@ impl NotificationStore {
             if self.hovered_toast_id == Some(n.id) {
                 continue;
             }
-            if !n.toast_dismissed && n.expires_at <= now {
+            if !n.toast_dismissed && !n.toast_visible(now) {
                 n.toast_dismissed = true;
                 changed = true;
             }
@@ -936,6 +941,12 @@ impl NotificationStore {
             changed |= self.remove(id, CLOSED_EXPIRED);
         }
         changed
+    }
+
+    /// The surface under the pointer is gone or about to be replaced. No leave event follows
+    /// for it, so a toast that was held up by the pointer has to be let go here.
+    pub fn forget_hover(&mut self) {
+        self.hovered_toast_id = None;
     }
 
     pub fn hit_test_toast(&self, px: f64, py: f64) -> Option<ToastHit> {
@@ -1066,7 +1077,7 @@ impl NotificationStore {
         let toasts: Vec<NotificationItem> = self
             .items
             .iter()
-            .filter(|n| !n.toast_dismissed && n.expires_at > now)
+            .filter(|n| n.toast_visible(now))
             .take(3)
             .cloned()
             .collect();
@@ -1292,17 +1303,44 @@ fn strip_basic_markup(input: &str) -> String {
                 }
             }
         }
+        if ch == '&' {
+            // Every entity is decoded once: `&amp;lt;` is the text `&lt;`.
+            let rest = &chars[i + 1..];
+            if let Some(end) = rest.iter().take(10).position(|&c| c == ';') {
+                let name: String = rest[..end].iter().collect();
+                if let Some(decoded) = decode_entity(&name) {
+                    out.push(decoded);
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
         out.push(ch);
         i += 1;
     }
-    // Decode &amp; LAST so &amp;lt; becomes &lt; instead of double-unescaping into <
-    out.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-        .trim()
-        .to_string()
+    out.trim().to_string()
+}
+
+/// The character meant by `&name;`.
+fn decode_entity(name: &str) -> Option<char> {
+    match name {
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "apos" => return Some('\''),
+        "amp" => return Some('&'),
+        _ => {}
+    }
+    let number = name.strip_prefix('#')?;
+    let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let ch = char::from_u32(u32::from_str_radix(digits, radix).ok()?)?;
+    (!ch.is_control() || ch.is_whitespace()).then_some(ch)
 }
 
 #[cfg(test)]
@@ -1549,6 +1587,48 @@ mod tests {
     }
 
     #[test]
+    fn persistent_notifications_outlast_any_time_away() {
+        let mut store = NotificationStore::new();
+        for (id, urgency, transient) in [(1, Urgency::Critical, false), (2, Urgency::Normal, true)]
+        {
+            store.apply_event(NotificationEvent::Added {
+                id,
+                replaces_id: 0,
+                app_name: String::new(),
+                summary: "x".into(),
+                body: String::new(),
+                urgency,
+                actions: Vec::new(),
+                transient,
+                timeout_ms: 0,
+            });
+        }
+        // Hours later.
+        for item in &mut store.items {
+            item.expires_at = Instant::now();
+        }
+        assert!(!store.expire_toasts());
+        assert_eq!(store.active_toasts().len(), 2);
+        assert_eq!(store.until_next_expiry(), None);
+    }
+
+    #[test]
+    fn a_toast_is_let_go_when_its_surface_is_replaced_under_the_pointer() {
+        let mut store = NotificationStore::new();
+        store.apply_event(dbus_added(1, &[]));
+        store.hovered_toast_id = Some(1);
+        store.items[0].expires_at = Instant::now();
+        // Held up while the pointer is on it.
+        assert!(!store.expire_toasts());
+        assert_eq!(store.active_toasts().len(), 1);
+
+        store.forget_hover();
+        store.items[0].expires_at = Instant::now();
+        assert!(store.expire_toasts());
+        assert!(store.active_toasts().is_empty());
+    }
+
+    #[test]
     fn line_breaks_of_the_body_are_kept() {
         assert_eq!(multi_line("a\tb\r\n\r\n  c \nd\n", 100), "a b\nc\nd");
         assert_eq!(multi_line("ab\ncd", 4), "ab\nc…");
@@ -1623,5 +1703,18 @@ mod tests {
             "CPU < 50% && ok"
         );
         assert_eq!(strip_basic_markup("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(strip_basic_markup("Let&#39;s g&#xF6; &#X27;"), "Let's gö '");
+        assert_eq!(strip_basic_markup("&amp;#39; &#60;b&#62;"), "&#39; <b>");
+        // Not an entity, or none that may be shown.
+        for text in [
+            "a & b; c",
+            "&#; &#x; &#+39;",
+            "&#0;",
+            "&#27;[0m",
+            "&#xD800;",
+            "&",
+        ] {
+            assert_eq!(strip_basic_markup(text), text);
+        }
     }
 }

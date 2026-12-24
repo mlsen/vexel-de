@@ -1388,6 +1388,7 @@ impl ShellApp {
         match desired {
             None => {
                 self.toast_stack = None;
+                self.notifications.forget_hover();
             }
             Some((w, h)) => {
                 let needs_recreate = match &self.toast_stack {
@@ -1396,6 +1397,7 @@ impl ShellApp {
                 };
                 if needs_recreate {
                     self.toast_stack = None;
+                    self.notifications.forget_hover();
                     let surface = self.compositor_state.create_surface(qh);
                     let scale = self.fractional.surface(&surface, qh);
                     let primary_out = self.primary_bar().map(|b| b.wl_output.clone());
