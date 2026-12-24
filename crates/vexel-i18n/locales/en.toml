@@ -2059,6 +2059,8 @@ not_released = "Not everything could be unmounted (see the log). Restart the liv
 
 # vexel-greeter (login screen of VEXEL OS, lives in the vexel-os repo)
 [greeter]
+esc_cancels = "Esc cancels"
+reader_busy = "The fingerprint reader is still waiting, just a moment"
 other_user_link = "Other user…"
 back_to_users = "Back to the user list"
 username_placeholder = "User name"

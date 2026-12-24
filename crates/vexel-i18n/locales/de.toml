@@ -2059,6 +2059,8 @@ not_released = "Nicht alles ließ sich aushängen (siehe Protokoll). Starte das 
 
 # vexel-greeter (Anmeldebildschirm von VEXEL OS, liegt im Repo vexel-os)
 [greeter]
+esc_cancels = "Esc bricht ab"
+reader_busy = "Der Fingerabdruckleser wartet noch, gleich geht es weiter"
 other_user_link = "Anderer Benutzer …"
 back_to_users = "Zurück zur Benutzerliste"
 username_placeholder = "Benutzername"
