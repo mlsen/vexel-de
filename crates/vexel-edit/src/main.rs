@@ -49,9 +49,9 @@ use wayland_client::{
 
 use crate::editor::{
     read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, ProjectEntry, ProjectHit,
-    VimMode,
+    SaveConflict, VimMode,
 };
-use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay};
+use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
 
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -62,10 +62,11 @@ enum PendingClose {
     Window,
 }
 
-/// A save that waits for the user: another program changed the file in the meantime.
+/// A save that waits for the user: it would overwrite something they have not seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingSave {
     tab: usize,
+    conflict: SaveConflict,
     path: Option<PathBuf>,
     then_close: bool,
 }
@@ -390,15 +391,18 @@ impl EditApp {
     }
 
     /// Saves the active tab (`path`: under this name). If another program changed the
-    /// file since the buffer read or wrote it, the user decides first, unless `force`.
+    /// file since the buffer read or wrote it, or the new name belongs to another file,
+    /// the user decides first, unless `force`.
     fn save_active(&mut self, path: Option<PathBuf>, then_close: bool, force: bool) {
-        let same_file = path
-            .as_ref()
-            .is_none_or(|p| self.buf().path.as_ref() == Some(p));
-        // A deleted file is simply written again: there is nothing of anyone's to lose.
-        if !force && same_file && self.buf().disk_change() == Some(DiskChange::Modified) {
+        let conflict = if force {
+            None
+        } else {
+            self.buf().save_conflict(path.as_deref())
+        };
+        if let Some(conflict) = conflict {
             self.pending_save = Some(PendingSave {
                 tab: self.active_tab,
+                conflict,
                 path,
                 then_close,
             });
@@ -413,7 +417,7 @@ impl EditApp {
         }
     }
 
-    /// The answer to the "file was changed" question of [`Self::save_active`].
+    /// The answer to the question of [`Self::save_active`].
     fn resolve_pending_save(&mut self, choice: DiskChoice) {
         let Some(pending) = self.pending_save.take() else {
             return;
@@ -628,7 +632,7 @@ impl EditApp {
             return false;
         }
 
-        // 0a. "File was changed" question before saving (Enter overwrites, like Ctrl+S meant)
+        // 0a. Question before saving over something (Enter overwrites, like Ctrl+S meant)
         if self.pending_save.is_some() {
             match sym {
                 Keysym::Escape => self.resolve_pending_save(DiskChoice::Cancel),
@@ -1474,6 +1478,13 @@ impl EditApp {
             Vec::new()
         };
 
+        let save_question = self.pending_save.as_ref().map(|p| match p.conflict {
+            SaveConflict::Changed => SaveQuestion::Changed,
+            SaveConflict::Exists => {
+                SaveQuestion::Exists(p.path.as_deref().unwrap_or(std::path::Path::new("")))
+            }
+        });
+
         self.renderer.render(
             canvas,
             &mut self.text_engine,
@@ -1491,7 +1502,7 @@ impl EditApp {
             self.cua_mode,
             self.dragging_scrollbar.is_some(),
             self.pending_close.is_some(),
-            self.pending_save.is_some(),
+            save_question,
             self.hovered,
             status_now,
         );

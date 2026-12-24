@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
@@ -41,7 +41,16 @@ pub enum EditHit {
     DismissDiskNotice,
 }
 
-/// The ways out of the "file was changed" question asked before saving.
+/// Asked before a save overwrites something the user has not seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveQuestion<'a> {
+    /// Another program changed the file.
+    Changed,
+    /// The new name belongs to another file.
+    Exists(&'a Path),
+}
+
+/// The ways out of a [`SaveQuestion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskChoice {
     Overwrite,
@@ -80,8 +89,8 @@ pub struct EditRenderer {
     pub hovered_confirm: Option<bool>,
     pub confirm_rects: Option<(UiRect, UiRect)>,
     pub hovered_disk_choice: Option<DiskChoice>,
-    /// Overwrite, Reload and Cancel of the "file was changed" question while it is shown.
-    disk_choice_rects: Option<(UiRect, UiRect, UiRect)>,
+    /// Overwrite, Reload (if offered) and Cancel of the [`SaveQuestion`] while it is shown.
+    disk_choice_rects: Option<(UiRect, Option<UiRect>, UiRect)>,
     pub proj_search_input_draw: Option<TextInputDrawResult>,
     hits: Vec<HitRect>,
 }
@@ -126,12 +135,12 @@ impl EditRenderer {
         }
     }
 
-    /// The button of the "file was changed" question under the pointer.
+    /// The button of the [`SaveQuestion`] under the pointer.
     pub fn disk_choice_at(&self, px: f32, py: f32) -> Option<DiskChoice> {
         let (overwrite, reload, cancel) = self.disk_choice_rects?;
         if overwrite.contains(px, py) {
             Some(DiskChoice::Overwrite)
-        } else if reload.contains(px, py) {
+        } else if reload.is_some_and(|r| r.contains(px, py)) {
             Some(DiskChoice::Reload)
         } else if cancel.contains(px, py) {
             Some(DiskChoice::Cancel)
@@ -212,7 +221,7 @@ impl EditRenderer {
         cua_mode: bool,
         dragging_scrollbar: bool,
         confirm_discard: bool,
-        confirm_overwrite: bool,
+        save_question: Option<SaveQuestion<'_>>,
         hovered: Option<EditHit>,
         status_msg: &str,
     ) {
@@ -1307,32 +1316,55 @@ impl EditRenderer {
             self.confirm_rects = Some(rects);
         }
 
-        // 7. Asked before saving over a change by another program
-        if confirm_overwrite {
-            let name = buf
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let rects = draw_choice_modal(
-                canvas,
-                text,
-                w as f32,
-                h as f32,
-                s,
-                theme,
-                &vexel_i18n::t("edit.disk_conflict_title"),
-                &vexel_i18n::tf("edit.disk_conflict_msg", &[("name", &name)]),
-                &vexel_i18n::t("edit.disk_overwrite"),
-                &vexel_i18n::t("edit.disk_reload"),
-                &vexel_i18n::t("ux.btn_cancel"),
-                true,
-                self.hovered_disk_choice == Some(DiskChoice::Overwrite),
-                self.hovered_disk_choice == Some(DiskChoice::Reload),
-                self.hovered_disk_choice == Some(DiskChoice::Cancel),
-            );
-            self.disk_choice_rects = Some(rects);
+        // 7. Asked before saving over something the user has not seen
+        let overwrite_lbl = vexel_i18n::t("edit.disk_overwrite");
+        let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
+        match save_question {
+            Some(SaveQuestion::Changed) => {
+                let name = buf
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let (overwrite, reload, cancel) = draw_choice_modal(
+                    canvas,
+                    text,
+                    w as f32,
+                    h as f32,
+                    s,
+                    theme,
+                    &vexel_i18n::t("edit.disk_conflict_title"),
+                    &vexel_i18n::tf("edit.disk_conflict_msg", &[("name", &name)]),
+                    &overwrite_lbl,
+                    &vexel_i18n::t("edit.disk_reload"),
+                    &cancel_lbl,
+                    true,
+                    self.hovered_disk_choice == Some(DiskChoice::Overwrite),
+                    self.hovered_disk_choice == Some(DiskChoice::Reload),
+                    self.hovered_disk_choice == Some(DiskChoice::Cancel),
+                );
+                self.disk_choice_rects = Some((overwrite, Some(reload), cancel));
+            }
+            Some(SaveQuestion::Exists(path)) => {
+                let (overwrite, cancel) = draw_confirm_modal(
+                    canvas,
+                    text,
+                    w as f32,
+                    h as f32,
+                    s,
+                    theme,
+                    &vexel_i18n::t("edit.exists_title"),
+                    &vexel_i18n::tf("edit.exists_msg", &[("path", &path.display().to_string())]),
+                    &overwrite_lbl,
+                    &cancel_lbl,
+                    true,
+                    self.hovered_disk_choice == Some(DiskChoice::Overwrite),
+                    self.hovered_disk_choice == Some(DiskChoice::Cancel),
+                );
+                self.disk_choice_rects = Some((overwrite, None, cancel));
+            }
+            None => {}
         }
     }
 }
@@ -1342,10 +1374,10 @@ mod tests {
     use super::*;
 
     fn render_buf(buf: &EditorBuffer) -> EditRenderer {
-        render_with(buf, false)
+        render_with(buf, None)
     }
 
-    fn render_with(buf: &EditorBuffer, confirm_overwrite: bool) -> EditRenderer {
+    fn render_with(buf: &EditorBuffer, save_question: Option<SaveQuestion<'_>>) -> EditRenderer {
         let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../themes/catppuccin-frappe.toml");
         let theme = Theme::from_file(theme_path).expect("load test theme");
@@ -1370,7 +1402,7 @@ mod tests {
             false,
             false,
             false,
-            confirm_overwrite,
+            save_question,
             None,
             "",
         );
@@ -1411,8 +1443,9 @@ mod tests {
 
         // The question before saving: three buttons side by side, inside the window.
         assert_eq!(with_bar.disk_choice_at(450.0, 300.0), None);
-        let asked = render_with(&buf, true);
+        let asked = render_with(&buf, Some(SaveQuestion::Changed));
         let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
+        let reload = reload.expect("there is a file to reload");
         assert!(cancel.x >= 0.0 && cancel.x + cancel.w <= reload.x);
         assert!(reload.x + reload.w <= overwrite.x && overwrite.x + overwrite.w <= 900.0);
         for (rect, choice) in [
@@ -1424,6 +1457,21 @@ mod tests {
             assert_eq!(asked.disk_choice_at(x, y), Some(choice));
         }
         assert_eq!(asked.disk_choice_at(5.0, 5.0), None);
+
+        // The name of another file: overwrite it or not, nothing to reload.
+        let asked = render_with(
+            &buf,
+            Some(SaveQuestion::Exists(Path::new("/tmp/other.txt"))),
+        );
+        let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
+        assert!(reload.is_none());
+        for (rect, choice) in [
+            (overwrite, DiskChoice::Overwrite),
+            (cancel, DiskChoice::Cancel),
+        ] {
+            let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            assert_eq!(asked.disk_choice_at(x, y), Some(choice));
+        }
     }
 
     /// Scrolling right on a long line used to panic (`chars[scroll_col..end]` with

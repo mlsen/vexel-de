@@ -1497,6 +1497,8 @@ disk_reload = "Neu laden"
 disk_dismiss = "Ausblenden"
 disk_conflict_title = "Datei wurde geändert"
 disk_conflict_msg = "Ein anderes Programm hat „{name}“ geändert, seit du die Datei geöffnet oder gespeichert hast. Überschreiben ersetzt dessen Änderungen durch deinen Text. Neu laden holt die geänderte Datei; Rückgängig bringt deinen Text zurück."
+exists_title = "Datei gibt es schon"
+exists_msg = "„{path}“ gibt es schon. Überschreiben ersetzt den Inhalt dieser Datei durch deinen Text. Das lässt sich nicht rückgängig machen."
 disk_overwrite = "Überschreiben"
 
 [term]

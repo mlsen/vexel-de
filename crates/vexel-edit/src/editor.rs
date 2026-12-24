@@ -86,6 +86,15 @@ pub enum DiskChange {
     Deleted,
 }
 
+/// Why saving would destroy something the user has not seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveConflict {
+    /// Another program changed the buffer's own file since it was read or written.
+    Changed,
+    /// The new name belongs to another file.
+    Exists,
+}
+
 /// A file as read from disk.
 struct Loaded {
     lines: Vec<String>,
@@ -275,6 +284,23 @@ impl EditorBuffer {
     /// What another program did to the file since the buffer read or wrote it.
     pub fn disk_change(&self) -> Option<DiskChange> {
         self.probe_disk().0
+    }
+
+    /// What saving (`path`: under this name) would overwrite without the user knowing.
+    pub fn save_conflict(&self, path: Option<&Path>) -> Option<SaveConflict> {
+        match path {
+            Some(p) if self.path.as_deref() != Some(p) => {
+                let meta = fs::metadata(p).ok()?;
+                // A folder cannot be overwritten, saving reports that. The same file
+                // spelled differently (`./a`, a link) holds what the buffer last saw.
+                (!meta.is_dir() && Some(DiskStamp::of(&meta)) != self.disk)
+                    .then_some(SaveConflict::Exists)
+            }
+            // A deleted file is simply written again: there is nothing of anyone's to lose.
+            _ => {
+                (self.disk_change() == Some(DiskChange::Modified)).then_some(SaveConflict::Changed)
+            }
+        }
     }
 
     /// Looks at the file and keeps [`Self::disk_notice`] up to date. Returns the change
@@ -1699,6 +1725,41 @@ mod tests {
         assert_eq!(buf.disk_change(), None);
         fs::write(&other, "the new one changes\n").unwrap();
         assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_under_the_name_of_another_file_is_a_conflict() {
+        let dir = save_dir("exists");
+        let (own, other) = (dir.join("own.txt"), dir.join("other.txt"));
+        fs::write(&own, "mine\n").unwrap();
+        fs::write(&other, "IMPORTANT\n").unwrap();
+
+        // An untitled buffer, and one that has another file.
+        let untitled = EditorBuffer::new_empty();
+        assert_eq!(
+            untitled.save_conflict(Some(&other)),
+            Some(SaveConflict::Exists)
+        );
+        assert_eq!(untitled.save_conflict(Some(&dir.join("new.txt"))), None);
+        assert_eq!(untitled.save_conflict(None), None);
+        let buf = EditorBuffer::from_file(own.clone()).unwrap();
+        assert_eq!(buf.save_conflict(Some(&other)), Some(SaveConflict::Exists));
+
+        // The buffer's own file, however it is spelled, is no other file.
+        assert_eq!(buf.save_conflict(None), None);
+        assert_eq!(buf.save_conflict(Some(&own)), None);
+        let soft = dir.join("soft");
+        std::os::unix::fs::symlink(&own, &soft).unwrap();
+        assert_eq!(buf.save_conflict(Some(&soft)), None);
+        // Unless another program changed it.
+        fs::write(&own, "changed by another program\n").unwrap();
+        assert_eq!(buf.save_conflict(None), Some(SaveConflict::Changed));
+        assert_eq!(buf.save_conflict(Some(&soft)), Some(SaveConflict::Exists));
+        // Deleted: nothing to lose. A folder: saving says what is wrong.
+        fs::remove_file(&own).unwrap();
+        assert_eq!(buf.save_conflict(None), None);
+        assert_eq!(buf.save_conflict(Some(&dir)), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
