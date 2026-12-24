@@ -150,10 +150,10 @@ impl VexelState {
 
     pub fn restart_shell(&mut self, override_bin: Option<&str>) -> Result<String, String> {
         // Terminate the tracked shell process before launching the replacement.
-        let was_running = self.shell.pid().is_some();
+        let was_wanted = self.shell.is_wanted();
         self.shell.stop();
         let started = self.start_shell(override_bin);
-        if started.is_err() && was_running {
+        if started.is_err() && was_wanted {
             // Without the replacement the usual shell comes back.
             self.shell.schedule_restart("vexel-shell", Instant::now());
         }

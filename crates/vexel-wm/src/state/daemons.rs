@@ -22,6 +22,11 @@ impl Daemon {
         self.child.as_ref().map(|c| c.id())
     }
 
+    /// It runs, or is to be started again.
+    pub(super) fn is_wanted(&self) -> bool {
+        self.child.is_some() || self.restart_at.is_some()
+    }
+
     pub fn started(&mut self, child: Child) {
         self.child = Some(child);
         self.started = Some(Instant::now());
@@ -145,6 +150,7 @@ mod tests {
         );
         run(&mut state.shell, Instant::now());
         assert!(state.restart_shell(missing).is_err());
+        assert!(state.restart_shell(missing).is_err(), "tried once more");
         assert!(state.shell.wants_restart("test", later));
     }
 
