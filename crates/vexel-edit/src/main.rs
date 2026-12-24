@@ -2,6 +2,7 @@ mod editor;
 mod project_search;
 mod settings;
 mod syntax;
+mod tabs;
 mod ui;
 
 use std::collections::HashSet;
@@ -1834,6 +1835,12 @@ impl PointerHandler for EditApp {
                                 self.dirty = true;
                             }
                             EditHit::CloseTab(i) => self.close_tab(i, false),
+                            EditHit::ScrollTabsLeft => {
+                                self.dirty |= self.renderer.page_tabs(false);
+                            }
+                            EditHit::ScrollTabsRight => {
+                                self.dirty |= self.renderer.page_tabs(true);
+                            }
                             EditHit::NewTab => {
                                 let mut b = EditorBuffer::new_empty();
                                 Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
@@ -1914,7 +1921,10 @@ impl PointerHandler for EditApp {
                     }
                 }
                 PointerEventKind::Axis {
-                    vertical, source, ..
+                    horizontal,
+                    vertical,
+                    source,
+                    ..
                 } => {
                     if self.pending_close.is_some() || self.pending_save.is_some() {
                         continue;
@@ -1926,6 +1936,24 @@ impl PointerHandler for EditApp {
                         if self.settings_modal.scroll_by(px_delta) {
                             self.dirty = true;
                         }
+                        continue;
+                    }
+                    if self
+                        .renderer
+                        .over_scrollable_tabs(self.last_pointer_px.1, bs as f32)
+                    {
+                        let along = if vertical.absolute != 0.0 || vertical.discrete != 0 {
+                            axis
+                        } else {
+                            AxisInput::new(
+                                horizontal.absolute,
+                                horizontal.discrete,
+                                horizontal.stop,
+                                source,
+                            )
+                        };
+                        let by = self.scroll.steps(along);
+                        self.dirty |= self.renderer.scroll_tabs(by as isize);
                         continue;
                     }
                     let over_sidebar = self.sidebar_open

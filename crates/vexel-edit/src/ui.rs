@@ -13,6 +13,7 @@ use crate::editor::{
     SearchResult, VimMode,
 };
 use crate::syntax::{tokenize_line, TokenKind};
+use crate::tabs::{TabMetrics, TabStrip};
 
 pub const TAB_BAR_H: f32 = 34.0;
 pub const STATUS_H: f32 = 26.0;
@@ -34,6 +35,9 @@ pub enum EditHit {
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
+    /// The arrows beside the tabs when there are more than fit.
+    ScrollTabsLeft,
+    ScrollTabsRight,
     OpenProjectFile(usize),
     ToggleProjectDir(usize),
     SelectSearchHit(usize),
@@ -165,6 +169,14 @@ pub struct EditRenderer {
     /// Overwrite, Reload (if offered) and Cancel of the [`SaveQuestion`] while it is shown.
     disk_choice_rects: Option<(UiRect, Option<UiRect>, UiRect)>,
     pub proj_search_input_draw: Option<TextInputDrawResult>,
+    /// The tabs shown in the last frame.
+    strip: Option<TabStrip>,
+    /// First tab to show if not all fit.
+    tab_first: usize,
+    /// The user looks at other tabs than the active one, until another one becomes active.
+    tabs_scrolled: bool,
+    /// Active tab and number of tabs in the last frame.
+    tabs_seen: (usize, usize),
     hits: Vec<HitRect>,
 }
 
@@ -190,6 +202,10 @@ impl EditRenderer {
             hovered_disk_choice: None,
             disk_choice_rects: None,
             proj_search_input_draw: None,
+            strip: None,
+            tab_first: 0,
+            tabs_scrolled: false,
+            tabs_seen: (0, 0),
             hits: Vec::with_capacity(32),
         }
     }
@@ -230,6 +246,34 @@ impl EditRenderer {
             }
         }
         None
+    }
+
+    /// Is this on the tab bar (`py` in buffer pixels), and are there more tabs than fit?
+    pub fn over_scrollable_tabs(&self, py: f32, scale: f32) -> bool {
+        py < TAB_BAR_H * vexel_ui::ui_layout_scale(scale)
+            && self.strip.as_ref().is_some_and(|s| s.arrows.is_some())
+    }
+
+    /// Shows tabs further right (or left, if negative) in the tab bar. Returns whether that
+    /// changed anything.
+    pub fn scroll_tabs(&mut self, by: isize) -> bool {
+        let Some(strip) = self.strip.as_mut() else {
+            return false;
+        };
+        let Some(first) = strip.scrolled(by) else {
+            return false;
+        };
+        // The wheel may turn several steps before the next frame.
+        strip.first = first;
+        self.tab_first = first;
+        self.tabs_scrolled = true;
+        true
+    }
+
+    /// Shows the next tabs on the right or left (a click on an arrow).
+    pub fn page_tabs(&mut self, right: bool) -> bool {
+        let page = self.strip.as_ref().map_or(1, TabStrip::page);
+        self.scroll_tabs(if right { page } else { -page })
     }
 
     pub fn pixel_to_doc(&self, px: f32, py: f32, buf: &EditorBuffer) -> Option<(usize, usize)> {
@@ -377,20 +421,42 @@ impl EditRenderer {
             hit: EditHit::ToggleSidebar,
         });
 
-        let mut tx = sb_btn_x + sb_btn_w + 6.0 * s;
-        for (idx, buf) in tabs.iter().enumerate() {
-            let active = idx == active_tab;
-            let name = buf.display_name();
-            let tw = (text.measure_width(
-                &name,
-                TextStyle {
+        if self.tabs_seen != (active_tab, tabs.len()) {
+            self.tabs_seen = (active_tab, tabs.len());
+            self.tabs_scrolled = false;
+        }
+        let widths: Vec<f32> = tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, buf)| {
+                let style = TextStyle {
                     font_family: ui_font,
                     size: 11.5 * s,
-                    bold: active,
+                    bold: idx == active_tab,
                     ..Default::default()
-                },
-            ) + 38.0 * s)
-                .clamp(92.0 * s, 210.0 * s);
+                };
+                (text.measure_width(&buf.display_name(), style) + 38.0 * s)
+                    .clamp(92.0 * s, 210.0 * s)
+            })
+            .collect();
+        let plus_w = 24.0 * s;
+        let arrow_w = 18.0 * s;
+        let strip = TabStrip::new(
+            &widths,
+            self.tab_first,
+            (!self.tabs_scrolled).then_some(active_tab),
+            TabMetrics {
+                left: sb_btn_x + sb_btn_w + 6.0 * s,
+                right: w as f32 - 6.0 * s,
+                gap: 4.0 * s,
+                arrow_w,
+                plus_w,
+            },
+        );
+        self.tab_first = strip.first;
+        for (idx, &(tx, tw)) in (strip.first..).zip(&strip.tabs) {
+            let active = idx == active_tab;
+            let name = tabs[idx].display_name();
 
             let tab_bg = if active {
                 c_bg
@@ -464,12 +530,56 @@ impl EditRenderer {
                 h: 16.0 * s,
                 hit: EditHit::CloseTab(idx),
             });
+        }
 
-            tx += tw + 4.0 * s;
+        if let Some((left, right)) = strip.arrows {
+            for (x, label, hit, enabled) in [
+                (left, "‹", EditHit::ScrollTabsLeft, strip.can_scroll_left()),
+                (
+                    right,
+                    "›",
+                    EditHit::ScrollTabsRight,
+                    strip.can_scroll_right(),
+                ),
+            ] {
+                if enabled && hovered == Some(hit) {
+                    canvas.fill_rounded_rect(x, tab_y, arrow_w, tab_h, 5.0 * s, c_surf);
+                }
+                text.draw_text(
+                    canvas,
+                    label,
+                    x as i32,
+                    tab_y as i32,
+                    arrow_w as i32,
+                    tab_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 13.0 * s,
+                        bold: true,
+                        color: if enabled {
+                            c_text
+                        } else {
+                            c_muted.with_alpha(110)
+                        },
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+                if enabled {
+                    self.hits.push(HitRect {
+                        x,
+                        y: tab_y,
+                        w: arrow_w,
+                        h: tab_h,
+                        hit,
+                    });
+                }
+            }
         }
 
         // New tab "+" button
-        let plus_w = 24.0 * s;
+        let tx = strip.plus_x;
+        self.strip = Some(strip);
         let plus_hov = hovered == Some(EditHit::NewTab);
         canvas.fill_rounded_rect(
             tx,
@@ -1519,6 +1629,69 @@ mod tests {
             "",
         );
         renderer
+    }
+
+    fn render_tabs(r: &mut EditRenderer, tabs: &[EditorBuffer], active: usize, w: u32) {
+        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-frappe.toml");
+        r.render(
+            &mut Canvas::new(w, 600).expect("alloc canvas"),
+            &mut TextEngine::new(),
+            &Theme::from_file(theme_path).expect("load test theme"),
+            1.0,
+            12.5,
+            tabs,
+            active,
+            false,
+            &ProjectTree::default(),
+            &HashSet::new(),
+            0,
+            None,
+            &mut TextInput::new(),
+            false,
+            false,
+            false,
+            None,
+            None,
+            "",
+        );
+    }
+
+    #[test]
+    fn many_tabs_stay_inside_the_window() {
+        let tabs: Vec<EditorBuffer> = (0..15)
+            .map(|i| {
+                let mut buf = EditorBuffer::new_empty();
+                buf.path = Some(format!("/tmp/file-{i}{}.txt", "x".repeat(i)).into());
+                buf
+            })
+            .collect();
+        let has = |r: &EditRenderer, hit| r.hits.iter().any(|h| h.hit == hit);
+        let mut r = EditRenderer::new();
+        for w in [980, 480] {
+            for active in [0, 14, 7, 6, 0, 14] {
+                render_tabs(&mut r, &tabs, active, w);
+                assert!(has(&r, EditHit::SelectTab(active)), "{active} at {w}");
+                assert!(has(&r, EditHit::NewTab));
+                assert!(r.hits.iter().all(|h| h.x + h.w <= w as f32));
+            }
+        }
+        // The first tab is an arrow or a turn of the wheel away, and stays in view.
+        assert!(r.over_scrollable_tabs(5.0, 1.0) && !r.over_scrollable_tabs(300.0, 1.0));
+        while has(&r, EditHit::ScrollTabsLeft) {
+            assert!(r.page_tabs(false));
+            render_tabs(&mut r, &tabs, 14, 480);
+        }
+        assert!(has(&r, EditHit::SelectTab(0)) && !r.scroll_tabs(-1));
+        assert!(r.scroll_tabs(1) && r.scroll_tabs(1));
+        render_tabs(&mut r, &tabs, 14, 480);
+        assert!(has(&r, EditHit::SelectTab(2)) && !has(&r, EditHit::SelectTab(1)));
+        // Until another tab becomes active.
+        render_tabs(&mut r, &tabs, 13, 480);
+        assert!(has(&r, EditHit::SelectTab(13)));
+
+        render_tabs(&mut r, &tabs[..2], 0, 980);
+        assert!(!r.over_scrollable_tabs(5.0, 1.0) && !r.scroll_tabs(1));
     }
 
     #[test]
