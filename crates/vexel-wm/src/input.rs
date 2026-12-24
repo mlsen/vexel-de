@@ -1201,7 +1201,10 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                 }
 
                 // Power-user bonus: Super/Alt+Right-Drag resizes from nearest corner/edges
-                if button == BTN_RIGHT && (state.modifiers_logo || state.modifiers_alt) {
+                if button == BTN_RIGHT
+                    && (state.modifiers_logo || state.modifiers_alt)
+                    && !state.window_is_fullscreen(&window)
+                {
                     state.clear_window_snap(&window);
                     if let Some(loc) = state.space.element_location(&window) {
                         let size = window.geometry().size;

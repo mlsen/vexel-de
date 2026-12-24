@@ -137,9 +137,37 @@ pub struct WindowMeta {
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
+    /// Being resized at its left or upper edge (see [`ResizeAnchor`]).
+    pub resize_anchor: Option<ResizeAnchor>,
     pub foreign_handle: Option<ForeignToplevelHandle>,
     pub last_foreign_title: String,
     pub last_foreign_app_id: String,
+}
+
+/// The edges that stay put while a window is resized at the opposite ones. Its position
+/// follows from the size the client really has, on every commit, until the client took over
+/// the last size it was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeAnchor {
+    /// The right edge (resized at the left one).
+    pub right: Option<i32>,
+    /// The lower edge (resized at the upper one).
+    pub bottom: Option<i32>,
+    /// The configure with the final size, once the button is released.
+    pub until: Option<Serial>,
+}
+
+impl ResizeAnchor {
+    pub fn location(
+        &self,
+        loc: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        Point::from((
+            self.right.map_or(loc.x, |right| right - size.w),
+            self.bottom.map_or(loc.y, |bottom| bottom - size.h),
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1649,11 +1677,35 @@ impl VexelState {
         self.window_snap(window).is_some()
     }
 
+    /// The window floats from now on with the size it has (it is resized or dragged). The
+    /// client is told that it is no longer maximized or fullscreen.
     pub fn clear_window_snap(&mut self, window: &Window) {
-        if let Some(key) = Self::window_key(window) {
-            if let Some(meta) = self.window_meta.get_mut(&key) {
-                meta.snap = None;
-            }
+        let Some(meta) = Self::window_key(window).and_then(|k| self.window_meta.get_mut(&k)) else {
+            return;
+        };
+        if meta.snap.take().is_none() {
+            return;
+        }
+        // The floating geometry from before belongs to the state that ends here.
+        meta.saved_geometry = None;
+        meta.fullscreen_saved_snap = None;
+        if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
+            meta.ssd = prev_ssd;
+        }
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+            toplevel.send_pending_configure();
+        }
+    }
+
+    /// The window is moved otherwise: a resize the client is still busy with no longer
+    /// decides where it goes.
+    pub fn forget_resize_anchor(&mut self, window: &Window) {
+        if let Some(meta) = Self::window_key(window).and_then(|k| self.window_meta.get_mut(&k)) {
+            meta.resize_anchor = None;
         }
     }
 
@@ -2267,6 +2319,7 @@ impl VexelState {
             if fitted.size != size {
                 Self::request_floating_size(window, fitted.size);
             }
+            self.forget_resize_anchor(window);
             self.space.map_element(window.clone(), fitted.loc, true);
         }
         self.notify_shell("windows_changed");
@@ -2758,6 +2811,7 @@ impl VexelState {
     /// (`Space::map_element` always re-inserts the element on top of the stack, so a
     /// background window that is merely re-laid out would jump above the focused one.)
     pub fn relocate_window(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        self.forget_resize_anchor(window);
         let above: Vec<Window> = self
             .space
             .elements()
@@ -3074,6 +3128,7 @@ impl VexelState {
                 fullscreen_saved_snap: None,
                 pending_location: None,
                 last_acked_serial: None,
+                resize_anchor: None,
                 foreign_handle: None,
                 last_foreign_title: String::new(),
                 last_foreign_app_id: String::new(),
@@ -3164,6 +3219,7 @@ impl VexelState {
 
         let saved = self.window_meta.get_mut(&key).and_then(|meta| {
             meta.pending_location = None;
+            meta.resize_anchor = None;
             if meta.snap.is_some() {
                 meta.snap = None;
                 Some(meta.saved_geometry.take())
@@ -3334,6 +3390,7 @@ impl VexelState {
                 fullscreen_saved_snap: None,
                 pending_location: None,
                 last_acked_serial: None,
+                resize_anchor: None,
                 foreign_handle: Some(foreign_handle),
                 last_foreign_title: init_title,
                 last_foreign_app_id: init_app_id,
@@ -3658,6 +3715,27 @@ impl VexelState {
                         Self::request_floating_size(&window, fitted.size);
                     }
                     self.space.map_element(window.clone(), fitted.loc, true);
+                }
+            }
+
+            let anchor = self.window_meta.get(&key).and_then(|meta| {
+                let anchor = meta.resize_anchor?;
+                let done = anchor
+                    .until
+                    .is_some_and(|last| meta.last_acked_serial.is_some_and(|s| s >= last));
+                Some((anchor, done))
+            });
+            if let (Some((anchor, done)), Some(loc)) =
+                (anchor, self.space.element_location(&window))
+            {
+                if geo_size.w > 0 && geo_size.h > 0 {
+                    let new_loc = anchor.location(loc, geo_size);
+                    if new_loc != loc {
+                        self.relocate_window(&window, new_loc);
+                    }
+                    if let Some(meta) = self.window_meta.get_mut(&key) {
+                        meta.resize_anchor = (!done).then_some(anchor);
+                    }
                 }
             }
 
@@ -4349,6 +4427,91 @@ pub(crate) mod tests {
             self.stream.write_all(&msg).unwrap();
         }
 
+        /// Attaches a new `w`x`h` buffer to the window's surface and commits it, as a client
+        /// does that has drawn itself in this size.
+        fn draw(
+            &mut self,
+            display: &mut Display<VexelState>,
+            state: &mut VexelState,
+            surface: u32,
+            (w, h): (i32, i32),
+        ) {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let bytes = w * h * 4;
+            let memory = unsafe {
+                let fd = libc::memfd_create(c"vexel-wm-test".as_ptr(), libc::MFD_CLOEXEC);
+                assert!(fd >= 0 && libc::ftruncate(fd, bytes as libc::off_t) == 0);
+                OwnedFd::from_raw_fd(fd)
+            };
+            let shm = self.bind(self.globals["wl_shm"], "wl_shm");
+            // wl_shm.create_pool(id, fd, size): the fd goes along with the message.
+            let pool = self.new_id();
+            let mut args = pool.to_ne_bytes().to_vec();
+            args.extend(bytes.to_ne_bytes());
+            let mut msg = wire_msg(shm, 0, &args);
+            unsafe {
+                let mut iov = libc::iovec {
+                    iov_base: msg.as_mut_ptr().cast(),
+                    iov_len: msg.len(),
+                };
+                let mut control = [0u64; 4];
+                let mut header: libc::msghdr = std::mem::zeroed();
+                header.msg_iov = &mut iov;
+                header.msg_iovlen = 1;
+                header.msg_control = control.as_mut_ptr().cast();
+                header.msg_controllen = libc::CMSG_SPACE(4) as _;
+                let cmsg = libc::CMSG_FIRSTHDR(&header);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(4) as _;
+                libc::CMSG_DATA(cmsg)
+                    .cast::<i32>()
+                    .write_unaligned(memory.as_raw_fd());
+                let sent = libc::sendmsg(self.stream.as_raw_fd(), &header, 0);
+                assert_eq!(sent, msg.len() as isize);
+            }
+            // wl_shm_pool.create_buffer(id, offset, width, height, stride, xrgb8888)
+            let buffer = self.new_id();
+            let mut args = buffer.to_ne_bytes().to_vec();
+            for v in [0, w, h, w * 4, 1] {
+                args.extend(v.to_ne_bytes());
+            }
+            self.send(wire_msg(pool, 0, &args));
+            // wl_surface.attach(buffer, 0, 0), commit
+            let mut args = buffer.to_ne_bytes().to_vec();
+            args.extend([0u8; 8]);
+            self.send(wire_msg(surface, 1, &args));
+            self.send(wire_msg(surface, 6, &[]));
+            pump(display, state);
+        }
+
+        /// Acknowledges the latest configure of `xdg_surface` (`xdg_surface.configure`).
+        fn ack(
+            &mut self,
+            display: &mut Display<VexelState>,
+            state: &mut VexelState,
+            xdg_surface: u32,
+        ) {
+            use std::io::Read;
+            display.flush_clients().unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = self.stream.read(&mut chunk) {
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let (mut at, mut serial) = (0, None);
+            while at + 8 <= bytes.len() {
+                if (word(at), word(at + 4) & 0xffff) == (xdg_surface, 0) {
+                    serial = Some(word(at + 8));
+                }
+                at += ((word(at + 4) >> 16) as usize).max(8);
+            }
+            let serial = serial.expect("a configure to acknowledge");
+            self.send(wire_msg(xdg_surface, 4, &serial.to_ne_bytes()));
+            pump(display, state);
+        }
+
         fn new_id(&mut self) -> u32 {
             self.next_id += 1;
             self.next_id - 1
@@ -4806,6 +4969,139 @@ pub(crate) mod tests {
         state.remove_output(&panel);
         state.handle_lid_switch(false);
         assert_eq!(state.outputs, vec![external]);
+    }
+
+    fn is_maximized(window: &Window) -> bool {
+        window.toplevel().unwrap().with_pending_state(|s| {
+            s.states.contains(xdg_toplevel::State::Maximized)
+                || s.states.contains(xdg_toplevel::State::Fullscreen)
+        })
+    }
+
+    #[test]
+    fn a_window_resized_at_its_left_edge_keeps_the_right_one() {
+        use smithay::backend::input::ButtonState;
+        use smithay::input::pointer::{ButtonEvent, Focus, GrabStartData, MotionEvent};
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let (surface, xdg_surface) = (toplevel - 2, toplevel - 1);
+        client.send(wire_msg(surface, 6, &[]));
+        pump(&mut display, &mut state);
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (800, 600));
+        state.relocate_window(&window, (1000, 500).into());
+        let place = |state: &VexelState| {
+            let loc = state.space.element_location(&window).unwrap();
+            let size = window.geometry().size;
+            (loc.x, loc.y, loc.x + size.w, loc.y + size.h)
+        };
+        assert_eq!(place(&state), (1000, 500, 1800, 1100));
+
+        // Dragged 200 px to the left and 100 px up, released before the client followed.
+        let pointer = state.seat.get_pointer().unwrap();
+        let serial = || smithay::utils::SERIAL_COUNTER.next_serial();
+        let start_data = GrabStartData {
+            focus: None,
+            button: 0x110,
+            location: (1000.0, 500.0).into(),
+        };
+        let grab = crate::grabs::ResizeSurfaceGrab {
+            start_data,
+            window: window.clone(),
+            edges: crate::decorations::ResizeEdges {
+                left: true,
+                top: true,
+                right: false,
+                bottom: false,
+            },
+            initial_rect: Rectangle::new((1000, 500).into(), (800, 600).into()),
+            last_sent_size: (800, 600).into(),
+            pending_size: (800, 600).into(),
+            last_configure: Instant::now() - Duration::from_millis(16),
+            button: 0x110,
+        };
+        pointer.set_grab(&mut state, grab, serial(), Focus::Clear);
+        for location in [(900.0, 450.0), (800.0, 400.0)] {
+            let event = MotionEvent {
+                location: location.into(),
+                serial: serial(),
+                time: 0,
+            };
+            pointer.motion(&mut state, None, &event);
+        }
+        // The client gets as far as the first step.
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (900, 650));
+        assert_eq!(place(&state), (900, 450, 1800, 1100));
+        let release = ButtonEvent {
+            button: 0x110,
+            state: ButtonState::Released,
+            serial: serial(),
+            time: 0,
+        };
+        pointer.button(&mut state, &release);
+        assert_eq!(asked_size(&window), Size::from((1000, 700)));
+        assert_eq!(place(&state), (900, 450, 1800, 1100));
+
+        // It takes the last size over later on, rounded to whole lines like a terminal.
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (996, 690));
+        assert_eq!(place(&state), (804, 410, 1800, 1100));
+
+        // Resized by itself afterwards: it grows to the right and down again.
+        client.draw(&mut display, &mut state, surface, (1100, 700));
+        assert_eq!(place(&state), (804, 410, 1904, 1110));
+    }
+
+    #[test]
+    fn a_resized_window_is_no_longer_maximized_for_the_client_either() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let out = state.primary_output().unwrap();
+        state.snap_window(&window, SnapZone::Maximize);
+        assert!(is_maximized(&window));
+        state.clear_window_snap(&window);
+        assert!(!is_maximized(&window));
+
+        // A click on the client's "maximize" does something again.
+        client.send(wire_msg(toplevel, 9, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+
+        // The same for one that was fullscreen; it gets its title bar back.
+        let key = VexelState::window_key(&window).unwrap();
+        state.window_meta.get_mut(&key).unwrap().ssd = true;
+        state.set_window_fullscreen(&window, Some(&out), true);
+        state.clear_window_snap(&window);
+        assert!(!is_maximized(&window));
+        assert!(!state.window_is_fullscreen(&window));
+        assert!(state.window_has_ssd(&window));
+        assert_eq!(meta_of(&state, &window).fullscreen_saved_snap, None);
+    }
+
+    #[test]
+    fn fullscreen_returns_to_the_size_a_snapped_window_was_dragged_to() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let (surface, xdg_surface) = (toplevel - 2, toplevel - 1);
+        client.send(wire_msg(surface, 6, &[]));
+        pump(&mut display, &mut state);
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (800, 600));
+        state.snap_window(&window, SnapZone::Left);
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (1280, 1440));
+
+        // Resized at its right edge, then F11 on and off.
+        state.clear_window_snap(&window);
+        client.draw(&mut display, &mut state, surface, (1500, 1440));
+        let dragged_to = Rectangle::new((0, 0).into(), (1500, 1440).into());
+        state.set_window_fullscreen(&window, None, true);
+        state.set_window_fullscreen(&window, None, false);
+        assert_eq!(destination(&state, &window), dragged_to);
     }
 
     #[test]

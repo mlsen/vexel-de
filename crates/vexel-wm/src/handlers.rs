@@ -861,7 +861,7 @@ impl XdgShellHandler for VexelState {
                     | xdg_toplevel::ResizeEdge::BottomRight
             ),
         };
-        if !resize_edges.any() {
+        if !resize_edges.any() || self.window_is_fullscreen(&window) {
             return;
         }
         self.clear_window_snap(&window);

@@ -13,11 +13,11 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{Logical, Point, Rectangle, Size},
+    utils::{Logical, Point, Rectangle, Serial, Size},
 };
 
 use crate::decorations::ResizeEdges;
-use crate::state::VexelState;
+use crate::state::{ResizeAnchor, VexelState};
 
 const MIN_WIN_W: i32 = 280;
 const MIN_WIN_H: i32 = 160;
@@ -75,6 +75,7 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
         let min_y = area.loc.y + tb_h;
         let max_y = (area.loc.y + area.size.h - 24).max(min_y);
         new_loc.y = new_loc.y.clamp(min_y, max_y);
+        data.forget_resize_anchor(&self.window);
         data.space.map_element(self.window.clone(), new_loc, true);
         // Update fractional scale when dragged onto an output with a different DPI scale
         if let Some(ref o) = out {
@@ -221,6 +222,21 @@ pub struct ResizeSurfaceGrab {
     pub button: u32,
 }
 
+impl ResizeSurfaceGrab {
+    fn set_anchor(&self, data: &mut VexelState, until: Option<Serial>) {
+        let rect = self.initial_rect;
+        let anchor = ResizeAnchor {
+            right: self.edges.left.then_some(rect.loc.x + rect.size.w),
+            bottom: self.edges.top.then_some(rect.loc.y + rect.size.h),
+            until,
+        };
+        let meta = VexelState::window_key(&self.window).and_then(|k| data.window_meta.get_mut(&k));
+        if let Some(meta) = meta {
+            meta.resize_anchor = (self.edges.left || self.edges.top).then_some(anchor);
+        }
+    }
+}
+
 impl PointerGrab<VexelState> for ResizeSurfaceGrab {
     fn motion(
         &mut self,
@@ -326,6 +342,8 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         };
         data.space
             .map_element(self.window.clone(), Point::from((draw_x, draw_y)), true);
+        // And on every commit in between and after the last motion.
+        self.set_anchor(data, None);
     }
 
     fn relative_motion(
@@ -448,7 +466,11 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
                     state.size = Some(self.pending_size);
                 }
             });
-            toplevel.send_pending_configure();
+            // Nothing to send: it was not resized at all.
+            match toplevel.send_pending_configure() {
+                Some(last) => self.set_anchor(data, Some(last)),
+                None => data.forget_resize_anchor(&self.window),
+            }
         }
     }
 }
