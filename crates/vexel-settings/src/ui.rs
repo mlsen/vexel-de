@@ -428,6 +428,8 @@ pub struct SettingsRenderer {
     pub(crate) layout_scale: f32,
     /// What the open dropdown lists, and whether it is the current choice.
     pub(crate) dropdown_items: Vec<(SettingsHit, bool)>,
+    /// What was typed in the filter when `dropdown_items` was drawn.
+    pub(crate) dropdown_items_for: String,
     pub(crate) wallpaper_thumbs: HashMap<String, Canvas>,
     pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
     pub scale_slider_rect: Option<UiRect>,
@@ -462,6 +464,7 @@ impl SettingsRenderer {
             targets: Vec::with_capacity(96),
             layout_scale: 1.0,
             dropdown_items: Vec::new(),
+            dropdown_items_for: String::new(),
             wallpaper_thumbs: HashMap::with_capacity(8),
             volume_slider_rect: None,
             scale_slider_rect: None,

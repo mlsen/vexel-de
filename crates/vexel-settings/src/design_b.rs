@@ -862,6 +862,7 @@ impl SettingsRenderer {
             .iter()
             .map(|item| (item.hit.clone(), item.selected))
             .collect();
+        self.dropdown_items_for = dropdown_filter.text().to_string();
         let item_h = DROPDOWN_ROW_H * s;
         let vis_rows = filtered.len().clamp(1, DROPDOWN_ROWS);
         let list_h = vis_rows as f32 * item_h;

@@ -227,6 +227,8 @@ struct SettingsApp {
     dropdown_filter: TextInput,
     dropdown_scroll: f32,
     dropdown_sel: Option<usize>,
+    /// Enter waits for the list that belongs to the text typed in the filter.
+    accept_when_drawn: bool,
     page_scroll: f32,
     sidebar_scroll: f32,
     scroll: ScrollAccumulator,
@@ -673,6 +675,7 @@ impl SettingsApp {
         self.dropdown_filter.focused = false;
         self.dropdown_scroll = 0.0;
         self.dropdown_sel = None;
+        self.accept_when_drawn = false;
         self.mark_dirty();
     }
 
@@ -2464,6 +2467,7 @@ fn main() {
         dropdown_filter: TextInput::new(),
         dropdown_scroll: 0.0,
         dropdown_sel: None,
+        accept_when_drawn: false,
         page_scroll: 0.0,
         sidebar_scroll: 0.0,
         scroll: ScrollAccumulator::default(),
@@ -3004,6 +3008,7 @@ fn main() {
         let can_present = !app.frame_pending || app.last_commit.elapsed() >= FRAME_FALLBACK;
         if app.dirty && app.configured && can_present {
             app.render(&qh);
+            app.accept_drawn_dropdown();
         }
 
         let _ = conn.flush();

@@ -159,6 +159,16 @@ impl SettingsRenderer {
         );
     }
 
+    /// What Enter does in the open dropdown with entry `sel` marked. `None` if the list drawn
+    /// last is not the one for `typed`: its entries have other places.
+    fn dropdown_choice(&self, sel: Option<usize>, typed: &str) -> Option<SettingsHit> {
+        if self.dropdown_items_for != typed {
+            return None;
+        }
+        let marked = sel.and_then(|i| self.dropdown_items.get(i));
+        Some(marked.map_or(SettingsHit::CloseDropdown, |(hit, _)| hit.clone()))
+    }
+
     pub(crate) fn draw_page_focus(
         &self,
         canvas: &mut Canvas,
@@ -317,11 +327,18 @@ impl SettingsApp {
 
     /// Enter in the open dropdown: takes the marked entry, or closes the list without one.
     pub(crate) fn accept_dropdown(&mut self) {
-        let hit = self
-            .dropdown_sel
-            .and_then(|i| self.renderer.dropdown_items.get(i))
-            .map_or(SettingsHit::CloseDropdown, |(hit, _)| hit.clone());
-        self.handle_click(hit, 0.0);
+        let typed = self.dropdown_filter.text();
+        match self.renderer.dropdown_choice(self.dropdown_sel, typed) {
+            Some(hit) => self.handle_click(hit, 0.0),
+            None => self.accept_when_drawn = true,
+        }
+    }
+
+    /// Enter was pressed before the list for the typed text was on screen: now it is.
+    pub(crate) fn accept_drawn_dropdown(&mut self) {
+        if std::mem::take(&mut self.accept_when_drawn) && self.open_dropdown.is_some() {
+            self.accept_dropdown();
+        }
     }
 }
 
@@ -398,6 +415,29 @@ mod tests {
         assert_eq!(focus.next(None, 2, true), 0);
         assert_eq!(focus.next(Some(1), 2, false), 0);
         assert_eq!(focus.next(Some(0), 2, true), 1);
+    }
+
+    #[test]
+    fn enter_never_takes_an_entry_of_the_list_before_the_last_letter() {
+        let mut renderer = SettingsRenderer::new();
+        let all = [SettingsHit::NetRescan, SettingsHit::BtScan];
+        renderer.dropdown_items = all.map(|hit| (hit, false)).to_vec();
+        assert_eq!(
+            renderer.dropdown_choice(Some(1), ""),
+            Some(SettingsHit::BtScan)
+        );
+        assert_eq!(
+            renderer.dropdown_choice(None, ""),
+            Some(SettingsHit::CloseDropdown)
+        );
+        // "b" was typed, but the list on screen is still the full one.
+        assert_eq!(renderer.dropdown_choice(Some(0), "b"), None);
+        renderer.dropdown_items.remove(0);
+        renderer.dropdown_items_for = "b".into();
+        assert_eq!(
+            renderer.dropdown_choice(Some(0), "b"),
+            Some(SettingsHit::BtScan)
+        );
     }
 
     #[test]
