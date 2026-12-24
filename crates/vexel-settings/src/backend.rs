@@ -224,6 +224,12 @@ pub fn ipc_set_output_config(
     .map(|_| ())
 }
 
+/// Asks the compositor to hand combinations that are in use to this window while a shortcut is
+/// being recorded.
+pub fn ipc_capture_shortcuts(enabled: bool) -> Result<(), String> {
+    send_ipc(IpcMethod::CaptureShortcuts { enabled }).map(|_| ())
+}
+
 pub fn ipc_reset_output_positions() -> Result<(), String> {
     send_ipc(IpcMethod::ResetOutputPositions).map(|_| ())
 }

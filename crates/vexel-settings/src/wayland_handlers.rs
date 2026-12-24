@@ -1,8 +1,21 @@
 use super::*;
 
-fn keysym_to_config_name(sym: Keysym) -> Option<String> {
-    match sym {
-        // Ignore pure modifier presses during shortcut capture
+/// What a key press means while a shortcut is being recorded.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordedKey {
+    /// A modifier on its own: the key is still to come.
+    Pending,
+    /// The compositor cannot bind this key.
+    Unsupported,
+    /// Bound without Super, Ctrl or Alt, the key could not be typed in any program any more.
+    NeedsModifier(&'static str),
+    /// The key's name in `vexel.kdl`.
+    Key(&'static str),
+}
+
+/// Only names the compositor knows (`key_name_to_sym` in vexel-wm).
+fn record_key(sym: Keysym, mods: VexelMods) -> RecordedKey {
+    let typed = match sym {
         Keysym::Shift_L
         | Keysym::Shift_R
         | Keysym::Control_L
@@ -13,54 +26,74 @@ fn keysym_to_config_name(sym: Keysym) -> Option<String> {
         | Keysym::Super_R
         | Keysym::Meta_L
         | Keysym::Meta_R
-        | Keysym::Caps_Lock => None,
-        Keysym::Return | Keysym::KP_Enter => Some("Return".into()),
-        Keysym::space => Some("Space".into()),
-        Keysym::Tab => Some("Tab".into()),
-        Keysym::Escape => Some("Escape".into()),
-        Keysym::BackSpace => Some("BackSpace".into()),
-        Keysym::Delete => Some("Delete".into()),
-        Keysym::Insert => Some("Insert".into()),
-        Keysym::Home => Some("Home".into()),
-        Keysym::End => Some("End".into()),
-        Keysym::Page_Up => Some("Page_Up".into()),
-        Keysym::Page_Down => Some("Page_Down".into()),
-        Keysym::Print => Some("Print".into()),
-        Keysym::XF86_AudioRaiseVolume => Some("XF86AudioRaiseVolume".into()),
-        Keysym::XF86_AudioLowerVolume => Some("XF86AudioLowerVolume".into()),
-        Keysym::XF86_AudioMute => Some("XF86AudioMute".into()),
-        Keysym::XF86_MonBrightnessUp => Some("XF86MonBrightnessUp".into()),
-        Keysym::XF86_MonBrightnessDown => Some("XF86MonBrightnessDown".into()),
-        Keysym::minus => Some("minus".into()),
-        Keysym::equal => Some("equal".into()),
-        Keysym::Left => Some("Left".into()),
-        Keysym::Right => Some("Right".into()),
-        Keysym::Up => Some("Up".into()),
-        Keysym::Down => Some("Down".into()),
-        Keysym::F1 => Some("F1".into()),
-        Keysym::F2 => Some("F2".into()),
-        Keysym::F3 => Some("F3".into()),
-        Keysym::F4 => Some("F4".into()),
-        Keysym::F5 => Some("F5".into()),
-        Keysym::F6 => Some("F6".into()),
-        Keysym::F7 => Some("F7".into()),
-        Keysym::F8 => Some("F8".into()),
-        Keysym::F9 => Some("F9".into()),
-        Keysym::F10 => Some("F10".into()),
-        Keysym::F11 => Some("F11".into()),
-        Keysym::F12 => Some("F12".into()),
+        | Keysym::Hyper_L
+        | Keysym::Hyper_R
+        | Keysym::ISO_Level3_Shift
+        | Keysym::ISO_Level5_Shift
+        | Keysym::Num_Lock
+        | Keysym::Caps_Lock => return RecordedKey::Pending,
+        // These type nothing and may be bound on their own.
+        Keysym::Print => return RecordedKey::Key("Print"),
+        Keysym::Pause => return RecordedKey::Key("Pause"),
+        Keysym::XF86_AudioRaiseVolume => return RecordedKey::Key("XF86AudioRaiseVolume"),
+        Keysym::XF86_AudioLowerVolume => return RecordedKey::Key("XF86AudioLowerVolume"),
+        Keysym::XF86_AudioMute => return RecordedKey::Key("XF86AudioMute"),
+        Keysym::XF86_MonBrightnessUp => return RecordedKey::Key("XF86MonBrightnessUp"),
+        Keysym::XF86_MonBrightnessDown => return RecordedKey::Key("XF86MonBrightnessDown"),
+        Keysym::F1 => return RecordedKey::Key("F1"),
+        Keysym::F2 => return RecordedKey::Key("F2"),
+        Keysym::F3 => return RecordedKey::Key("F3"),
+        Keysym::F4 => return RecordedKey::Key("F4"),
+        Keysym::F5 => return RecordedKey::Key("F5"),
+        Keysym::F6 => return RecordedKey::Key("F6"),
+        Keysym::F7 => return RecordedKey::Key("F7"),
+        Keysym::F8 => return RecordedKey::Key("F8"),
+        Keysym::F9 => return RecordedKey::Key("F9"),
+        Keysym::F10 => return RecordedKey::Key("F10"),
+        Keysym::F11 => return RecordedKey::Key("F11"),
+        Keysym::F12 => return RecordedKey::Key("F12"),
+        Keysym::Return | Keysym::KP_Enter => "Return",
+        Keysym::space => "Space",
+        Keysym::Tab => "Tab",
+        Keysym::Escape => "Escape",
+        Keysym::BackSpace => "BackSpace",
+        Keysym::Delete => "Delete",
+        Keysym::Insert => "Insert",
+        Keysym::Home => "Home",
+        Keysym::End => "End",
+        Keysym::Page_Up => "Page_Up",
+        Keysym::Page_Down => "Page_Down",
+        Keysym::Left => "Left",
+        Keysym::Right => "Right",
+        Keysym::Up => "Up",
+        Keysym::Down => "Down",
+        Keysym::minus => "minus",
+        Keysym::equal => "equal",
+        Keysym::plus => "plus",
+        Keysym::slash => "slash",
+        Keysym::backslash => "backslash",
+        Keysym::comma => "comma",
+        Keysym::period => "period",
+        Keysym::semicolon => "semicolon",
+        Keysym::apostrophe => "apostrophe",
+        Keysym::grave => "grave",
+        Keysym::bracketleft => "bracketleft",
+        Keysym::bracketright => "bracketright",
         other => {
-            let raw = other.raw();
-            if (b'a' as u32..=b'z' as u32).contains(&raw)
-                || (b'0' as u32..=b'9' as u32).contains(&raw)
-            {
-                Some((raw as u8 as char).to_string())
-            } else if (b'A' as u32..=b'Z' as u32).contains(&raw) {
-                Some(((raw as u8 as char).to_ascii_lowercase()).to_string())
-            } else {
-                None
+            const ALNUM: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+            let name = char::from_u32(other.raw())
+                .and_then(|c| ALNUM.find(c.to_ascii_lowercase()))
+                .map(|i| &ALNUM[i..i + 1]);
+            match name {
+                Some(name) => name,
+                None => return RecordedKey::Unsupported,
             }
         }
+    };
+    if mods.super_key || mods.ctrl || mods.alt {
+        RecordedKey::Key(typed)
+    } else {
+        RecordedKey::NeedsModifier(typed)
     }
 }
 
@@ -209,6 +242,10 @@ impl KeyboardHandler for SettingsApp {
         _: u32,
     ) {
         self.key_repeater.clear();
+        // Shortcuts trigger their action again, so there is nothing to record any more.
+        if self.capturing_row.take().is_some() {
+            self.mark_dirty();
+        }
     }
 
     fn press_key(
@@ -314,42 +351,51 @@ impl KeyboardHandler for SettingsApp {
                 self.mark_dirty();
                 return;
             }
-            if let Some(key_name) = keysym_to_config_name(sym) {
-                let mods = VexelMods {
-                    super_key: self.modifiers.logo,
-                    alt: self.modifiers.alt,
-                    ctrl: self.modifiers.ctrl,
-                    shift: self.modifiers.shift,
-                };
-                match target {
-                    None => {
-                        self.new_mods = mods;
-                        self.new_key = key_name;
-                    }
-                    Some(row_idx) => {
-                        if let Some(kb) = self.config.keybinds.get_mut(row_idx) {
-                            kb.mods = mods;
-                            kb.key = key_name;
-                            let kb = kb.clone();
-                            // The row takes the combination over from whatever had it.
-                            let replaced = take_conflicting_binds(
-                                &mut self.config.keybinds,
-                                &kb,
-                                Some(row_idx),
-                            );
-                            self.unsaved = true;
-                            let mut msg = vexel_i18n::tf(
-                                "ux.settings_bind_updated",
-                                &[("key", &kb.combo_string())],
-                            );
-                            msg.push_str(&replaced_binds_note(&replaced));
-                            self.set_status(msg);
-                        }
+            let mods = VexelMods {
+                super_key: self.modifiers.logo,
+                alt: self.modifiers.alt,
+                ctrl: self.modifiers.ctrl,
+                shift: self.modifiers.shift,
+            };
+            let key_name = match record_key(sym, mods) {
+                RecordedKey::Pending => return,
+                RecordedKey::Unsupported => {
+                    self.set_status(vexel_i18n::t("settings.keybinds.key_unsupported"));
+                    return;
+                }
+                RecordedKey::NeedsModifier(key) => {
+                    let msg =
+                        vexel_i18n::tf("settings.keybinds.key_needs_modifier", &[("key", key)]);
+                    self.set_status_for(msg, Duration::from_secs(8));
+                    return;
+                }
+                RecordedKey::Key(key) => key.to_string(),
+            };
+            match target {
+                None => {
+                    self.new_mods = mods;
+                    self.new_key = key_name;
+                }
+                Some(row_idx) => {
+                    if let Some(kb) = self.config.keybinds.get_mut(row_idx) {
+                        kb.mods = mods;
+                        kb.key = key_name;
+                        let kb = kb.clone();
+                        // The row takes the combination over from whatever had it.
+                        let replaced =
+                            take_conflicting_binds(&mut self.config.keybinds, &kb, Some(row_idx));
+                        self.unsaved = true;
+                        let mut msg = vexel_i18n::tf(
+                            "ux.settings_bind_updated",
+                            &[("key", &kb.combo_string())],
+                        );
+                        msg.push_str(&replaced_binds_note(&replaced));
+                        self.set_status(msg);
                     }
                 }
-                self.capturing_row = None;
-                self.mark_dirty();
             }
+            self.capturing_row = None;
+            self.mark_dirty();
             return;
         }
 
@@ -1153,4 +1199,49 @@ impl ProvidesRegistryState for SettingsApp {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_refuses_keys_that_are_needed_for_typing() {
+        let none = VexelMods::default();
+        let shift = VexelMods {
+            shift: true,
+            ..none
+        };
+        let logo = VexelMods {
+            super_key: true,
+            ..none
+        };
+        for sym in [
+            Keysym::e,
+            Keysym::E,
+            Keysym::_5,
+            Keysym::space,
+            Keysym::Return,
+        ] {
+            for mods in [none, shift] {
+                assert!(
+                    matches!(record_key(sym, mods), RecordedKey::NeedsModifier(_)),
+                    "{sym:?}"
+                );
+            }
+        }
+        assert_eq!(record_key(Keysym::e, logo), RecordedKey::Key("e"));
+        assert_eq!(record_key(Keysym::E, logo), RecordedKey::Key("e"));
+        assert_eq!(record_key(Keysym::period, logo), RecordedKey::Key("period"));
+        assert_eq!(record_key(Keysym::F5, none), RecordedKey::Key("F5"));
+        assert_eq!(record_key(Keysym::Print, none), RecordedKey::Key("Print"));
+        assert_eq!(record_key(Keysym::Super_L, none), RecordedKey::Pending);
+        assert_eq!(
+            record_key(Keysym::ISO_Level3_Shift, none),
+            RecordedKey::Pending
+        );
+        for sym in [Keysym::adiaeresis, Keysym::exclam, Keysym::dead_acute] {
+            assert_eq!(record_key(sym, logo), RecordedKey::Unsupported);
+        }
+    }
 }

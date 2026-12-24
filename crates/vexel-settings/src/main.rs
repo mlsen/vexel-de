@@ -65,13 +65,13 @@ use wayland_client::{
 };
 
 use crate::backend::{
-    bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
-    ipc_list_outputs, ipc_night_light_method, ipc_reload, ipc_reset_output_positions,
-    ipc_set_locale, ipc_set_output_config, ipc_set_output_scale, ipc_set_scale, ipc_set_theme,
-    ipc_spawn, load_active_config, read_host_info, settings_socket_path,
-    try_forward_to_running_instance, AudioNetStatus, AudioWorker, BluetoothWorker, BtEvent,
-    HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker, SysControlWorker, ThemeChoice,
-    TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
+    bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_capture_shortcuts,
+    ipc_get_stats, ipc_get_theme, ipc_list_outputs, ipc_night_light_method, ipc_reload,
+    ipc_reset_output_positions, ipc_set_locale, ipc_set_output_config, ipc_set_output_scale,
+    ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
+    settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
+    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
+    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
 use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
@@ -197,6 +197,8 @@ struct SettingsApp {
     // Keybinds editor state
     kb_scroll: usize,
     capturing_row: Option<Option<usize>>,
+    /// Whether the compositor was told that a shortcut is being recorded.
+    capture_announced: bool,
     new_mods: VexelMods,
     new_key: String,
     new_action_kind: NewActionKind,
@@ -2447,6 +2449,7 @@ fn main() {
 
         kb_scroll: 0,
         capturing_row: None,
+        capture_announced: false,
         new_mods: VexelMods::default(),
         new_key: String::new(),
         new_action_kind: NewActionKind::Spawn,
@@ -3025,6 +3028,13 @@ fn main() {
             app.disk_rescan_at = None;
             app.tools_state.disks_loading = true;
             app.tools_worker.refresh_disks();
+        }
+
+        if app.capturing_row.is_some() != app.capture_announced {
+            app.capture_announced = app.capturing_row.is_some();
+            if let Err(err) = ipc_capture_shortcuts(app.capture_announced) {
+                warn!(%err, "shortcuts in use cannot be recorded");
+            }
         }
 
         let can_present = !app.frame_pending || app.last_commit.elapsed() >= FRAME_FALLBACK;
