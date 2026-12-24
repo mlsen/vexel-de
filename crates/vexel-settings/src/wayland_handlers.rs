@@ -872,7 +872,15 @@ impl PointerHandler for SettingsApp {
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.hover_damage_only = None;
                         self.renderer.click_focus(&mut self.focus, &hit);
+                        let in_field = matches!(
+                            hit,
+                            SettingsHit::FocusField(_) | SettingsHit::FieldButton(_)
+                        );
                         self.handle_click(hit, px);
+                        if in_field {
+                            // It is under the pointer: the page must not move away.
+                            self.reveal = None;
+                        }
                     } else {
                         self.focus = None;
                         self.capturing_row = None;
