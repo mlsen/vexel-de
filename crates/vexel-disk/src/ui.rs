@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
+use vexel_i18n::{format_bytes, format_decimal};
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
     draw_confirm_modal, draw_focus_ring, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics,
     TextAlign, TextEngine, TextStyle, UiRect,
 };
 
-use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
+use crate::scanner::{CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
 use crate::viz::{
     compute_squarified_treemap, compute_sunburst_arcs, hit_test_sunburst, SunburstArc, SunburstHit,
     SunburstLayout, TreemapCell, VizMode,
@@ -1589,10 +1590,10 @@ impl DiskRenderer {
                         .unwrap_or(1);
                     let pct = (n.size_bytes as f64 / parent_sz as f64) * 100.0;
                     format!(
-                        "{}  ·  {} ({:.1}%)  ·  {} {}",
+                        "{}  ·  {} ({}%)  ·  {} {}",
                         tree.full_path(id).unwrap_or_default().display(),
                         format_bytes(n.size_bytes),
-                        pct,
+                        format_decimal(pct, 1),
                         n.item_count,
                         vexel_i18n::t("disk.col.items")
                     )

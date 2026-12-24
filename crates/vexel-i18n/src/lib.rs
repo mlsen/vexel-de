@@ -1131,6 +1131,7 @@ ui {
         );
         assert_eq!(format_time(9, 5), "09:05");
         assert_eq!(format_decimal(12.5, 1), "12,5");
+        assert_eq!(format_bytes(3 << 30), "3,00 GiB");
         assert_eq!(key_combo("Ctrl+Shift+Del"), "Strg+Umschalt+Entf");
         assert_eq!(key_combo("Super + Space"), "Super + Leertaste");
         assert_eq!(key_combo("Ctrl++"), "Strg++");

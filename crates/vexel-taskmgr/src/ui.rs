@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use vexel_i18n::format_decimal;
 use vexel_protocol::Theme;
 use vexel_ui::{
     draw_confirm_modal, Canvas, Color, ModalFocus, ScrollbarHit, ScrollbarMetrics, TextAlign,
@@ -341,12 +342,22 @@ impl TaskMgrRenderer {
         let mem_used_gib = st.snapshot.mem_used_kib as f64 / (1024.0 * 1024.0);
         let mem_tot_gib = st.snapshot.mem_total_kib.max(1) as f64 / (1024.0 * 1024.0);
         let pills = [
-            (format!("DE {:.1} MiB", de_mib), de_color),
+            (format!("DE {} MiB", format_decimal(de_mib, 1)), de_color),
             (
-                format!("RAM {:.1}/{:.1} GiB", mem_used_gib, mem_tot_gib),
+                format!(
+                    "RAM {}/{} GiB",
+                    format_decimal(mem_used_gib, 1),
+                    format_decimal(mem_tot_gib, 1)
+                ),
                 c_text_sec,
             ),
-            (format!("CPU {:4.1}%", st.snapshot.cpu_total_pct), cpu_color),
+            (
+                format!(
+                    "CPU {:>4}%",
+                    format_decimal(st.snapshot.cpu_total_pct.into(), 1)
+                ),
+                cpu_color,
+            ),
         ];
 
         let mut rx = w - 12.0 * s;
@@ -907,7 +918,7 @@ impl TaskMgrRenderer {
             };
             text.draw_text(
                 canvas,
-                &format!("{:.1}%", proc_e.cpu_pct),
+                &format!("{}%", format_decimal(proc_e.cpu_pct.into(), 1)),
                 (cpu_x + 4.0 * s) as i32,
                 ry as i32,
                 (col_cpu_w - 8.0 * s) as i32,
@@ -1072,7 +1083,7 @@ impl TaskMgrRenderer {
         );
         text.draw_text(
             canvas,
-            &format!("{:.1}%", st.snapshot.cpu_total_pct),
+            &format!("{}%", format_decimal(st.snapshot.cpu_total_pct.into(), 1)),
             (cpu_x + card_w * 0.55) as i32,
             (cpu_y + 6.0 * s) as i32,
             (card_w * 0.45 - 12.0 * s) as i32,
@@ -1146,7 +1157,7 @@ impl TaskMgrRenderer {
         );
         text.draw_text(
             canvas,
-            &format!("{:.1}%", ram_pct),
+            &format!("{}%", format_decimal(ram_pct.into(), 1)),
             (ram_x + card_w * 0.55) as i32,
             (ram_y + 6.0 * s) as i32,
             (card_w * 0.45 - 12.0 * s) as i32,
@@ -1526,10 +1537,10 @@ impl TaskMgrRenderer {
             vexel_i18n::tf(
                 "taskmgr.vexel_summary_core",
                 &[
-                    ("core", &vexel_i18n::format_decimal(budget_measured_mib, 1)),
-                    ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
+                    ("core", &format_decimal(budget_measured_mib, 1)),
+                    ("pss", &format_decimal(total_pss_mib, 1)),
                     ("rss", &format_kib(total_rss_kib)),
-                    ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
+                    ("cpu", &format_decimal(total_cpu as f64, 1)),
                     ("count", &vexel_procs.len().to_string()),
                 ],
             )
@@ -1537,9 +1548,9 @@ impl TaskMgrRenderer {
             vexel_i18n::tf(
                 "taskmgr.vexel_summary",
                 &[
-                    ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
+                    ("pss", &format_decimal(total_pss_mib, 1)),
                     ("rss", &format_kib(total_rss_kib)),
-                    ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
+                    ("cpu", &format_decimal(total_cpu as f64, 1)),
                     ("count", &vexel_procs.len().to_string()),
                 ],
             )
@@ -1758,7 +1769,7 @@ impl TaskMgrRenderer {
             x += c_pid;
             text.draw_text(
                 canvas,
-                &format!("{:.1}%", proc_e.cpu_pct),
+                &format!("{}%", format_decimal(proc_e.cpu_pct.into(), 1)),
                 x as i32,
                 ry as i32,
                 c_cpu as i32,

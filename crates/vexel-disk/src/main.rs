@@ -30,6 +30,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use vexel_i18n::format_bytes;
 use vexel_protocol::Theme;
 use vexel_ui::{
     query_wm_locale, query_wm_theme, AxisInput, ButtonFocus, Canvas, KeyRepeater, ModalFocus,
@@ -42,8 +43,8 @@ use wayland_client::{
 };
 
 use crate::scanner::{
-    format_bytes, open_in_files, open_in_terminal, CleanupEntry, CleanupKind, DiskTree, DiskWorker,
-    HomeSnapshot, VolumeInfo, WorkerCmd, WorkerEvent,
+    open_in_files, open_in_terminal, CleanupEntry, CleanupKind, DiskTree, DiskWorker, HomeSnapshot,
+    VolumeInfo, WorkerCmd, WorkerEvent,
 };
 use crate::ui::{DiskHit, DiskRenderer, DiskTab, ModalInfo, RenderView, ScanProgressView};
 use crate::viz::VizMode;

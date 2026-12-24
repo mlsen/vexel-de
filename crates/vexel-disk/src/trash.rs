@@ -13,7 +13,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::scanner::{dir_size, format_bytes, is_protected_path, statvfs_space};
+use vexel_i18n::format_bytes;
+
+use crate::scanner::{dir_size, is_protected_path, statvfs_space};
 
 /// A mounted file system: where, and which device it is.
 #[derive(Debug, Clone, PartialEq, Eq)]

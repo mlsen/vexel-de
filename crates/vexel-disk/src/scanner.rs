@@ -520,25 +520,6 @@ impl DiskWorker {
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2} TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 pub fn statvfs_space(path: &Path) -> Option<(u64, u64, u64)> {
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1656,14 +1637,6 @@ mod tests {
         assert_eq!(snaps[0].description, "Before update");
         assert_eq!(snaps[0].path, PathBuf::from("/home/.snapshots/5/snapshot"));
         assert_eq!(snaps[1].id, 2);
-    }
-
-    #[test]
-    fn formats_bytes_human_readable() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(2048), "2.0 KiB");
-        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
     }
 
     #[test]

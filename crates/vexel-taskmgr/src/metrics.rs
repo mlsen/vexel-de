@@ -3,6 +3,8 @@ use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 
+use vexel_i18n::format_decimal;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserServiceInfo {
     pub unit: String,
@@ -482,9 +484,9 @@ pub fn send_signal(pid: i32, starttime: u64, sig: i32) -> Result<(), String> {
 
 pub fn format_kib(kib: u64) -> String {
     if kib >= 1024 * 1024 {
-        format!("{:.2} GiB", kib as f64 / (1024.0 * 1024.0))
+        format!("{} GiB", format_decimal(kib as f64 / (1024.0 * 1024.0), 2))
     } else if kib >= 1024 {
-        format!("{:.1} MiB", kib as f64 / 1024.0)
+        format!("{} MiB", format_decimal(kib as f64 / 1024.0, 1))
     } else {
         format!("{kib} KiB")
     }
@@ -732,6 +734,16 @@ fn read_kernel_release() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_sizes_follow_the_language() {
+        vexel_i18n::set_locale("de");
+        assert_eq!(format_kib(512), "512 KiB");
+        assert_eq!(format_kib(1536), "1,5 MiB");
+        assert_eq!(format_kib(3 << 20), "3,00 GiB");
+        vexel_i18n::set_locale("en");
+        assert_eq!(format_kib(1536), "1.5 MiB");
+    }
 
     #[test]
     fn session_critical_processes() {
