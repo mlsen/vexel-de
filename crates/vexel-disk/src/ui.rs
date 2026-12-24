@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, draw_spinner, Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine,
-    TextStyle, UiRect,
+    draw_confirm_modal, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics, TextAlign,
+    TextEngine, TextStyle, UiRect,
 };
 
 use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
@@ -67,6 +67,8 @@ pub struct ModalInfo<'a> {
     pub confirm_label: &'a str,
     pub cancel_label: &'a str,
     pub destructive: bool,
+    /// The button that Enter presses.
+    pub focus: ModalFocus,
 }
 
 pub struct ScanProgressView {
@@ -902,6 +904,7 @@ impl DiskRenderer {
                 view.hovered == Some(&DiskHit::ModalConfirm),
                 view.hovered == Some(&DiskHit::ModalCancel),
             );
+            modal.focus.draw(canvas, confirm_r, cancel_r, s, view.theme);
             self.hit_zones
                 .push((ui_to_hit(cancel_r), DiskHit::ModalCancel));
             self.hit_zones

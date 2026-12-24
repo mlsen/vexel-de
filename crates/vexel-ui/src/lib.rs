@@ -4,6 +4,7 @@ pub mod color;
 pub mod fractional;
 pub mod icons;
 pub mod mem;
+pub mod modal_focus;
 pub mod repeat;
 pub mod scroll;
 pub mod settings_modal;
@@ -18,6 +19,7 @@ pub use fractional::{FractionalScaleHandler, FractionalScaling, SurfaceScale};
 pub use icons::{
     app_icon_name, builtin_app_icon_name, decode_png_thumbnail, IconLoader, IconPixmap,
 };
+pub use modal_focus::{ModalFocus, ModalKey};
 pub use repeat::KeyRepeater;
 pub use scroll::{AxisInput, ScrollAccumulator};
 pub use settings_modal::{SettingRow, SettingsModalHit, SettingsModalState};

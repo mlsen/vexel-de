@@ -33,7 +33,8 @@ use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
 use vexel_ui::{
     query_wm_locale, query_wm_theme, write_clipboard_text, AxisInput, Canvas, InputKey,
-    KeyRepeater, ScrollAccumulator, ScrollbarHit, TextEngine, TextInput, TextInputEvent,
+    KeyRepeater, ModalFocus, ModalKey, ScrollAccumulator, ScrollbarHit, TextEngine, TextInput,
+    TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -68,6 +69,14 @@ enum PendingConfirm {
     },
     SystemRollback,
     InstallFirmware(firmware::FirmwareUpdate),
+}
+
+impl PendingConfirm {
+    /// Whether its dialog starts on Cancel. Only a system update may start on the button that
+    /// does it: it can be rolled back.
+    fn starts_on_cancel(&self) -> bool {
+        !matches!(self, Self::SystemUpdate { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +142,7 @@ struct StoreApp {
     status_is_err: bool,
     status_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
+    modal_focus: ModalFocus,
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
@@ -439,13 +449,11 @@ impl StoreApp {
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     if let Some(el) = pkg.profile_element.clone() {
-                        self.pending_confirm = Some(PendingConfirm::RemovePkg {
+                        self.ask(PendingConfirm::RemovePkg {
                             element_key: el,
                             attr: pkg.attr.clone(),
                             name: pkg.name.clone(),
                         });
-                        self.hovered = None;
-                        self.dirty = true;
                     }
                 }
             }
@@ -489,25 +497,19 @@ impl StoreApp {
                 if self.busy_label.is_some() || !self.sys_info.config_mode.can_update_system() {
                     return;
                 }
-                self.pending_confirm = Some(PendingConfirm::SystemUpdate { boot_only: false });
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::SystemUpdate { boot_only: false });
             }
             StoreHit::SystemUpdateBoot => {
                 if self.busy_label.is_some() || !self.sys_info.config_mode.can_update_system() {
                     return;
                 }
-                self.pending_confirm = Some(PendingConfirm::SystemUpdate { boot_only: true });
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::SystemUpdate { boot_only: true });
             }
             StoreHit::SystemRollback => {
                 if self.busy_label.is_some() || !self.sys_info.can_rollback {
                     return;
                 }
-                self.pending_confirm = Some(PendingConfirm::SystemRollback);
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::SystemRollback);
             }
             StoreHit::CheckUpdates => {
                 if self.busy_label.is_some() {
@@ -535,9 +537,7 @@ impl StoreApp {
                 if self.busy_label.is_some() {
                     return;
                 }
-                self.pending_confirm = Some(PendingConfirm::GarbageCollect);
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::GarbageCollect);
             }
             StoreHit::FirmwareRefresh => {
                 if self.busy_label.is_some() {
@@ -554,9 +554,7 @@ impl StoreApp {
                     return;
                 }
                 if let Some(upd) = self.firmware.updates().get(idx) {
-                    self.pending_confirm = Some(PendingConfirm::InstallFirmware(upd.clone()));
-                    self.hovered = None;
-                    self.dirty = true;
+                    self.ask(PendingConfirm::InstallFirmware(upd.clone()));
                 }
             }
             StoreHit::DismissStatus => {
@@ -634,16 +632,25 @@ impl StoreApp {
         }
     }
 
+    /// Opens the confirmation dialog for `action`.
+    fn ask(&mut self, action: PendingConfirm) {
+        self.modal_focus = ModalFocus::initial(action.starts_on_cancel());
+        self.pending_confirm = Some(action);
+        self.hovered = None;
+        self.dirty = true;
+    }
+
     fn handle_key_action(&mut self, sym: Keysym, utf8: Option<&str>) {
-        // Confirmation modal grabs Return / Escape exclusively.
+        // The confirmation dialog takes all keys.
         if self.pending_confirm.is_some() {
-            match sym {
-                Keysym::Return | Keysym::KP_Enter => self.execute_confirmed_action(),
-                Keysym::Escape => {
+            match self.modal_focus.handle_keysym(sym.raw()) {
+                ModalKey::Confirm => self.execute_confirmed_action(),
+                ModalKey::Cancel => {
                     self.pending_confirm = None;
                     self.dirty = true;
                 }
-                _ => {}
+                ModalKey::Moved => self.dirty = true,
+                ModalKey::Ignored => {}
             }
             return;
         }
@@ -886,6 +893,7 @@ impl StoreApp {
                 confirm_label: confirm,
                 cancel_label: cancel,
                 destructive: *destructive,
+                focus: self.modal_focus,
             });
 
         let busy_elapsed_secs = self
@@ -1350,12 +1358,16 @@ impl KeyboardHandler for StoreApp {
         _: u32,
         event: KeyEvent,
     ) {
+        let in_dialog = self.pending_confirm.is_some();
         self.handle_key_action(event.keysym, event.utf8.as_deref());
-        // Never auto-repeat Return/Escape so holding Enter cannot confirm destructive modals!
-        if !matches!(
-            event.keysym,
-            Keysym::Return | Keysym::KP_Enter | Keysym::Escape
-        ) {
+        // Never repeated: holding Enter must not answer a dialog, and what answered one must
+        // not go on in the window behind it.
+        if !in_dialog
+            && !matches!(
+                event.keysym,
+                Keysym::Return | Keysym::KP_Enter | Keysym::Escape
+            )
+        {
             self.key_repeater
                 .on_press((event.raw_code, event.keysym, event.utf8));
         }
@@ -1580,6 +1592,7 @@ fn main() {
         status_is_err: false,
         status_until: None,
         pending_confirm: None,
+        modal_focus: ModalFocus::Cancel,
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
 

@@ -32,8 +32,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
 use vexel_ui::{
-    query_wm_locale, query_wm_theme, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
-    ScrollbarHit, TextEngine,
+    query_wm_locale, query_wm_theme, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
+    ScrollAccumulator, ScrollbarHit, TextEngine,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -71,6 +71,19 @@ enum PendingConfirm {
         id: u64,
         date: String,
     },
+}
+
+impl PendingConfirm {
+    /// Whether it deletes something that does not come back by itself.
+    fn is_destructive(&self) -> bool {
+        match self {
+            Self::Remove { permanent, .. } => *permanent,
+            Self::RunCleanup { kind, .. } => {
+                matches!(kind, CleanupKind::Trash | CleanupKind::UserCache)
+            }
+            Self::DeleteSnapshot { .. } => true,
+        }
+    }
 }
 
 /// `path` for a dialog: complete unless it would fill the window; then the middle goes.
@@ -162,6 +175,7 @@ struct DiskApp {
     status_is_err: bool,
     status_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
+    modal_focus: ModalFocus,
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
@@ -345,13 +359,11 @@ impl DiskApp {
         if self.removing.iter().any(|r| path.starts_with(r)) {
             return;
         }
-        self.pending_confirm = Some(PendingConfirm::Remove {
+        self.ask(PendingConfirm::Remove {
             path,
             size: node.size_bytes,
             permanent,
         });
-        self.hovered = None;
-        self.dirty = true;
     }
 
     /// Takes a removed entry out of the scanned tree and the view.
@@ -514,9 +526,7 @@ impl DiskApp {
                     .find(|e| e.kind == kind)
                     .map(|e| e.size_bytes)
                     .unwrap_or(0);
-                self.pending_confirm = Some(PendingConfirm::RunCleanup { kind, size: sz });
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::RunCleanup { kind, size: sz });
             }
             DiskHit::RefreshSnapshots => {
                 self.snapshots_loaded = false;
@@ -538,9 +548,7 @@ impl DiskApp {
                     .find(|s| s.id == id)
                     .map(|s| s.date.clone())
                     .unwrap_or_default();
-                self.pending_confirm = Some(PendingConfirm::DeleteSnapshot { id, date });
-                self.hovered = None;
-                self.dirty = true;
+                self.ask(PendingConfirm::DeleteSnapshot { id, date });
             }
             DiskHit::DismissStatus => {
                 self.status_msg.clear();
@@ -727,7 +735,7 @@ impl DiskApp {
                     ),
                     vexel_i18n::t(action),
                     vexel_i18n::t("common.cancel"),
-                    *permanent,
+                    p.is_destructive(),
                 )
             }
             PendingConfirm::RunCleanup { kind, size } => (
@@ -741,7 +749,7 @@ impl DiskApp {
                 ),
                 vexel_i18n::t("disk.clean.btn_clean"),
                 vexel_i18n::t("common.cancel"),
-                *kind == CleanupKind::Trash || *kind == CleanupKind::UserCache,
+                p.is_destructive(),
             ),
             PendingConfirm::DeleteSnapshot { id, date } => (
                 vexel_i18n::t("disk.snap.delete_title"),
@@ -751,7 +759,7 @@ impl DiskApp {
                 ),
                 vexel_i18n::t("disk.snap.btn_delete"),
                 vexel_i18n::t("common.cancel"),
-                true,
+                p.is_destructive(),
             ),
         });
         let modal = modal_strings
@@ -762,6 +770,7 @@ impl DiskApp {
                 confirm_label: confirm,
                 cancel_label: cancel,
                 destructive: *destructive,
+                focus: self.modal_focus,
             });
 
         let scanning = self.scanning.as_ref().map(|p| ScanProgressView {
@@ -841,17 +850,24 @@ impl DiskApp {
         self.frame_pending_since = Some(Instant::now());
     }
 
+    /// Opens the confirmation dialog for `action`.
+    fn ask(&mut self, action: PendingConfirm) {
+        self.modal_focus = ModalFocus::initial(action.is_destructive());
+        self.pending_confirm = Some(action);
+        self.hovered = None;
+        self.dirty = true;
+    }
+
     fn handle_key_action(&mut self, keysym: Keysym) {
         if self.pending_confirm.is_some() {
-            match keysym {
-                Keysym::Escape => {
+            match self.modal_focus.handle_keysym(keysym.raw()) {
+                ModalKey::Confirm => self.execute_confirmed(),
+                ModalKey::Cancel => {
                     self.pending_confirm = None;
                     self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.execute_confirmed();
-                }
-                _ => {}
+                ModalKey::Moved => self.dirty = true,
+                ModalKey::Ignored => {}
             }
             return;
         }
@@ -1072,9 +1088,19 @@ impl KeyboardHandler for DiskApp {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater
-            .on_press((event.raw_code, event.keysym, event.utf8.clone()));
+        let in_dialog = self.pending_confirm.is_some();
         self.handle_key_action(event.keysym);
+        // Never repeated: holding Enter must not answer a dialog, and what answered one must
+        // not go on in the window behind it.
+        if !in_dialog
+            && !matches!(
+                event.keysym,
+                Keysym::Return | Keysym::KP_Enter | Keysym::Escape
+            )
+        {
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
+        }
     }
 
     fn release_key(
@@ -1360,6 +1386,7 @@ fn main() {
         status_is_err: false,
         status_until: None,
         pending_confirm: None,
+        modal_focus: ModalFocus::Cancel,
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
 

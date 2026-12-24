@@ -1,7 +1,7 @@
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, draw_spinner, Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine,
-    TextInput, TextStyle, UiRect,
+    draw_confirm_modal, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextStyle, UiRect,
 };
 
 use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
@@ -84,6 +84,8 @@ pub struct ModalInfo<'a> {
     pub confirm_label: &'a str,
     pub cancel_label: &'a str,
     pub destructive: bool,
+    /// The button that Enter presses.
+    pub focus: ModalFocus,
 }
 
 pub struct RenderView<'a> {
@@ -1535,6 +1537,7 @@ impl StoreRenderer {
                 view.hovered == Some(&StoreHit::ModalConfirm),
                 view.hovered == Some(&StoreHit::ModalCancel),
             );
+            modal.focus.draw(canvas, confirm_r, cancel_r, s, view.theme);
             self.hit_zones
                 .push((ui_to_hit(cancel_r), StoreHit::ModalCancel));
             self.hit_zones
