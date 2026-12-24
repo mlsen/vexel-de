@@ -20,6 +20,11 @@ pub struct Pty {
     unsent: VecDeque<u8>,
 }
 
+/// Tells the shell that the terminal has a colour scheme of its own, and which. The colours
+/// VEXEL generates for fish (`theme.fish`) match the desktop theme; with this set they use the
+/// terminal's palette instead.
+const OWN_SCHEME_VAR: &str = "VEXEL_TERM_SCHEME";
+
 /// Most input kept for a program that does not read, in bytes.
 const MAX_UNSENT: usize = 64 * 1024 * 1024;
 
@@ -29,6 +34,7 @@ impl Pty {
         rows: u16,
         command: Option<&[String]>,
         cwd: Option<&str>,
+        own_scheme: Option<&str>,
     ) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
@@ -73,7 +79,10 @@ impl Pty {
         let strip_display = env::var("VEXEL_SESSION_BACKEND").as_deref() == Ok("winit");
         let mut env_cstrings: Vec<CString> = Vec::new();
         for (k, v) in env::vars() {
-            if matches!(k.as_str(), "TERM" | "COLORTERM" | "TERM_PROGRAM") {
+            if matches!(
+                k.as_str(),
+                "TERM" | "COLORTERM" | "TERM_PROGRAM" | OWN_SCHEME_VAR
+            ) {
                 continue;
             }
             if strip_display && k == "DISPLAY" {
@@ -91,6 +100,11 @@ impl Pty {
             if let Ok(entry) = CString::new(pair) {
                 env_cstrings.push(entry);
             }
+        }
+        if let Some(entry) =
+            own_scheme.and_then(|name| CString::new(format!("{OWN_SCHEME_VAR}={name}")).ok())
+        {
+            env_cstrings.push(entry);
         }
         let mut env_ptrs: Vec<*const libc::c_char> =
             env_cstrings.iter().map(|s| s.as_ptr()).collect();
@@ -371,7 +385,7 @@ mod tests {
 
     fn sh(script: &str) -> Pty {
         let cmd = ["sh", "-c", script].map(String::from);
-        Pty::spawn(80, 24, Some(&cmd), None).expect("spawn sh")
+        Pty::spawn(80, 24, Some(&cmd), None, None).expect("spawn sh")
     }
 
     /// Runs `pty` like the main loop until its output contains `until`.
@@ -407,24 +421,33 @@ mod tests {
     fn a_program_started_directly_counts_as_running() {
         // `vexel-term -e sleep 60`, like `-e vim`: the program is the terminal's child.
         let cmd = ["sleep", "60"].map(String::from);
-        let pty = Pty::spawn(80, 24, Some(&cmd), None).unwrap();
+        let pty = Pty::spawn(80, 24, Some(&cmd), None, None).unwrap();
         assert!(pty.has_foreground_process());
         assert!(sh("sleep 60").has_foreground_process());
 
-        let ended = Pty::spawn(80, 24, Some(&["true".to_string()]), None).unwrap();
+        let ended = Pty::spawn(80, 24, Some(&["true".to_string()]), None, None).unwrap();
         while !ended.try_wait_exited() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!ended.has_foreground_process());
 
         // A shell at its prompt is idle, a program started in it is not.
-        let mut shell = Pty::spawn(80, 24, Some(&["sh".to_string()]), None).unwrap();
+        let mut shell = Pty::spawn(80, 24, Some(&["sh".to_string()]), None, None).unwrap();
         shell.write(b"echo up$((1))\n").unwrap();
         run_until(&mut shell, "up1");
         assert!(!shell.has_foreground_process());
         shell.write(b"sh -c 'echo in$((1)); sleep 60'\n").unwrap();
         run_until(&mut shell, "in1");
         assert!(shell.has_foreground_process());
+    }
+
+    #[test]
+    fn programs_learn_of_the_terminals_own_scheme() {
+        let cmd = ["sh", "-c", "echo \"[$VEXEL_TERM_SCHEME]\""].map(String::from);
+        let mut pty = Pty::spawn(80, 24, Some(&cmd), None, Some("nord")).unwrap();
+        assert!(run_until(&mut pty, "]").contains("[nord]"));
+        let mut pty = Pty::spawn(80, 24, Some(&cmd), None, None).unwrap();
+        assert!(run_until(&mut pty, "]").contains("[]"));
     }
 
     #[test]

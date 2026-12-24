@@ -475,10 +475,41 @@ pub fn render_fish_theme(theme: &Theme) -> String {
          set -g fish_pager_color_description {secondary}\n\
          set -g fish_pager_color_selected_background --background={sel_bg}\n\
          set -g fish_pager_color_selected_prefix {accent} --bold\n\
-         set -g fish_pager_color_selected_completion {normal} --bold\n",
+         set -g fish_pager_color_selected_completion {normal} --bold\n\
+         {FISH_OWN_SCHEME}",
         id = theme.meta.id,
     )
 }
+
+/// VEXEL Terminal can have a colour scheme of its own (it then sets `VEXEL_TERM_SCHEME`). The
+/// theme's colours may be invisible on its background, so there fish uses the terminal's.
+const FISH_OWN_SCHEME: &str = "\
+if set -q VEXEL_TERM_SCHEME
+    set -g fish_color_normal normal
+    set -g fish_color_command blue
+    set -g fish_color_keyword cyan
+    set -g fish_color_quote green
+    set -g fish_color_redirection cyan
+    set -g fish_color_end normal
+    set -g fish_color_error red
+    set -g fish_color_param normal
+    set -g fish_color_option cyan
+    set -g fish_color_comment normal --dim
+    set -g fish_color_selection --reverse
+    set -g fish_color_search_match --reverse
+    set -g fish_color_operator blue
+    set -g fish_color_escape cyan
+    set -g fish_color_autosuggestion normal --dim
+    set -g fish_color_cancel red
+    set -g fish_pager_color_progress normal --dim
+    set -g fish_pager_color_prefix blue --bold --underline
+    set -g fish_pager_color_completion normal
+    set -g fish_pager_color_description normal --dim
+    set -g fish_pager_color_selected_background --reverse
+    set -g fish_pager_color_selected_prefix normal --bold
+    set -g fish_pager_color_selected_completion normal --bold
+end
+";
 
 fn ensure_write(path: &Path, content: &str, written: &mut Vec<PathBuf>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -964,6 +995,19 @@ mod tests {
         let fish = render_fish_theme(&theme);
         assert!(fish.contains("set -g fish_color_command 8839ef"));
         assert!(fish.contains("set -g fish_color_quote 2c7a20"));
+        // Every colour of the theme has a counterpart for a terminal with its own scheme.
+        let (desktop, own) = fish
+            .split_once("if set -q VEXEL_TERM_SCHEME\n")
+            .expect("block for the terminal's own scheme");
+        for line in desktop.lines().filter(|l| l.starts_with("set -g ")) {
+            let var = line.split(' ').nth(2).unwrap();
+            let same = "fish_color_valid_path"; // only underlines
+            assert!(
+                var == same || own.contains(&format!("    set -g {var} ")),
+                "{var} keeps the desktop's colour"
+            );
+        }
+        assert!(own.ends_with("end\n"));
     }
 
     #[test]

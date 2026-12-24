@@ -153,8 +153,9 @@ impl PaneSession {
         rows: usize,
         command: Option<&[String]>,
         cwd: Option<&str>,
+        own_scheme: Option<&str>,
     ) -> std::io::Result<Self> {
-        let pty = Pty::spawn(cols as u16, rows as u16, command, cwd)?;
+        let pty = Pty::spawn(cols as u16, rows as u16, command, cwd, own_scheme)?;
         Ok(Self {
             id,
             pty,
@@ -243,8 +244,9 @@ impl TabSession {
         rows: usize,
         command: Option<&[String]>,
         cwd: Option<&str>,
+        own_scheme: Option<&str>,
     ) -> std::io::Result<Self> {
-        let pane = PaneSession::spawn(pane_id, cols, rows, command, cwd)?;
+        let pane = PaneSession::spawn(pane_id, cols, rows, command, cwd, own_scheme)?;
         Ok(Self {
             id: pane_id,
             tree: SplitNode::leaf(pane_id),
@@ -491,7 +493,8 @@ impl TermApp {
             self.cwd.clone()
         };
         let pane_id = self.alloc_pane_id();
-        match TabSession::spawn(pane_id, cols, rows, command, cwd.as_deref()) {
+        let own_scheme = own_scheme(&self.term_cfg);
+        match TabSession::spawn(pane_id, cols, rows, command, cwd.as_deref(), own_scheme) {
             Ok(mut tab) => {
                 for pane in &mut tab.panes {
                     pane.grid.set_max_scrollback(self.app_cfg.scrollback_lines);
@@ -554,7 +557,8 @@ impl TermApp {
 
         let new_pane_id = self.alloc_pane_id();
         let split_id = self.alloc_split_id();
-        match PaneSession::spawn(new_pane_id, cols, rows, None, cwd.as_deref()) {
+        let own_scheme = own_scheme(&self.term_cfg);
+        match PaneSession::spawn(new_pane_id, cols, rows, None, cwd.as_deref(), own_scheme) {
             Ok(mut pane) => {
                 pane.grid.set_max_scrollback(self.app_cfg.scrollback_lines);
                 if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
@@ -3315,6 +3319,14 @@ fn resolve_effective_font_pt(term_cfg: &TerminalConfig, fonts_cfg: &FontConfig) 
     pt.clamp(8.0, 24.0)
 }
 
+/// The colour scheme chosen for the terminal, if it does not follow the desktop theme.
+fn own_scheme(term_cfg: &TerminalConfig) -> Option<&str> {
+    term_cfg
+        .theme
+        .as_deref()
+        .filter(|name| TerminalPalette::preset(name).is_some())
+}
+
 fn load_initial_user_config() -> (TerminalConfig, FontConfig, Option<SystemTime>) {
     let mtime =
         user_config_path().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
@@ -3365,11 +3377,26 @@ fn main() {
 
     let cli = Cli::parse();
 
+    let (base_term_cfg, fonts_cfg, config_mtime) = load_initial_user_config();
+    let (mut app_cfg, app_cfg_mtime) = TermAppConfig::load();
+    if let Some(ref prof_name) = cli.profile {
+        app_cfg.select_profile(prof_name);
+    }
+    let term_cfg = app_cfg.resolve_terminal_config(&base_term_cfg);
+
     // Fork the shell PTY immediately (before Wayland init & Fontconfig scan) so Fish +
     // Starship boot in parallel on another core and the first prompt is ready by Frame #1!
     let start_command = cli.start_command().to_vec();
     let init_cmd = (!start_command.is_empty()).then_some(start_command.as_slice());
-    let pre_tab = TabSession::spawn(1, 100, 30, init_cmd, cli.cwd.as_deref()).ok();
+    let pre_tab = TabSession::spawn(
+        1,
+        100,
+        30,
+        init_cmd,
+        cli.cwd.as_deref(),
+        own_scheme(&term_cfg),
+    )
+    .ok();
     let has_pre_tab = pre_tab.is_some();
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
@@ -3389,12 +3416,6 @@ fn main() {
         DataDeviceManagerState::bind(&globals, &qh).expect("wl_data_device_manager unavailable");
 
     let mut theme = load_initial_theme();
-    let (base_term_cfg, fonts_cfg, config_mtime) = load_initial_user_config();
-    let (mut app_cfg, app_cfg_mtime) = TermAppConfig::load();
-    if let Some(ref prof_name) = cli.profile {
-        app_cfg.select_profile(prof_name);
-    }
-    let term_cfg = app_cfg.resolve_terminal_config(&base_term_cfg);
     apply_fonts_override(&mut theme, &fonts_cfg);
     let palette =
         TerminalPalette::from_preset_or_theme(term_cfg.theme.as_deref(), &theme, term_cfg.opacity);

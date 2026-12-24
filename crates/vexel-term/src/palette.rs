@@ -19,29 +19,38 @@ pub struct TerminalPalette {
 
 impl TerminalPalette {
     pub fn from_preset_or_theme(preset: Option<&str>, theme: &Theme, opacity: f32) -> Self {
-        let mut pal = match preset.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("catppuccin-mocha") => Self::catppuccin_mocha(),
-            Some("catppuccin-macchiato") => Self::catppuccin_macchiato(),
-            Some("catppuccin-frappe") => Self::catppuccin_frappe(),
-            Some("catppuccin-latte") => Self::catppuccin_latte(),
-            Some("tokyo-night") => Self::tokyo_night(),
-            Some("gruvbox-dark") => Self::gruvbox_dark(),
-            Some("nord") => Self::nord(),
-            Some("dracula") => Self::dracula(),
-            Some("one-dark") => Self::one_dark(),
-            Some("slate-carbon") => Self::slate_carbon(),
-            Some("crisp-daylight") => Self::crisp_daylight(),
-            _ => match theme.meta.id.as_str() {
-                "catppuccin-mocha" => Self::catppuccin_mocha(),
-                "catppuccin-macchiato" => Self::catppuccin_macchiato(),
-                "catppuccin-frappe" => Self::catppuccin_frappe(),
-                "catppuccin-latte" => Self::catppuccin_latte(),
-                _ => Self::derive_from_theme(theme),
-            },
-        };
+        let mut pal =
+            preset
+                .and_then(Self::preset)
+                .unwrap_or_else(|| match theme.meta.id.as_str() {
+                    "catppuccin-mocha" => Self::catppuccin_mocha(),
+                    "catppuccin-macchiato" => Self::catppuccin_macchiato(),
+                    "catppuccin-frappe" => Self::catppuccin_frappe(),
+                    "catppuccin-latte" => Self::catppuccin_latte(),
+                    _ => Self::derive_from_theme(theme),
+                });
         let alpha = (opacity.clamp(0.50, 1.00) * 255.0).round() as u8;
         pal.bg = pal.bg.with_alpha(alpha);
         pal
+    }
+
+    /// The colour scheme `name` of the terminal's own settings; `None` for anything else
+    /// ("system", unknown names), which follows the desktop theme.
+    pub fn preset(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "catppuccin-mocha" => Self::catppuccin_mocha(),
+            "catppuccin-macchiato" => Self::catppuccin_macchiato(),
+            "catppuccin-frappe" => Self::catppuccin_frappe(),
+            "catppuccin-latte" => Self::catppuccin_latte(),
+            "tokyo-night" => Self::tokyo_night(),
+            "gruvbox-dark" => Self::gruvbox_dark(),
+            "nord" => Self::nord(),
+            "dracula" => Self::dracula(),
+            "one-dark" => Self::one_dark(),
+            "slate-carbon" => Self::slate_carbon(),
+            "crisp-daylight" => Self::crisp_daylight(),
+            _ => return None,
+        })
     }
 
     fn derive_from_theme(theme: &Theme) -> Self {
@@ -380,5 +389,52 @@ impl TerminalPalette {
         }
         let gray = 8 + (idx - 232) * 10;
         Color::rgba(gray, gray, gray, 255)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            let ch = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `render_fish_theme` uses these colours in a terminal with a scheme of its own.
+    #[test]
+    fn shell_colours_are_legible_in_every_preset() {
+        for name in [
+            "catppuccin-mocha",
+            "catppuccin-macchiato",
+            "catppuccin-frappe",
+            "catppuccin-latte",
+            "tokyo-night",
+            "gruvbox-dark",
+            "nord",
+            "dracula",
+            "one-dark",
+            "slate-carbon",
+            "crisp-daylight",
+        ] {
+            let p = TerminalPalette::preset(name).unwrap();
+            assert!(contrast(p.fg, p.bg) >= 6.0, "{name}: text");
+            for (idx, what) in [(1, "red"), (2, "green"), (4, "blue"), (6, "cyan")] {
+                let c = contrast(p.ansi[idx], p.bg);
+                assert!(c >= 2.5, "{name}: {what} {c:.2}");
+            }
+        }
+        assert!(TerminalPalette::preset("system").is_none());
     }
 }
