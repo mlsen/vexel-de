@@ -1399,7 +1399,7 @@ impl TermApp {
         }
         let paste = match sym {
             Keysym::v | Keysym::V => ctrl && !alt,
-            Keysym::Insert | Keysym::KP_Insert => shift && !ctrl && !alt,
+            Keysym::Insert => shift && !ctrl && !alt,
             _ => false,
         };
         let event = if paste {
@@ -2062,8 +2062,9 @@ impl KeyboardHandler for TermApp {
         qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         serial: u32,
-        event: KeyEvent,
+        mut event: KeyEvent,
     ) {
+        event.keysym = without_numpad(event.keysym);
         self.last_serial = serial;
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
@@ -3175,6 +3176,24 @@ fn active_tab_after_close(active: usize, closed: usize, left: usize) -> usize {
     active.min(left.saturating_sub(1))
 }
 
+/// With Num Lock off the keys of the number pad move the cursor. They have keysyms of their
+/// own but mean the same as the keys between it and the letters.
+fn without_numpad(sym: Keysym) -> Keysym {
+    match sym {
+        Keysym::KP_Up => Keysym::Up,
+        Keysym::KP_Down => Keysym::Down,
+        Keysym::KP_Left => Keysym::Left,
+        Keysym::KP_Right => Keysym::Right,
+        Keysym::KP_Home => Keysym::Home,
+        Keysym::KP_End => Keysym::End,
+        Keysym::KP_Page_Up => Keysym::Page_Up,
+        Keysym::KP_Page_Down => Keysym::Page_Down,
+        Keysym::KP_Insert => Keysym::Insert,
+        Keysym::KP_Delete => Keysym::Delete,
+        _ => sym,
+    }
+}
+
 fn encode_key(
     sym: Keysym,
     utf8: Option<&str>,
@@ -3971,6 +3990,33 @@ mod tests {
         // The other one did not ask and gets nothing (`cat` would print it).
         tabs[1].panes[0].send_bytes(b"end");
         wait_for(&mut tabs[1], "readyend");
+    }
+
+    #[test]
+    fn number_pad_without_num_lock_moves_the_cursor() {
+        let send = |sym: Keysym, shift: bool, app_cursor: bool| {
+            let bytes = encode_key(without_numpad(sym), None, false, false, shift, app_cursor);
+            String::from_utf8(bytes.unwrap_or_default()).unwrap()
+        };
+        for (sym, want) in [
+            (Keysym::KP_Up, "\x1b[A"),
+            (Keysym::KP_Down, "\x1b[B"),
+            (Keysym::KP_Right, "\x1b[C"),
+            (Keysym::KP_Left, "\x1b[D"),
+            (Keysym::KP_Home, "\x1b[H"),
+            (Keysym::KP_End, "\x1b[F"),
+            (Keysym::KP_Insert, "\x1b[2~"),
+            (Keysym::KP_Delete, "\x1b[3~"),
+            (Keysym::KP_Page_Up, "\x1b[5~"),
+            (Keysym::KP_Page_Down, "\x1b[6~"),
+            (Keysym::KP_Enter, "\r"),
+        ] {
+            assert_eq!(send(sym, false, false), want, "{sym:?}");
+        }
+        assert_eq!(send(Keysym::KP_Up, false, true), "\x1bOA");
+        assert_eq!(send(Keysym::KP_Left, true, false), "\x1b[1;2D");
+        // With Num Lock on they are digits and stay what they are.
+        assert_eq!(without_numpad(Keysym::KP_8), Keysym::KP_8);
     }
 
     #[test]
