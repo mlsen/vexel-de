@@ -17,6 +17,13 @@ let
     cp -r ${pkgs.bibata-cursors}/share/icons/Bibata-Modern-Ice $out/share/icons/
   '';
 
+  # Opens the folder of a drive from udiskie's notification. In its own scope: a restart of the
+  # udiskie service would close the window otherwise.
+  openMountedDrive = pkgs.writeShellScript "vexel-open-mounted-drive" ''
+    exec ${pkgs.systemd}/bin/systemd-run --user --scope --collect --quiet --slice=app.slice \
+      -- ${pkgs.xdg-utils}/bin/xdg-open "$1"
+  '';
+
   # PDF previews for vexel-files: first page via pdftoppm, as a freedesktop
   # .thumbnailer (poppler itself ships none; evince's would pull in GTK).
   pdfThumbnailerBin = pkgs.writeShellScript "vexel-pdf-thumbnailer" ''
@@ -378,11 +385,23 @@ in
     # Headless removable-media auto-mounter with native VEXEL D-Bus notification toasts
     systemd.user.services.vexel-udiskie = lib.mkIf cfg.enableAutoMount {
       description = "VEXEL DE removable media auto-mounter (udiskie)";
-      wantedBy = [ "default.target" ];
-      after = [ "dbus.service" ];
+      # The session's environment (WAYLAND_DISPLAY, XDG_DATA_DIRS) is there once vexel-wm has
+      # started graphical-session.target; a click on a notification opens the file manager.
+      partOf = [ "graphical-session.target" ];
+      after = [
+        "dbus.service"
+        "graphical-session.target"
+      ];
+      wantedBy = [ "graphical-session.target" ];
       unitConfig.ConditionUser = "!@system";
+      # What the file manager is started with: a user unit only gets a minimal PATH otherwise.
+      path = [
+        "/run/wrappers"
+        "/etc/profiles/per-user/%u"
+        "/run/current-system/sw"
+      ];
       serviceConfig = {
-        ExecStart = "${pkgs.udiskie}/bin/udiskie --no-tray --notify --automount";
+        ExecStart = "${pkgs.udiskie}/bin/udiskie --no-tray --notify --automount --file-manager ${openMountedDrive}";
         Restart = "on-failure";
         RestartSec = 5;
       };
