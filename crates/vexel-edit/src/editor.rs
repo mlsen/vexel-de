@@ -53,6 +53,23 @@ impl VimMode {
     }
 }
 
+/// Where the keys of the arrow and page block take the cursor, alike in all modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Left,
+    Right,
+    WordPrev,
+    WordNext,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    LineStart,
+    LineEnd,
+    DocStart,
+    DocEnd,
+}
+
 /// What a file looked like when the buffer last read or wrote it. Another program that
 /// writes the file changes its time or size; one that replaces it (write a temporary file,
 /// rename it over the old one) changes the inode. A change of permissions changes none of
@@ -800,6 +817,40 @@ impl EditorBuffer {
     }
 
     // ---- Motions ----
+
+    /// Moves the cursor by a key; with `select` the selection follows it. Without, the
+    /// selection ends, except in Vim's visual modes, where every motion extends it.
+    pub fn navigate(&mut self, nav: Nav, select: bool, page: usize) {
+        if select {
+            if self.visual_anchor.is_none() {
+                self.visual_anchor = Some((self.row, self.col));
+                self.mode = VimMode::Visual;
+            }
+        } else if self.cua || self.mode == VimMode::Insert {
+            self.clear_selection();
+        }
+        match nav {
+            Nav::Left => self.move_left(),
+            Nav::Right => self.move_right(),
+            Nav::WordPrev => self.move_word_prev(),
+            Nav::WordNext => self.move_word_next(),
+            Nav::Up => self.move_up(1),
+            Nav::Down => self.move_down(1),
+            Nav::PageUp => self.move_up(page),
+            Nav::PageDown => self.move_down(page),
+            Nav::LineStart => self.move_line_start(),
+            Nav::LineEnd => self.move_line_end(),
+            Nav::DocStart => {
+                self.row = 0;
+                self.col = 0;
+            }
+            Nav::DocEnd => {
+                self.row = self.lines.len().saturating_sub(1);
+                self.move_line_end();
+            }
+        }
+    }
+
     pub fn move_left(&mut self) {
         self.col = self.col.saturating_sub(1);
     }
@@ -861,7 +912,7 @@ impl EditorBuffer {
             self.col = 0;
             self.move_first_non_blank();
         } else {
-            self.col = c.min(line.len().saturating_sub(1));
+            self.col = c.min(self.last_col(line.len()));
         }
     }
 
@@ -875,8 +926,12 @@ impl EditorBuffer {
             return;
         }
         let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-        let mut c = self.col.min(line.len().saturating_sub(1));
-        c = c.saturating_sub(1);
+        // From behind the last character it is the one to look at first.
+        let mut c = self.col.min(line.len()).saturating_sub(1);
+        if line.is_empty() {
+            self.col = 0;
+            return;
+        }
         while c > 0 && line[c].is_whitespace() {
             c -= 1;
         }
@@ -2152,6 +2207,52 @@ mod tests {
         select(&mut buf, (0, 1), (0, 3));
         assert!(buf.undo());
         assert_eq!(buf.mode, VimMode::Normal);
+    }
+
+    #[test]
+    fn page_document_and_word_keys_work_while_writing() {
+        for cua in [true, false] {
+            let mut buf = buffer_with(cua, &["one two", "", "three", "last a"]);
+            buf.enter_insert();
+            buf.navigate(Nav::PageDown, false, 2);
+            assert_eq!(buf.row, 2);
+            buf.navigate(Nav::PageUp, false, 20);
+            assert_eq!(buf.row, 0);
+            buf.navigate(Nav::DocEnd, false, 2);
+            assert_eq!((buf.row, buf.col), (3, 6));
+            // From behind a word of one letter to its start, not past it.
+            buf.navigate(Nav::WordPrev, false, 2);
+            assert_eq!(buf.col, 5);
+            // Behind the last word, so that typing goes on there.
+            buf.navigate(Nav::WordNext, false, 2);
+            buf.type_text("b");
+            assert_eq!(buf.lines[3], "last ab");
+            buf.navigate(Nav::DocStart, false, 2);
+            assert_eq!((buf.row, buf.col), (0, 0));
+        }
+    }
+
+    #[test]
+    fn moving_on_without_shift_ends_a_selection_in_standard_mode() {
+        let mut buf = buffer_with(true, &["one two"]);
+        buf.navigate(Nav::WordNext, true, 2);
+        assert_eq!(buf.selection(), Some(((0, 0), (0, 4))));
+        buf.navigate(Nav::WordNext, false, 2);
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.mode, VimMode::Insert);
+        buf.type_text("!");
+        assert_eq!(buf.lines, ["one two!"]);
+
+        let mut buf = buffer_with(true, &["one", "two", "three"]);
+        buf.navigate(Nav::DocEnd, true, 2);
+        assert!(buf.delete_selection());
+        assert_eq!(buf.lines, [""]);
+
+        // Vim: motions extend a visual selection, writing ends it.
+        let mut buf = buffer_with(false, &["one two three"]);
+        select(&mut buf, (0, 0), (0, 0));
+        buf.navigate(Nav::WordNext, false, 2);
+        assert_eq!(buf.selection(), Some(((0, 0), (0, 5))));
     }
 
     #[test]

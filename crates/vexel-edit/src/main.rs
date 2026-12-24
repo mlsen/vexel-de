@@ -48,8 +48,8 @@ use wayland_client::{
 };
 
 use crate::editor::{
-    read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, ProjectEntry, ProjectHit,
-    SaveConflict, VimMode,
+    read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, Nav, ProjectEntry,
+    ProjectHit, SaveConflict, VimMode,
 };
 use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
 
@@ -692,6 +692,20 @@ impl EditApp {
             }
         }
 
+        // Arrow and page keys move through the text unless a bar has the keyboard
+        if !matches!(mode, VimMode::Command | VimMode::Search) {
+            if let Some(nav) = nav_for_key(sym, ctrl) {
+                let page = self.renderer.visible_rows.saturating_sub(2).max(6);
+                self.buf_mut().navigate(nav, shift, page);
+                self.sync_visible();
+                self.dirty = true;
+                return !matches!(
+                    nav,
+                    Nav::LineStart | Nav::LineEnd | Nav::DocStart | Nav::DocEnd
+                );
+            }
+        }
+
         // Global shortcuts (work in any mode)
         if ctrl {
             match sym {
@@ -796,32 +810,6 @@ impl EditApp {
                     self.dirty = true;
                     return false;
                 }
-                Keysym::Left if !matches!(mode, VimMode::Command | VimMode::Search) => {
-                    if shift && self.buf().visual_anchor.is_none() {
-                        let pos = (self.buf().row, self.buf().col);
-                        self.buf_mut().visual_anchor = Some(pos);
-                        self.buf_mut().mode = VimMode::Visual;
-                    } else if !shift {
-                        self.buf_mut().visual_anchor = None;
-                    }
-                    self.buf_mut().move_word_prev();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
-                Keysym::Right if !matches!(mode, VimMode::Command | VimMode::Search) => {
-                    if shift && self.buf().visual_anchor.is_none() {
-                        let pos = (self.buf().row, self.buf().col);
-                        self.buf_mut().visual_anchor = Some(pos);
-                        self.buf_mut().mode = VimMode::Visual;
-                    } else if !shift {
-                        self.buf_mut().visual_anchor = None;
-                    }
-                    self.buf_mut().move_word_next();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
                 Keysym::r | Keysym::R if mode == VimMode::Normal => {
                     if self.buf_mut().redo() {
                         self.set_status("Redo");
@@ -920,37 +908,13 @@ impl EditApp {
         if mode == VimMode::Insert
             || (self.cua_mode && matches!(mode, VimMode::Visual | VimMode::VisualLine))
         {
-            if matches!(
-                sym,
-                Keysym::Left
-                    | Keysym::Right
-                    | Keysym::Up
-                    | Keysym::Down
-                    | Keysym::Home
-                    | Keysym::End
-            ) {
-                if shift {
-                    if self.buf().visual_anchor.is_none() {
-                        let pos = (self.buf().row, self.buf().col);
-                        self.buf_mut().visual_anchor = Some(pos);
-                        self.buf_mut().mode = VimMode::Visual;
-                    }
-                } else if self.buf().visual_anchor.is_some() {
-                    self.buf_mut().visual_anchor = None;
-                    if self.cua_mode {
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
-                }
-            }
             match sym {
                 Keysym::Escape => {
-                    self.buf_mut().visual_anchor = None;
+                    self.buf_mut().clear_selection();
                     if !self.cua_mode {
                         self.buf_mut().mode = VimMode::Normal;
                         self.buf_mut().move_left();
                         self.buf_mut().clamp_cursor();
-                    } else {
-                        self.buf_mut().mode = VimMode::Insert;
                     }
                     self.dirty = true;
                     return false;
@@ -984,42 +948,6 @@ impl EditApp {
                     self.dirty = true;
                     return true;
                 }
-                Keysym::Left => {
-                    self.buf_mut().move_left();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
-                Keysym::Right => {
-                    self.buf_mut().move_right();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
-                Keysym::Up => {
-                    self.buf_mut().move_up(1);
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
-                Keysym::Down => {
-                    self.buf_mut().move_down(1);
-                    self.sync_visible();
-                    self.dirty = true;
-                    return true;
-                }
-                Keysym::Home => {
-                    self.buf_mut().move_line_start();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return false;
-                }
-                Keysym::End => {
-                    self.buf_mut().move_line_end();
-                    self.sync_visible();
-                    self.dirty = true;
-                    return false;
-                }
                 Keysym::F3 => {
                     self.buf_mut().clear_selection();
                     if !self.buf_mut().search_next(!shift) {
@@ -1047,64 +975,11 @@ impl EditApp {
         }
 
         // NORMAL / VISUAL / VISUAL-LINE modes
-        let page = self.renderer.visible_rows.saturating_sub(2).max(6);
-        match sym {
-            Keysym::Escape => {
-                self.buf_mut().mode = VimMode::Normal;
-                self.buf_mut().pending_op = None;
-                self.buf_mut().visual_anchor = None;
-                self.dirty = true;
-                return false;
-            }
-            Keysym::Left => {
-                self.buf_mut().move_left();
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Right => {
-                self.buf_mut().move_right();
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Up => {
-                self.buf_mut().move_up(1);
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Down => {
-                self.buf_mut().move_down(1);
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Page_Up => {
-                self.buf_mut().move_up(page);
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Page_Down => {
-                self.buf_mut().move_down(page);
-                self.sync_visible();
-                self.dirty = true;
-                return true;
-            }
-            Keysym::Home => {
-                self.buf_mut().move_line_start();
-                self.sync_visible();
-                self.dirty = true;
-                return false;
-            }
-            Keysym::End => {
-                self.buf_mut().move_line_end();
-                self.sync_visible();
-                self.dirty = true;
-                return false;
-            }
-            _ => {}
+        if sym == Keysym::Escape {
+            self.buf_mut().clear_selection();
+            self.buf_mut().pending_op = None;
+            self.dirty = true;
+            return false;
         }
 
         let Some(ch) = utf8.and_then(|s| s.chars().next()) else {
@@ -2063,6 +1938,24 @@ impl ProvidesRegistryState for EditApp {
 fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
     let active = if closed < active { active - 1 } else { active };
     active.min(left.saturating_sub(1))
+}
+
+fn nav_for_key(sym: Keysym, ctrl: bool) -> Option<Nav> {
+    Some(match sym {
+        Keysym::Left if ctrl => Nav::WordPrev,
+        Keysym::Left => Nav::Left,
+        Keysym::Right if ctrl => Nav::WordNext,
+        Keysym::Right => Nav::Right,
+        Keysym::Up => Nav::Up,
+        Keysym::Down => Nav::Down,
+        Keysym::Page_Up => Nav::PageUp,
+        Keysym::Page_Down => Nav::PageDown,
+        Keysym::Home if ctrl => Nav::DocStart,
+        Keysym::Home => Nav::LineStart,
+        Keysym::End if ctrl => Nav::DocEnd,
+        Keysym::End => Nav::LineEnd,
+        _ => return None,
+    })
 }
 
 /// Whether Ctrl+V goes into the text: not while the command or search bar has the keyboard.
