@@ -166,11 +166,7 @@ impl EditApp {
         buf.show_numbers = cfg.show_numbers;
         buf.relative_numbers = cfg.relative_numbers;
         buf.trim_trailing_whitespace = cfg.trim_trailing_whitespace;
-        if cfg.cua_mode && buf.mode == VimMode::Normal {
-            buf.mode = VimMode::Insert;
-        } else if !cfg.cua_mode && buf.mode == VimMode::Insert {
-            buf.mode = VimMode::Normal;
-        }
+        buf.set_cua(cfg.cua_mode);
     }
 
     fn apply_app_cfg(&mut self, save: bool) {
@@ -491,19 +487,8 @@ impl EditApp {
 
     fn toggle_key_mode(&mut self) {
         self.cua_mode = !self.cua_mode;
-        if self.cua_mode {
-            for t in &mut self.tabs {
-                if t.mode == VimMode::Normal {
-                    t.mode = VimMode::Insert;
-                }
-            }
-        } else {
-            for t in &mut self.tabs {
-                if t.mode == VimMode::Insert {
-                    t.mode = VimMode::Normal;
-                    t.clamp_cursor();
-                }
-            }
+        for t in &mut self.tabs {
+            t.set_cua(self.cua_mode);
         }
         self.dirty = true;
     }
@@ -1029,7 +1014,7 @@ impl EditApp {
                         self.buf_mut().mode = VimMode::Insert;
                     }
                     let spaces = " ".repeat(self.app_cfg.tab_width.clamp(1, 8));
-                    self.buf_mut().insert_str(&spaces);
+                    self.buf_mut().type_text(&spaces);
                     self.sync_visible();
                     self.dirty = true;
                     return true;
@@ -1086,11 +1071,8 @@ impl EditApp {
                                 if self.buf().visual_anchor.is_some() {
                                     self.buf_mut().yank_or_delete_visual(true);
                                     self.buf_mut().mode = VimMode::Insert;
-                                } else if self.cua_mode {
-                                    let is_break = clean.chars().any(|c| c.is_whitespace());
-                                    self.buf_mut().push_undo_coalesced(is_break);
                                 }
-                                self.buf_mut().insert_str(&clean);
+                                self.buf_mut().type_text(&clean);
                                 self.sync_visible();
                                 self.dirty = true;
                                 return true;

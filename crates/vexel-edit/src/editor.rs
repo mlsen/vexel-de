@@ -138,6 +138,13 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
     }))
 }
 
+/// What the user does to the text key by key. Runs of one kind are undone together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Type,
+    Erase,
+}
+
 /// Undo state. Lines are shared (`Arc<str>`) with the previous snapshot wherever they are
 /// unchanged, so a snapshot costs one pointer per line plus only the lines that actually
 /// changed, instead of a deep copy of the whole buffer.
@@ -161,6 +168,8 @@ pub struct EditorBuffer {
     pub scroll_col: usize,
     pub modified: bool,
 
+    /// Standard (CUA) editing instead of Vim's modes, see [`Self::set_cua`].
+    cua: bool,
     pub mode: VimMode,
     pub pending_op: Option<char>, // 'd', 'y', 'g'
     pub visual_anchor: Option<(usize, usize)>,
@@ -181,7 +190,10 @@ pub struct EditorBuffer {
     /// Lines of the most recent snapshot, used to share unchanged lines with the next one.
     shared_lines: Vec<Arc<str>>,
     saved_undo_depth: Option<usize>,
-    last_cua_undo: Option<(std::time::Instant, usize)>,
+    /// The newest undo step belongs to the edit in progress. Cleared where the text must
+    /// stay reachable as it is (saved, undone): the next edit takes a new step.
+    undo_open: bool,
+    last_cua_undo: Option<(std::time::Instant, usize, EditKind)>,
     /// The file uses `\r\n` line endings; saving writes them again.
     crlf: bool,
     /// The file did not end with a line break; saving does not add one.
@@ -209,6 +221,7 @@ impl EditorBuffer {
             scroll_row: 0,
             scroll_col: 0,
             modified: false,
+            cua: false,
             mode: VimMode::Normal,
             pending_op: None,
             visual_anchor: None,
@@ -225,6 +238,7 @@ impl EditorBuffer {
             undo_bytes: 0,
             shared_lines: Vec::new(),
             saved_undo_depth: Some(0),
+            undo_open: false,
             last_cua_undo: None,
             crlf: false,
             no_final_newline: false,
@@ -233,6 +247,20 @@ impl EditorBuffer {
             disk_dismissed: None,
             disk_missing: false,
         }
+    }
+
+    /// Switches between standard and Vim editing.
+    pub fn set_cua(&mut self, cua: bool) {
+        if self.cua == cua {
+            return;
+        }
+        self.cua = cua;
+        if cua && self.mode == VimMode::Normal {
+            self.mode = VimMode::Insert;
+        } else if !cua && self.mode == VimMode::Insert {
+            self.mode = VimMode::Normal;
+        }
+        self.clamp_cursor();
     }
 
     pub fn from_file(path: PathBuf) -> Result<Self, String> {
@@ -347,6 +375,7 @@ impl EditorBuffer {
         self.take_loaded(loaded);
         self.modified = false;
         self.saved_undo_depth = Some(self.undo_stack.len());
+        self.undo_open = false;
         self.visual_anchor = None;
         if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
             self.mode = VimMode::Normal;
@@ -475,6 +504,7 @@ impl EditorBuffer {
         self.set_disk(fs::metadata(path).ok().map(|m| DiskStamp::of(&m)));
         self.modified = false;
         self.saved_undo_depth = Some(self.undo_stack.len());
+        self.undo_open = false;
         self.refresh_git_diff();
         vexel_i18n::tf(
             "edit.written_lines",
@@ -535,6 +565,7 @@ impl EditorBuffer {
         self.push_undo_snapshot(snap);
         self.redo_stack.clear();
         self.last_cua_undo = None;
+        self.undo_open = true;
     }
 
     fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
@@ -595,21 +626,29 @@ impl EditorBuffer {
         self.shared_lines = snap.lines;
     }
 
-    /// Coalesced undo snapshot for CUA character-by-character typing: groups rapid typing on
-    /// the same row into word/pause chunks instead of cloning the whole buffer on every keystroke!
-    pub fn push_undo_coalesced(&mut self, break_boundary: bool) {
+    /// Makes sure the text as it is now can be brought back, before a key changes it.
+    ///
+    /// Vim: one step per visit to INSERT mode, the command that starts it takes the
+    /// snapshot. Standard: runs of typing or of erasing on one row, cut at pauses and at
+    /// `boundary`, instead of a snapshot per key.
+    fn begin_edit(&mut self, kind: EditKind, boundary: bool) {
         let now = std::time::Instant::now();
-        let need_new = break_boundary
-            || match self.last_cua_undo {
-                Some((t, r)) => {
-                    r != self.row || now.duration_since(t) >= std::time::Duration::from_millis(650)
-                }
-                None => true,
-            };
-        if need_new {
+        let same_run = !boundary
+            && self.last_cua_undo.is_some_and(|(t, row, k)| {
+                k == kind
+                    && row == self.row
+                    && now.duration_since(t) < std::time::Duration::from_millis(650)
+            });
+        if !self.undo_open || (self.cua && !same_run) {
             self.push_undo();
         }
-        self.last_cua_undo = Some((now, self.row));
+        self.last_cua_undo = Some((now, self.row, kind));
+    }
+
+    /// Text that comes from the keyboard.
+    pub fn type_text(&mut self, txt: &str) {
+        self.begin_edit(EditKind::Type, txt.chars().any(char::is_whitespace));
+        self.insert_str(txt);
     }
 
     pub fn undo(&mut self) -> bool {
@@ -621,6 +660,7 @@ impl EditorBuffer {
         self.restore_snapshot(prev);
         self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
+        self.undo_open = false;
         self.clamp_cursor();
         true
     }
@@ -634,6 +674,7 @@ impl EditorBuffer {
         self.restore_snapshot(next);
         self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
+        self.undo_open = false;
         self.clamp_cursor();
         true
     }
@@ -845,7 +886,7 @@ impl EditorBuffer {
     }
 
     // ---- Insert / Editing operations ----
-    pub fn insert_str(&mut self, txt: &str) {
+    fn insert_str(&mut self, txt: &str) {
         if txt.is_empty() {
             return;
         }
@@ -991,6 +1032,7 @@ impl EditorBuffer {
 
     pub fn backspace(&mut self) {
         if self.col > 0 {
+            self.begin_edit(EditKind::Erase, false);
             let b0 = Self::byte_idx(&self.lines[self.row], self.col - 1);
             let b1 = Self::byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].replace_range(b0..b1, "");
@@ -1911,6 +1953,89 @@ mod tests {
         assert!(buf.redo());
         assert_eq!(buf.lines, final_lines);
         assert!(!buf.redo());
+    }
+
+    fn buffer_with(cua: bool, lines: &[&str]) -> EditorBuffer {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = lines.iter().map(|l| l.to_string()).collect();
+        buf.set_cua(cua);
+        buf
+    }
+
+    #[test]
+    fn erased_text_comes_back_in_standard_mode() {
+        let mut buf = buffer_with(true, &["hello world"]);
+        buf.move_line_end();
+        for _ in 0..6 {
+            buf.backspace();
+        }
+        assert_eq!(buf.lines, ["hello"]);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["hello world"]);
+        assert!(!buf.undo(), "one run of erasing is one step");
+
+        // Typing and erasing right after each other are two steps.
+        buf.move_line_end();
+        buf.type_text("!");
+        buf.type_text("?");
+        buf.backspace();
+        buf.backspace();
+        buf.backspace();
+        assert_eq!(buf.lines, ["hello worl"]);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["hello world!?"]);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["hello world"]);
+    }
+
+    #[test]
+    fn an_edit_after_undo_cannot_be_overwritten_by_redo() {
+        for cua in [true, false] {
+            let mut buf = buffer_with(cua, &["abc"]);
+            buf.mode = VimMode::Insert;
+            buf.move_line_end();
+            buf.push_undo();
+            buf.type_text("X");
+            assert!(buf.undo());
+            buf.mode = VimMode::Insert;
+            buf.move_line_end();
+            buf.backspace();
+            buf.backspace();
+            assert_eq!(buf.lines, ["a"]);
+            assert!(!buf.redo(), "cua: {cua}");
+            assert_eq!(buf.lines, ["a"]);
+            assert!(buf.undo());
+            assert_eq!(buf.lines, ["abc"]);
+        }
+    }
+
+    #[test]
+    fn typing_on_after_saving_counts_as_unsaved_whatever_is_undone() {
+        let dir = save_dir("saved-state");
+        for cua in [true, false] {
+            let path = dir.join(format!("cua-{cua}.txt"));
+            fs::write(&path, "abc\n").unwrap();
+            let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+            buf.set_cua(cua);
+            // Vim: `A`, type, Ctrl+S, type on without leaving INSERT mode.
+            buf.push_undo();
+            buf.mode = VimMode::Insert;
+            buf.move_line_end();
+            buf.type_text("1");
+            buf.save(None).unwrap();
+            assert!(!buf.modified);
+            buf.type_text("2");
+            assert!(buf.modified);
+            // Back to what the file holds, and forward again.
+            assert!(buf.undo());
+            assert_eq!(buf.lines, ["abc1"]);
+            assert!(!buf.modified);
+            assert!(buf.redo());
+            assert_eq!(buf.lines, ["abc12"]);
+            assert!(buf.modified, "cua: {cua}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "abc1\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
