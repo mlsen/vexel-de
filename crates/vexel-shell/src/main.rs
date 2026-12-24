@@ -588,7 +588,9 @@ impl ShellApp {
                 moved = true;
             }
         }
-        if moved && self.toast_stack.take().is_some() {
+        if moved {
+            // The surface may be gone already, along with the monitor it was on.
+            self.toast_stack = None;
             self.sync_toast_surface(qh);
         }
     }
@@ -2762,6 +2764,8 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         }
                         app.sync_theme_from_wm();
                         app.sync_primary_output(qh);
+                        // Another font breaks the lines elsewhere.
+                        app.sync_toast_surface(qh);
                         app.sync_kb_layout_from_wm();
                         app.last_theme_poll = Instant::now();
                     } else if let Some(rest) = trimmed.strip_prefix("locale_changed") {
@@ -2801,6 +2805,8 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         // Also sent when monitors were plugged in or arranged differently.
                         app.sync_theme_from_wm();
                         app.sync_primary_output(qh);
+                        // Another font breaks the lines elsewhere.
+                        app.sync_toast_surface(qh);
                         app.last_theme_poll = Instant::now();
                     } else if trimmed == "windows_changed" {
                         app.sync_windows_from_wm();

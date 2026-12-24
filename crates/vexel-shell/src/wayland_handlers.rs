@@ -143,6 +143,7 @@ impl LayerShellHandler for ShellApp {
             .unwrap_or(false)
         {
             self.toast_stack = None;
+            self.notifications.forget_hover();
         } else if self
             .popup_menu
             .as_ref()
