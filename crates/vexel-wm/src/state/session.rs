@@ -280,9 +280,10 @@ impl VexelState {
 
     fn run_session_autostart(&self) {
         // Guard against re-spawning autostart apps when vexel-wm hot-restarts in the same login session
-        let marker = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .map(|d| d.join("vexel-autostart.done"));
+        let marker = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| {
+            let session = std::env::var("XDG_SESSION_ID").ok();
+            autostart_marker(Path::new(&dir), session.as_deref())
+        });
         if let Some(ref m) = marker {
             if m.exists() {
                 info!(marker = %m.display(), "skipping session autostart (already ran in this session)");
@@ -884,6 +885,16 @@ impl VexelState {
     }
 }
 
+/// The file that says autostart already ran in login session `session`. The runtime directory
+/// belongs to the user, not to the session: it outlives a quick logout and login, and any
+/// other session (SSH, a console) keeps it alive for good.
+fn autostart_marker(runtime_dir: &Path, session: Option<&str>) -> PathBuf {
+    match session.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())) {
+        Some(id) => runtime_dir.join(format!("vexel-autostart-{id}.done")),
+        None => runtime_dir.join("vexel-autostart.done"),
+    }
+}
+
 /// Systemd unit name for a launched app: `app-vexel-<name>-<pid>.scope`.
 /// Only `[A-Za-z0-9:_.-]` are valid in unit names; everything else becomes `_`, and the
 /// name part is capped so the unit stays far below systemd's 255-byte limit.
@@ -1004,7 +1015,20 @@ pub fn load_vexel_config(
 
 #[cfg(test)]
 mod app_scope_tests {
-    use super::app_scope_unit_name;
+    use super::{app_scope_unit_name, autostart_marker};
+
+    #[test]
+    fn autostart_runs_once_per_login_session() {
+        let dir = std::path::Path::new("/run/user/1000");
+        let first = autostart_marker(dir, Some("3"));
+        assert_eq!(first, autostart_marker(dir, Some("3")), "WM restarted");
+        assert_ne!(first, autostart_marker(dir, Some("5")), "logged in again");
+        // No session manager, or an id that is no plain name: one marker for all.
+        assert_eq!(
+            autostart_marker(dir, None),
+            autostart_marker(dir, Some("../x"))
+        );
+    }
 
     #[test]
     fn app_scope_names_are_valid_systemd_unit_names() {
