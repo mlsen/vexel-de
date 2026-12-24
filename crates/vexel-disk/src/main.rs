@@ -130,6 +130,9 @@ struct DiskApp {
     worker: DiskWorker,
     scanning: Option<ScanProgress>,
     removed_while_scanning: Vec<PathBuf>,
+    /// What the worker is deleting or moving to the trash right now, or will next.
+    removing: Vec<PathBuf>,
+    removing_since: Instant,
     cleanup_entries: Vec<CleanupEntry>,
     cleanup_loaded: bool,
     cleanup_busy: Option<(String, Instant)>,
@@ -269,6 +272,9 @@ impl DiskApp {
         let (Some(node), Some(path)) = (tree.node(node_id), tree.full_path(node_id)) else {
             return;
         };
+        if self.removing.iter().any(|r| path.starts_with(r)) {
+            return;
+        }
         self.pending_confirm = Some(PendingConfirm::Remove {
             path,
             size: node.size_bytes,
@@ -317,6 +323,10 @@ impl DiskApp {
             PendingConfirm::Remove {
                 path, permanent, ..
             } => {
+                if self.removing.is_empty() {
+                    self.removing_since = Instant::now();
+                }
+                self.removing.push(path.clone());
                 self.worker.send(WorkerCmd::RemovePath { path, permanent });
                 self.dirty = true;
             }
@@ -482,25 +492,29 @@ impl DiskApp {
                     path,
                     permanent,
                     result,
-                } => match result {
-                    Ok(()) => {
-                        self.forget_removed(&path);
-                        if self.scanning.is_some() {
-                            self.removed_while_scanning.push(path.clone());
+                } => {
+                    self.removing.retain(|r| *r != path);
+                    self.dirty = true;
+                    match result {
+                        Ok(()) => {
+                            self.forget_removed(&path);
+                            if self.scanning.is_some() {
+                                self.removed_while_scanning.push(path.clone());
+                            }
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let key = if permanent {
+                                "disk.status.deleted"
+                            } else {
+                                "disk.status.trashed"
+                            };
+                            self.set_status(vexel_i18n::tf(key, &[("name", &name)]), false);
                         }
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        let key = if permanent {
-                            "disk.status.deleted"
-                        } else {
-                            "disk.status.trashed"
-                        };
-                        self.set_status(vexel_i18n::tf(key, &[("name", &name)]), false);
+                        Err(err) => self.set_status(err, true),
                     }
-                    Err(err) => self.set_status(err, true),
-                },
+                }
                 WorkerEvent::ScanProgress {
                     path,
                     bytes,
@@ -682,6 +696,18 @@ impl DiskApp {
             None => (None, 0.0),
         };
 
+        // Looked up each time: the ids change with every scan.
+        let removing: Vec<usize> = match &self.tree {
+            Some(tree) => (self.removing.iter())
+                .filter_map(|path| tree.find_path(path))
+                .collect(),
+            None => Vec::new(),
+        };
+        let removing_label = self.removing.first().map(|path| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            vexel_i18n::tf("disk.status.removing", &[("name", &name.to_string_lossy())])
+        });
+
         let view = RenderView {
             theme: &self.theme,
             tab: self.tab,
@@ -699,6 +725,9 @@ impl DiskApp {
             cleanup_entries: &self.cleanup_entries,
             cleanup_busy,
             cleanup_elapsed_secs,
+            removing: &removing,
+            removing_label: removing_label.as_deref(),
+            removing_elapsed_secs: self.removing_since.elapsed().as_secs_f32(),
             snapshots: &self.snapshots,
             snapshots_loaded: self.snapshots_loaded,
             status_msg: &self.status_msg,
@@ -1264,6 +1293,8 @@ fn main() {
             started: Instant::now(),
         }),
         removed_while_scanning: Vec::new(),
+        removing: Vec::new(),
+        removing_since: Instant::now(),
         cleanup_entries: Vec::new(),
         cleanup_loaded: false,
         cleanup_busy: None,
@@ -1310,7 +1341,7 @@ fn main() {
 
         // Spinner + scan counters: ~8 fps, footer damage only, and only once the previous
         // frame was shown (no frame callback = hidden window = no animation).
-        let busy = app.scanning.is_some() || app.cleanup_busy.is_some();
+        let busy = app.scanning.is_some() || app.cleanup_busy.is_some() || !app.removing.is_empty();
         if busy
             && app.frame_pending_since.is_none()
             && app.last_spinner_tick.elapsed() >= SPINNER_FRAME

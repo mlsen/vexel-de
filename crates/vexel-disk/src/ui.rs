@@ -93,6 +93,10 @@ pub struct RenderView<'a> {
     pub cleanup_entries: &'a [CleanupEntry],
     pub cleanup_busy: Option<&'a str>,
     pub cleanup_elapsed_secs: f32,
+    /// Entries that are being deleted or moved to the trash.
+    pub removing: &'a [usize],
+    pub removing_label: Option<&'a str>,
+    pub removing_elapsed_secs: f32,
     pub snapshots: &'a [HomeSnapshot],
     pub snapshots_loaded: bool,
     pub status_msg: &'a str,
@@ -100,6 +104,17 @@ pub struct RenderView<'a> {
     pub list_sb_hovered: bool,
     pub list_sb_dragging: bool,
     pub modal: Option<ModalInfo<'a>>,
+}
+
+impl RenderView<'_> {
+    /// Whether the entry, or a folder above it, is being removed.
+    fn is_removing(&self, node_id: usize) -> bool {
+        self.tree.is_some_and(|tree| {
+            self.removing
+                .iter()
+                .any(|&removed| tree.is_within(node_id, removed))
+        })
+    }
 }
 
 pub struct DiskRenderer {
@@ -647,8 +662,9 @@ impl DiskRenderer {
 
         let mut right_x = main_x + main_w - pad;
         if view.tab == DiskTab::Analyze {
-            let can_act =
-                view.scanning.is_none() && view.selected_node.is_some() && view.tree.is_some();
+            let can_act = view.scanning.is_none()
+                && view.tree.is_some()
+                && view.selected_node.is_some_and(|id| !view.is_removing(id));
             let btns: [(DiskHit, &str, bool); 4] = [
                 (DiskHit::DeletePerm, "disk.action.delete", true),
                 (DiskHit::MoveToTrash, "disk.action.trash", false),
@@ -727,6 +743,13 @@ impl DiskRenderer {
 
         // Left side of footer: spinner/progress OR status message OR scan stats
         let mut status_x = main_x + pad;
+        let has_error = view.status_is_err && !view.status_msg.is_empty();
+        let busy = match (view.cleanup_busy, view.removing_label) {
+            (Some(label), _) => Some((label, view.cleanup_elapsed_secs)),
+            // An error (say of the entry before) is not hidden while the next one goes.
+            (None, Some(label)) if !has_error => Some((label, view.removing_elapsed_secs)),
+            _ => None,
+        };
         if let Some(ref prog) = view.scanning {
             let sp_r = (6.5 * s).clamp(5.0, 10.0);
             draw_spinner(
@@ -763,7 +786,7 @@ impl DiskRenderer {
                     align: TextAlign::Left,
                 },
             );
-        } else if let Some(busy_lbl) = view.cleanup_busy {
+        } else if let Some((busy_lbl, elapsed_secs)) = busy {
             let sp_r = (6.5 * s).clamp(5.0, 10.0);
             draw_spinner(
                 canvas,
@@ -771,7 +794,7 @@ impl DiskRenderer {
                 foot_y as f32 + footer_h as f32 * 0.5,
                 sp_r,
                 (1.8 * s).max(1.5),
-                view.cleanup_elapsed_secs,
+                elapsed_secs,
                 accent,
             );
             status_x += (sp_r * 2.0 + 8.0 * s).round() as i32;
@@ -1715,6 +1738,7 @@ impl DiskRenderer {
                     let hit = DiskHit::TableRow(cid);
                     let is_sel = view.selected_node == Some(cid);
                     let is_hov = view.hovered == Some(&hit) || view.hovered_node == Some(cid);
+                    let is_removing = view.is_removing(cid);
 
                     if is_sel {
                         canvas.fill_rounded_rect(
@@ -1765,10 +1789,37 @@ impl DiskRenderer {
                             monospace: false,
                             size: sub_sz * 0.94,
                             bold: child.is_dir || is_sel,
-                            color: if is_sel { accent } else { text_pri },
+                            color: if is_removing {
+                                text_mut
+                            } else if is_sel {
+                                accent
+                            } else {
+                                text_pri
+                            },
                             align: TextAlign::Left,
                         },
                     );
+                    self.hit_zones.push((rect, hit));
+
+                    if is_removing {
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &vexel_i18n::t("disk.status.removing_row"),
+                            col_bar_x,
+                            ry,
+                            col_bar_w + col_size_w + col_items_w,
+                            row_h,
+                            TextStyle {
+                                font_family: Some(ui_font),
+                                monospace: false,
+                                size: tiny_sz,
+                                bold: false,
+                                color: text_mut,
+                                align: TextAlign::Left,
+                            },
+                        );
+                        continue;
+                    }
 
                     // Proportion bar + percentage
                     let frac =
@@ -1842,8 +1893,6 @@ impl DiskRenderer {
                             align: TextAlign::Right,
                         },
                     );
-
-                    self.hit_zones.push((rect, hit));
                 }
 
                 if total_rows > vis_rows {
@@ -2598,87 +2647,76 @@ mod tests {
     use super::*;
     use crate::scanner::DiskNode;
 
-    #[test]
-    fn renders_treemap_sunburst_and_cleanup_views_cleanly() {
-        vexel_i18n::init();
-        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../themes/catppuccin-mocha.toml");
-        let theme = Theme::from_file(theme_path).expect("load test theme");
-        let mut text = TextEngine::new();
-        let mut canvas = Canvas::new(1060, 680).expect("alloc canvas");
-        let mut renderer = DiskRenderer::new();
+    /// Theme, text engine, canvas and renderer for drawing without a display.
+    struct Stage {
+        theme: Theme,
+        text: TextEngine,
+        canvas: Canvas,
+        renderer: DiskRenderer,
+        root: PathBuf,
+        tree: DiskTree,
+    }
 
-        let tree = DiskTree {
-            root_path: PathBuf::from("/home/demo"),
-            nodes: vec![
-                DiskNode {
-                    name: "demo".into(),
-                    is_dir: true,
-                    size_bytes: 10_000_000,
-                    item_count: 3,
-                    parent: None,
-                    children: vec![1, 2],
+    impl Stage {
+        fn new(w: u32, h: u32) -> Self {
+            vexel_i18n::init();
+            let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../themes/catppuccin-mocha.toml");
+            let node = |name: &str, is_dir, size, items, parent, children| DiskNode {
+                name: name.into(),
+                is_dir,
+                size_bytes: size,
+                item_count: items,
+                parent,
+                children,
+            };
+            Self {
+                theme: Theme::from_file(theme_path).expect("load test theme"),
+                text: TextEngine::new(),
+                canvas: Canvas::new(w, h).expect("alloc canvas"),
+                renderer: DiskRenderer::new(),
+                root: PathBuf::from("/home/demo"),
+                tree: DiskTree {
+                    root_path: PathBuf::from("/home/demo"),
+                    nodes: vec![
+                        node("demo", true, 10_000_000, 3, None, vec![1, 2]),
+                        node("Projects", true, 7_000_000, 2, Some(0), vec![3]),
+                        node("archive.tar.zst", false, 3_000_000, 1, Some(0), vec![]),
+                        node("target", true, 7_000_000, 1, Some(1), vec![]),
+                    ],
+                    scan_duration_ms: 12,
+                    skipped_errors: 0,
                 },
-                DiskNode {
-                    name: "Projects".into(),
-                    is_dir: true,
-                    size_bytes: 7_000_000,
-                    item_count: 2,
-                    parent: Some(0),
-                    children: vec![3],
-                },
-                DiskNode {
-                    name: "archive.tar.zst".into(),
-                    is_dir: false,
-                    size_bytes: 3_000_000,
-                    item_count: 1,
-                    parent: Some(0),
-                    children: vec![],
-                },
-                DiskNode {
-                    name: "target".into(),
-                    is_dir: true,
-                    size_bytes: 7_000_000,
-                    item_count: 1,
-                    parent: Some(1),
-                    children: vec![],
-                },
-            ],
-            scan_duration_ms: 12,
-            skipped_errors: 0,
-        };
-        let root = PathBuf::from("/home/demo");
-        let cleanup = vec![CleanupEntry {
-            kind: CleanupKind::Trash,
-            size_bytes: 128 * 1024 * 1024,
-            detail: "~/.local/share/Trash".into(),
-            available: true,
-        }];
+            }
+        }
 
-        for (tab, mode) in [
-            (DiskTab::Analyze, VizMode::Treemap),
-            (DiskTab::Analyze, VizMode::Sunburst),
-            (DiskTab::Cleanup, VizMode::Treemap),
-            (DiskTab::Snapshots, VizMode::Treemap),
-        ] {
-            let view = RenderView {
-                theme: &theme,
-                tab,
-                viz_mode: mode,
+        /// Draws the view after `change` adjusted it.
+        fn draw(&mut self, change: impl FnOnce(&mut RenderView<'_>)) {
+            self.draw_with(&Extras::default(), change);
+        }
+
+        fn draw_with(&mut self, extras: &Extras, change: impl FnOnce(&mut RenderView<'_>)) {
+            let mut view = RenderView {
+                theme: &self.theme,
+                tab: DiskTab::Analyze,
+                viz_mode: VizMode::Treemap,
                 volumes: &[],
-                home_path: Some(&root),
-                active_scan_root: &root,
-                tree: Some(&tree),
+                home_path: Some(&self.root),
+                active_scan_root: &self.root,
+                tree: Some(&self.tree),
                 current_node: 0,
                 selected_node: Some(1),
                 hovered_node: Some(1),
                 scroll_row: 0,
                 hovered: None,
                 scanning: None,
-                cleanup_entries: &cleanup,
+                cleanup_entries: &extras.cleanup,
                 cleanup_busy: None,
                 cleanup_elapsed_secs: 0.0,
-                snapshots: &[],
+                removing: &extras.removing,
+                removing_label: None,
+                removing_elapsed_secs: 0.0,
+                snapshots: &extras.snapshots,
                 snapshots_loaded: true,
                 status_msg: "",
                 status_is_err: false,
@@ -2686,14 +2724,64 @@ mod tests {
                 list_sb_dragging: false,
                 modal: None,
             };
-            renderer.render(&mut canvas, &mut text, &view, 1.0);
-            if tab == DiskTab::Analyze && mode == VizMode::Treemap {
-                assert_eq!(renderer.treemap_cells.len(), 2);
-            }
-            if tab == DiskTab::Analyze && mode == VizMode::Sunburst {
-                assert!(!renderer.sunburst_arcs.is_empty());
-                assert!(renderer.sunburst_layout.is_some());
-            }
+            change(&mut view);
+            self.renderer
+                .render(&mut self.canvas, &mut self.text, &view, 1.0);
         }
+
+        fn offers(&self, wanted: &DiskHit) -> bool {
+            self.renderer.hit_zones.iter().any(|(_, hit)| hit == wanted)
+        }
+    }
+
+    #[derive(Default)]
+    struct Extras {
+        cleanup: Vec<CleanupEntry>,
+        snapshots: Vec<HomeSnapshot>,
+        removing: Vec<usize>,
+    }
+
+    #[test]
+    fn renders_treemap_sunburst_and_cleanup_views_cleanly() {
+        let mut stage = Stage::new(1060, 680);
+        let extras = Extras {
+            cleanup: vec![CleanupEntry {
+                kind: CleanupKind::Trash,
+                size_bytes: 128 * 1024 * 1024,
+                detail: "~/.local/share/Trash".into(),
+                available: true,
+            }],
+            ..Extras::default()
+        };
+        stage.draw(|_| {});
+        assert_eq!(stage.renderer.treemap_cells.len(), 2);
+        stage.draw(|v| v.viz_mode = VizMode::Sunburst);
+        assert!(!stage.renderer.sunburst_arcs.is_empty());
+        assert!(stage.renderer.sunburst_layout.is_some());
+        stage.draw_with(&extras, |v| v.tab = DiskTab::Cleanup);
+        assert!(stage.offers(&DiskHit::RunCleanup(CleanupKind::Trash)));
+        stage.draw(|v| v.tab = DiskTab::Snapshots);
+    }
+
+    #[test]
+    fn an_entry_being_removed_cannot_be_removed_again() {
+        let mut stage = Stage::new(1060, 680);
+        let extras = Extras {
+            removing: vec![1],
+            ..Extras::default()
+        };
+        stage.draw_with(&extras, |_| {});
+        assert!(!stage.offers(&DiskHit::DeletePerm));
+        assert!(!stage.offers(&DiskHit::MoveToTrash));
+        // Its row can still be selected, and so can the others.
+        assert!(stage.offers(&DiskHit::TableRow(1)));
+        stage.draw_with(&extras, |v| v.selected_node = Some(2));
+        assert!(stage.offers(&DiskHit::DeletePerm));
+        // What lies inside goes with it.
+        stage.draw_with(&extras, |v| {
+            v.current_node = 1;
+            v.selected_node = Some(3);
+        });
+        assert!(!stage.offers(&DiskHit::DeletePerm));
     }
 }
