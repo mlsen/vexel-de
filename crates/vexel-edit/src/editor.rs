@@ -377,11 +377,7 @@ impl EditorBuffer {
         self.modified = false;
         self.saved_undo_depth = Some(self.undo_stack.len());
         self.undo_open = false;
-        self.visual_anchor = None;
-        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
-            self.mode = VimMode::Normal;
-        }
-        self.clamp_cursor();
+        self.clear_selection();
         self.refresh_git_diff();
         Ok(vexel_i18n::tf(
             "edit.reloaded",
@@ -670,10 +666,9 @@ impl EditorBuffer {
         let cur = self.make_snapshot();
         self.redo_stack.push(cur);
         self.restore_snapshot(prev);
-        self.visual_anchor = None;
+        self.clear_selection();
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.undo_open = false;
-        self.clamp_cursor();
         true
     }
 
@@ -684,10 +679,9 @@ impl EditorBuffer {
         let cur = self.make_snapshot();
         self.push_undo_snapshot(cur);
         self.restore_snapshot(next);
-        self.visual_anchor = None;
+        self.clear_selection();
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.undo_open = false;
-        self.clamp_cursor();
         true
     }
 
@@ -1112,6 +1106,7 @@ impl EditorBuffer {
         if self.row + 1 >= self.lines.len() {
             return;
         }
+        self.clear_selection();
         self.push_undo();
         let next = self.lines.remove(self.row + 1);
         let trimmed = next.trim_start();
@@ -1131,7 +1126,7 @@ impl EditorBuffer {
         self.row += 1;
         self.col = indent.chars().count();
         self.lines.insert(self.row, indent);
-        self.mode = VimMode::Insert;
+        self.enter_insert();
         self.modified = true;
     }
 
@@ -1143,7 +1138,7 @@ impl EditorBuffer {
             .collect();
         self.col = indent.chars().count();
         self.lines.insert(self.row, indent);
-        self.mode = VimMode::Insert;
+        self.enter_insert();
         self.modified = true;
     }
 
@@ -1155,6 +1150,7 @@ impl EditorBuffer {
         } else {
             return;
         };
+        self.clear_selection();
         self.push_undo();
         if self.register_linewise {
             let insert_row = if before { self.row } else { self.row + 1 };
@@ -1228,6 +1224,12 @@ impl EditorBuffer {
             VimMode::Visual | VimMode::VisualLine => self.cua,
             _ => false,
         }
+    }
+
+    /// Vim's INSERT mode. A selection ends here: the first key would replace it.
+    pub fn enter_insert(&mut self) {
+        self.clear_selection();
+        self.mode = VimMode::Insert;
     }
 
     /// Drops the selection, not the selected text.
@@ -2119,6 +2121,37 @@ mod tests {
         buf.yank_or_delete_visual(true);
         assert_eq!(buf.lines, ["first"]);
         assert!(buf.register_linewise);
+    }
+
+    #[test]
+    fn a_selection_ends_where_vim_starts_to_write() {
+        type Command = fn(&mut EditorBuffer);
+        let commands: [Command; 3] = [
+            |b| b.enter_insert(),
+            |b| b.open_line_below(),
+            |b| b.open_line_above(),
+        ];
+        for command in commands {
+            let mut buf = buffer_with(false, &["foo bar baz"]);
+            buf.select_word(0, 4);
+            command(&mut buf);
+            assert_eq!(buf.selection(), None);
+            assert_eq!(buf.mode, VimMode::Insert);
+            buf.type_text("!");
+            assert_eq!(buf.lines.concat().len(), "foo bar baz!".len());
+        }
+
+        // Joining lines while selecting left an anchor in a line that is gone: the
+        // editor died at the next `d`.
+        let mut buf = buffer_with(false, &["one", "two"]);
+        select(&mut buf, (1, 1), (0, 0));
+        buf.join_lines();
+        buf.yank_or_delete_visual(true);
+        assert_eq!(buf.lines, ["one two"]);
+        // Undo leaves VISUAL mode along with the selection.
+        select(&mut buf, (0, 1), (0, 3));
+        assert!(buf.undo());
+        assert_eq!(buf.mode, VimMode::Normal);
     }
 
     #[test]

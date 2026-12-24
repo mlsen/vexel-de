@@ -331,6 +331,7 @@ impl EditApp {
         }
         if let Some(ln) = jump_line {
             let max_r = self.buf().lines.len().saturating_sub(1);
+            self.buf_mut().clear_selection();
             self.buf_mut().row = ln.min(max_r);
             self.buf_mut().col = 0;
             self.buf_mut().move_first_non_blank();
@@ -447,9 +448,6 @@ impl EditApp {
     }
 
     fn after_reload(&mut self, tab: usize) {
-        if self.cua_mode && self.tabs[tab].mode == VimMode::Normal {
-            self.tabs[tab].mode = VimMode::Insert;
-        }
         if tab == self.active_tab {
             self.sync_visible();
         }
@@ -493,6 +491,7 @@ impl EditApp {
     }
 
     fn enter_command_bar(&mut self, mode: VimMode, initial: &str) {
+        self.buf_mut().clear_selection();
         self.buf_mut().mode = mode;
         self.cmd_input.set_text(initial);
         self.cmd_input.focused = true;
@@ -769,9 +768,6 @@ impl EditApp {
                     } else if self.buf_mut().undo() {
                         self.set_status("Undo");
                     }
-                    if self.cua_mode {
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
                     self.sync_visible();
                     self.dirty = true;
                     return true;
@@ -779,9 +775,6 @@ impl EditApp {
                 Keysym::y | Keysym::Y if !matches!(mode, VimMode::Command | VimMode::Search) => {
                     if self.buf_mut().redo() {
                         self.set_status("Redo");
-                    }
-                    if self.cua_mode {
-                        self.buf_mut().mode = VimMode::Insert;
                     }
                     self.sync_visible();
                     self.dirty = true;
@@ -1028,6 +1021,7 @@ impl EditApp {
                     return false;
                 }
                 Keysym::F3 => {
+                    self.buf_mut().clear_selection();
                     if !self.buf_mut().search_next(!shift) {
                         self.set_status(vexel_i18n::t("edit.no_next_match"));
                     }
@@ -1260,27 +1254,27 @@ impl EditApp {
             }
             'i' => {
                 self.buf_mut().push_undo();
-                self.buf_mut().mode = VimMode::Insert;
+                self.buf_mut().enter_insert();
                 self.dirty = true;
                 false
             }
             'I' => {
                 self.buf_mut().push_undo();
                 self.buf_mut().move_first_non_blank();
-                self.buf_mut().mode = VimMode::Insert;
+                self.buf_mut().enter_insert();
                 self.dirty = true;
                 false
             }
             'a' => {
                 self.buf_mut().push_undo();
-                self.buf_mut().mode = VimMode::Insert;
+                self.buf_mut().enter_insert();
                 self.buf_mut().move_right();
                 self.dirty = true;
                 false
             }
             'A' => {
                 self.buf_mut().push_undo();
-                self.buf_mut().mode = VimMode::Insert;
+                self.buf_mut().enter_insert();
                 self.buf_mut().move_line_end();
                 self.sync_visible();
                 self.dirty = true;
