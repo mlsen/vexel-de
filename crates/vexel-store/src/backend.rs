@@ -991,7 +991,7 @@ fn nix_base_cmd() -> Result<Command, String> {
 /// When a local system/user registry already maps `nixpkgs` (standard on NixOS),
 /// disables the remote global `flake-registry.json` fetch so offline sessions and
 /// stale fetcher caches cannot fail with a missing store `flake-registry.json`.
-fn nix_nixpkgs_cmd() -> Result<Command, String> {
+pub(crate) fn nix_nixpkgs_cmd() -> Result<Command, String> {
     let mut cmd = nix_base_cmd()?;
     if has_local_nixpkgs_registry() {
         cmd.args(["--option", "flake-registry", ""]);
@@ -1143,10 +1143,10 @@ UPDATE="$4"
 PROFILE=/nix/var/nix/profiles/system
 OLD_SYS=$(readlink -f "$PROFILE" 2>/dev/null || true)
 if [ "$UPDATE" = 1 ]; then
-  LOCK="$FLAKE_DIR/flake.lock"
+  LOCK=$(readlink -f "$FLAKE_DIR/flake.lock")
   BACKUP=""
   if [ -e "$LOCK" ]; then
-    BACKUP=$(mktemp "$FLAKE_DIR/.flake.lock.bak.XXXXXX")
+    BACKUP=$(mktemp "$(dirname "$LOCK")/.flake.lock.bak.XXXXXX")
     cp -p "$LOCK" "$BACKUP"
   fi
   finish() {
@@ -1161,6 +1161,8 @@ if [ "$UPDATE" = 1 ]; then
     exit "$status"
   }
   trap finish EXIT
+  # The Store that reads the output may be gone; without this the shell would just end.
+  trap 'exit 1' HUP INT PIPE TERM
   echo "==> nix flake update ($FLAKE_DIR)"
   (cd "$FLAKE_DIR" && nix --extra-experimental-features 'nix-command flakes' flake update)
 fi
@@ -1184,9 +1186,20 @@ fn update_flake_then_rebuild(
     rebuild: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let lock = flake_dir.join("flake.lock");
+    // Through a link, so that it stays one.
+    let lock = fs::canonicalize(&lock).unwrap_or(lock);
     let system = fs::canonicalize(profile).ok();
     let before = fs::read(&lock).ok();
-    update()?;
+    // Made now and renamed later: a full disk is a common reason for a failed rebuild, and
+    // writing the old content then could leave an empty file.
+    let backup = lock.with_file_name(format!(".flake.lock.bak.{}", std::process::id()));
+    if before.is_some() {
+        fs::copy(&lock, &backup).map_err(|e| format!("{}: {e}", backup.display()))?;
+    }
+    if let Err(e) = update() {
+        let _ = fs::remove_file(&backup);
+        return Err(e);
+    }
     let updated = fs::read(&lock).ok();
     let result = rebuild();
     if result.is_err()
@@ -1195,13 +1208,14 @@ fn update_flake_then_rebuild(
         && fs::read(&lock).ok() == updated
     {
         let restored = match &before {
-            Some(content) => fs::write(&lock, content),
+            Some(_) => fs::rename(&backup, &lock),
             None => fs::remove_file(&lock),
         };
         if let Err(e) = restored {
             tracing::warn!("could not put {} back: {e}", lock.display());
         }
     }
+    let _ = fs::remove_file(&backup);
     result
 }
 
@@ -2775,6 +2789,16 @@ mod tests {
         assert_eq!(read(), "mine");
         assert!(update_flake_then_rebuild(&flake, &profile, update, || Ok(())).is_ok());
         assert_eq!(read(), "new lock");
+        // A failed update leaves no backup either, and a linked file stays a link.
+        assert!(update_flake_then_rebuild(&flake, &profile, cancelled, || Ok(())).is_err());
+        assert_eq!(fs::read_dir(&flake).unwrap().count(), 1);
+        let real = dir.join("dotfiles.lock");
+        fs::write(&real, "old lock").unwrap();
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&real, &lock).unwrap();
+        assert!(update_flake_then_rebuild(&flake, &profile, update, cancelled).is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old lock");
+        assert!(fs::symlink_metadata(&lock).unwrap().is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
 

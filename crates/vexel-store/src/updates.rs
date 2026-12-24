@@ -12,8 +12,8 @@ use vexel_protocol::ipc::default_shell_socket_path;
 use vexel_protocol::{UpdatesConfig, VexelConfig};
 
 use crate::backend::{
-    find_nix_binary, format_unix_date_ymd, is_running_on_live_iso, normalize_nixpkgs_attr,
-    tool_command,
+    find_nix_binary, format_unix_date_ymd, is_running_on_live_iso, nix_nixpkgs_cmd,
+    normalize_nixpkgs_attr, tool_command,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,14 +413,10 @@ fn registry_nixpkgs_branch(listing: &str) -> Option<String> {
 }
 
 fn query_registry_nixpkgs_branch() -> Option<String> {
-    let listing = find_nix_binary().and_then(|nix| {
-        Command::new(nix)
-            .args([
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "registry",
-                "list",
-            ])
+    // Without the global registry where a local one decides: when that cannot be fetched,
+    // Nix would list nothing at all, and a pinned nixpkgs would look like a branch.
+    let listing = nix_nixpkgs_cmd().ok().and_then(|mut cmd| {
+        cmd.args(["registry", "list"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
