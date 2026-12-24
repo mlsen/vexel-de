@@ -4,10 +4,18 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::net::UnixStream;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use image::codecs::{bmp, gif, ico, jpeg, png, tiff, webp};
 use image::{AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageResult};
+use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::{IpcMethod, IpcRequest};
 
 use crate::loader::DecodedImage;
 
@@ -42,8 +50,133 @@ impl From<image::ImageError> for SaveError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveJob {
+    /// Replace the file the image was loaded from.
+    Overwrite,
+    /// New file next to it.
+    Copy { edited: bool },
+    /// PNG at this path, handed to the clipboard.
+    Clipboard(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    Original { file_size: u64 },
+    Copy(PathBuf),
+    Clipboard,
+}
+
+pub struct SaveDone {
+    pub img: Arc<DecodedImage>,
+    pub result: Result<Saved, SaveError>,
+}
+
+/// Runs one save at a time on its own thread: encoding a large photo takes a second or
+/// more. `wake` is called when a result is ready.
+pub struct Saver {
+    tx: Sender<SaveDone>,
+    rx: Receiver<SaveDone>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    running: Option<(SaveJob, Option<JoinHandle<()>>)>,
+}
+
+impl Saver {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            wake: Arc::new(wake),
+            running: None,
+        }
+    }
+
+    pub fn running(&self) -> Option<&SaveJob> {
+        self.running.as_ref().map(|(job, _)| job)
+    }
+
+    /// Returns `false` if another save has not finished yet.
+    pub fn start(&mut self, img: Arc<DecodedImage>, job: SaveJob) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let (tx, wake) = (self.tx.clone(), Arc::clone(&self.wake));
+        let (thread_img, thread_job) = (Arc::clone(&img), job.clone());
+        let thread = thread::Builder::new()
+            .name("vexel-img-save".into())
+            .spawn(move || {
+                // A bug in an encoder must not leave the window waiting forever.
+                let result = catch_unwind(AssertUnwindSafe(|| run(&thread_img, &thread_job)))
+                    .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::Other).into()));
+                let img = thread_img;
+                if tx.send(SaveDone { img, result }).is_ok() {
+                    wake();
+                }
+            });
+        let handle = match thread {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let result = Err(err.into());
+                let _ = self.tx.send(SaveDone { img, result });
+                (self.wake)();
+                None
+            }
+        };
+        self.running = Some((job, handle));
+        true
+    }
+
+    pub fn poll(&mut self) -> Option<SaveDone> {
+        let done = self.rx.try_recv().ok()?;
+        self.running = None;
+        Some(done)
+    }
+
+    /// Waits for a running save, so that ending the program does not cut it off.
+    pub fn finish(&mut self) {
+        if let Some((_, Some(handle))) = self.running.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run(img: &DecodedImage, job: &SaveJob) -> Result<Saved, SaveError> {
+    match job {
+        SaveJob::Overwrite => overwrite(img).map(|file_size| Saved::Original { file_size }),
+        SaveJob::Copy { edited } => save_copy(img, *edited).map(Saved::Copy),
+        SaveJob::Clipboard(path) => {
+            write_png(img, path)?;
+            if offer_png(path) {
+                Ok(Saved::Clipboard)
+            } else {
+                Err(SaveError::Failed(vexel_i18n::t("ux.copy_failed")))
+            }
+        }
+    }
+}
+
+/// Asks the compositor to put the picture at `path` into the clipboard.
+fn offer_png(path: &Path) -> bool {
+    let send = || -> io::Result<()> {
+        let mut stream = UnixStream::connect(default_socket_path())?;
+        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+        let req = IpcRequest::new(
+            1,
+            IpcMethod::SetClipboard {
+                text: None,
+                png_path: Some(path.to_string_lossy().into_owned()),
+            },
+        );
+        writeln!(stream, "{}", serde_json::to_string(&req)?)?;
+        stream.flush()
+    };
+    send().is_ok()
+}
+
 /// Replaces the file `img` was loaded from. Returns the new file size.
-pub fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
+fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
     // Through a symlink, so the link stays one and the file it points to is changed.
     let dst = fs::canonicalize(&img.path).unwrap_or_else(|_| img.path.clone());
     let format = img.source.format;
@@ -61,7 +194,7 @@ pub fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
 
 /// Saves `img` next to its original under a free name. Without edits the file itself is
 /// copied, with all its frames and in its full quality.
-pub fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
+fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
     let format = match img.source.format {
         // An icon file holds small sizes only.
         ImageFormat::Ico if edited => ImageFormat::Png,
@@ -90,7 +223,7 @@ pub fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError>
     }
 }
 
-pub fn write_png(img: &DecodedImage, dst: &Path) -> Result<(), SaveError> {
+fn write_png(img: &DecodedImage, dst: &Path) -> Result<(), SaveError> {
     let tmp = TempFile::beside(dst);
     encode(img, &tmp.0, ImageFormat::Png)?;
     fs::rename(&tmp.0, dst)?;
@@ -501,6 +634,31 @@ mod tests {
         let mode =
             std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_runs_one_job_at_a_time_and_finishes_it_on_exit() {
+        let dir = test_dir("saver");
+        let path = dir.join("photo.jpg");
+        write_photo(&path);
+        let mut img = decode_image_file(&path).unwrap();
+        img.rotate_90_cw();
+        let img = Arc::new(img);
+
+        let (woken_tx, woken) = mpsc::channel();
+        let mut saver = Saver::new(move || woken_tx.send(()).unwrap());
+        assert!(saver.start(Arc::clone(&img), SaveJob::Overwrite));
+        assert_eq!(saver.running(), Some(&SaveJob::Overwrite));
+        assert!(!saver.start(Arc::clone(&img), SaveJob::Overwrite));
+        woken.recv_timeout(Duration::from_secs(20)).unwrap();
+        let done = saver.poll().unwrap();
+        assert!(matches!(done.result, Ok(Saved::Original { file_size }) if file_size > 0));
+        assert!(saver.running().is_none());
+
+        assert!(saver.start(img, SaveJob::Copy { edited: true }));
+        saver.finish();
+        assert!(dir.join("photo_edited.jpg").metadata().unwrap().len() > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ mod waker;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,12 +55,10 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::loader::{
-    decode_image_file, parse_basic_exif, scan_folder_images, DecodedImage, ImagePrefetcher,
-};
+use crate::loader::{parse_basic_exif, scan_folder_images, DecodedImage, ImagePrefetcher};
 use crate::pdf_ui::PdfRenderer;
 use crate::pdf_view::PdfView;
-use crate::save::SaveError;
+use crate::save::{SaveDone, SaveError, SaveJob, Saved, Saver};
 use crate::session::EditSession;
 use crate::ui::{Answer, Question, RenderDamage, ViewHit, ViewRenderer};
 
@@ -136,12 +134,15 @@ struct ViewApp {
     images: Vec<PathBuf>,
     index: usize,
     prefetcher: ImagePrefetcher,
-    /// Signalled by the decode thread after each finished image; part of the poll set.
+    /// Signalled by the decode and save threads after each finished image; part of the poll set.
     decode_waker: waker::Waker,
     session: EditSession,
     /// The image at `index` is being decoded; the previous one stays on screen meanwhile.
     loading: bool,
     error_msg: Option<String>,
+    saver: Saver,
+    /// What the user asked for while a save was running; done once it has succeeded.
+    after_save: Option<PendingAction>,
     dialog: Option<Dialog>,
     fullscreen: bool,
 
@@ -307,9 +308,12 @@ impl ViewApp {
     /// Left text of the status bar; empty for the facts about the image.
     fn status_text(&self) -> String {
         if self.loading {
-            vexel_i18n::t("view.loading")
-        } else {
-            self.status_msg.clone()
+            return vexel_i18n::t("view.loading");
+        }
+        match self.saver.running() {
+            Some(SaveJob::Clipboard(_)) => vexel_i18n::t("view.copying"),
+            Some(_) => vexel_i18n::t("view.saving"),
+            None => self.status_msg.clone(),
         }
     }
 
@@ -341,30 +345,49 @@ impl ViewApp {
         if self.images.len() <= 1 {
             return;
         }
-        if self.session.modified() {
-            self.ask(Dialog::Discard(PendingAction::Step(delta)));
-        } else {
-            self.step_image(delta);
-        }
+        self.request(PendingAction::Step(delta));
     }
 
     fn request_jump_image(&mut self, target: usize) {
         if target >= self.images.len() || target == self.index {
             return;
         }
-        if self.session.modified() {
-            self.ask(Dialog::Discard(PendingAction::Jump(target)));
-        } else {
-            self.index = target;
-            self.load_current(false);
-        }
+        self.request(PendingAction::Jump(target));
     }
 
     fn request_close_window(&mut self) {
-        if self.session.modified() {
-            self.ask(Dialog::Discard(PendingAction::Close));
+        self.request(PendingAction::Close);
+    }
+
+    /// Whether leaving the image now would lose something.
+    fn unsaved(&self) -> bool {
+        self.session.modified() || self.overwriting()
+    }
+
+    fn overwriting(&self) -> bool {
+        self.saver.running() == Some(&SaveJob::Overwrite)
+    }
+
+    fn request(&mut self, action: PendingAction) {
+        let saving = self.saver.running().is_some();
+        if saving && (self.unsaved() || action == PendingAction::Close) {
+            self.after_save = Some(action);
+            self.held_nav = None;
+        } else if self.unsaved() {
+            self.ask(Dialog::Discard(action));
         } else {
-            self.exit = true;
+            self.perform(action);
+        }
+    }
+
+    fn perform(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::Step(d) => self.step_image(d),
+            PendingAction::Jump(idx) => {
+                self.index = idx;
+                self.load_current();
+            }
+            PendingAction::Close => self.exit = true,
         }
     }
 
@@ -384,12 +407,7 @@ impl ViewApp {
             return;
         }
         match dialog {
-            Dialog::Discard(PendingAction::Step(d)) => self.step_image(d),
-            Dialog::Discard(PendingAction::Jump(idx)) => {
-                self.index = idx;
-                self.load_current(false);
-            }
-            Dialog::Discard(PendingAction::Close) => self.exit = true,
+            Dialog::Discard(action) => self.perform(action),
             Dialog::CopyInstead => self.save_copy(),
         }
     }
@@ -399,8 +417,7 @@ impl ViewApp {
     fn current_name(&self) -> String {
         self.images
             .get(self.index)
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|p| file_name(p))
             .unwrap_or_default()
     }
 
@@ -415,46 +432,14 @@ impl ViewApp {
     }
 
     fn copy_image_to_clipboard(&mut self) {
-        if !self.image_ready() {
-            return;
-        }
-        let Some(ref img) = self.session.current else {
-            return;
-        };
         let clip_dir = std::env::var("XDG_RUNTIME_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let tmp = clip_dir.join("vexel-view-clipboard.png");
-        if save::write_png(img, &tmp).is_err() {
-            self.set_status(vexel_i18n::t("ux.copy_failed"));
-            return;
-        }
-        let socket = default_socket_path();
-        let ok = UnixStream::connect(socket)
-            .ok()
-            .and_then(|mut stream| {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                let req = IpcRequest::new(
-                    1,
-                    IpcMethod::SetClipboard {
-                        text: None,
-                        png_path: Some(tmp.to_string_lossy().into_owned()),
-                    },
-                );
-                let payload = serde_json::to_string(&req).ok()?;
-                writeln!(stream, "{payload}").ok()?;
-                stream.flush().ok()?;
-                Some(())
-            })
-            .is_some();
-        if ok {
-            self.set_status(vexel_i18n::t("ux.copied_toast"));
-        } else {
-            self.set_status(vexel_i18n::t("ux.copy_failed"));
-        }
+        self.start_save(SaveJob::Clipboard(
+            clip_dir.join("vexel-view-clipboard.png"),
+        ));
     }
 
     fn hit_test_crop_handle(&self, logical_x: f64, logical_y: f64) -> Option<CropDrag> {
@@ -522,7 +507,7 @@ impl ViewApp {
         self.prefetcher.schedule(current, &neighbours);
     }
 
-    fn load_current(&mut self, sync_fallback: bool) {
+    fn load_current(&mut self) {
         self.session.leave();
         self.error_msg = None;
         self.crop_mode = false;
@@ -542,21 +527,9 @@ impl ViewApp {
             return;
         }
 
-        if sync_fallback {
-            match decode_image_file(&path) {
-                Ok(img) => {
-                    let img = Arc::new(img);
-                    self.prefetcher.update_cached(Arc::clone(&img));
-                    self.show_image(img);
-                }
-                Err(err) => self.show_load_error(err),
-            }
-            self.schedule_decodes();
-        } else {
-            self.loading = true;
-            self.schedule_decodes();
-            self.dirty = true;
-        }
+        self.loading = true;
+        self.schedule_decodes();
+        self.dirty = true;
     }
 
     fn show_image(&mut self, img: Arc<DecodedImage>) {
@@ -589,7 +562,7 @@ impl ViewApp {
         self.zap_dir = if delta < 0 { -1 } else { 1 };
         let next = ((self.index as isize + delta).rem_euclid(len as isize)) as usize;
         self.index = next;
-        self.load_current(false);
+        self.load_current();
     }
 
     fn process_key_repeat(&mut self) {
@@ -608,15 +581,9 @@ impl ViewApp {
         }
         match sym {
             Keysym::Right | Keysym::space | Keysym::Page_Down => {
-                if self.session.modified() {
-                    self.held_nav = None;
-                }
                 self.request_step_image(1);
             }
             Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => {
-                if self.session.modified() {
-                    self.held_nav = None;
-                }
                 self.request_step_image(-1);
             }
             Keysym::plus | Keysym::equal | Keysym::KP_Add => {
@@ -815,9 +782,12 @@ impl ViewApp {
     }
 
     fn reset_edits(&mut self) {
+        if self.overwriting() {
+            return;
+        }
         if let Some(path) = self.images.get(self.index).cloned() {
             self.prefetcher.invalidate(&path);
-            self.load_current(true);
+            self.load_current();
             self.set_status(vexel_i18n::t("view.status_reset"));
         }
     }
@@ -831,48 +801,60 @@ impl ViewApp {
             self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
             return;
         }
-        let Some(img) = self.session.current.clone() else {
-            return;
-        };
-        match save::overwrite(&img) {
-            Ok(new_size) => {
-                self.session.mark_saved(new_size);
-                if let Some(saved) = &self.session.current {
-                    self.prefetcher.update_cached(Arc::clone(saved));
-                }
-                self.bump_img_gen();
-                let name = self.current_name();
-                self.set_status(vexel_i18n::tf("view.status_saved", &[("name", &name)]));
-            }
-            Err(SaveError::ManyImages) => self.ask(Dialog::CopyInstead),
-            Err(SaveError::Failed(msg)) => self.set_status(msg),
-        }
+        self.start_save(SaveJob::Overwrite);
     }
 
     fn save_copy(&mut self) {
+        self.start_save(SaveJob::Copy {
+            edited: self.session.modified(),
+        });
+    }
+
+    fn start_save(&mut self, job: SaveJob) {
         if !self.image_ready() {
             return;
         }
-        let Some(ref img) = self.session.current else {
+        if let Some(img) = self.session.current.clone() {
+            self.saver.start(img, job);
+            self.dirty = true;
+        }
+    }
+
+    fn drain_saver(&mut self) {
+        let Some(SaveDone { mut img, result }) = self.saver.poll() else {
             return;
         };
-        match save::save_copy(img, self.session.modified()) {
-            Ok(dst) => {
-                // Insert new copy into folder list right after current image!
-                let insert_pos = (self.index + 1).min(self.images.len());
-                let fname = dst
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.images.insert(insert_pos, dst);
+        let next = self.after_save.take();
+        match result {
+            Ok(Saved::Original { file_size }) => {
+                self.session.mark_saved(&img, file_size);
+                self.bump_img_gen();
+                Arc::make_mut(&mut img).file_size = file_size;
+                self.set_status(vexel_i18n::tf(
+                    "view.status_saved",
+                    &[("name", &file_name(&img.path))],
+                ));
+                self.prefetcher.update_cached(img);
+            }
+            Ok(Saved::Copy(dst)) => {
                 self.set_status(vexel_i18n::tf(
                     "view.status_copy_saved",
-                    &[("name", &fname)],
+                    &[("name", &file_name(&dst))],
                 ));
+                // Into the folder list right after its original.
+                if let Some(pos) = self.images.iter().position(|p| *p == img.path) {
+                    self.images.insert(pos + 1, dst);
+                    if self.index > pos {
+                        self.index += 1;
+                    }
+                }
             }
-            Err(SaveError::Failed(msg)) => self.set_status(msg),
-            // Only overwriting can fail that way.
-            Err(SaveError::ManyImages) => {}
+            Ok(Saved::Clipboard) => self.set_status(vexel_i18n::t("ux.copied_toast")),
+            Err(SaveError::ManyImages) => return self.ask(Dialog::CopyInstead),
+            Err(SaveError::Failed(msg)) => return self.set_status(msg),
+        }
+        if let Some(action) = next {
+            self.request(action);
         }
     }
 
@@ -890,18 +872,10 @@ impl ViewApp {
 
     fn update_title(&mut self) {
         let title = if let Some(ref pdf) = self.pdf {
-            let fname = pdf
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let fname = file_name(&pdf.path);
             format!("VEXEL View — {fname}")
         } else if let Some(ref img) = self.session.current {
-            let fname = img
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let fname = file_name(&img.path);
             let star = if self.session.modified() { " *" } else { "" };
             format!("VEXEL View — {fname}{star}")
         } else {
@@ -958,7 +932,7 @@ impl ViewApp {
                 None => {}
             }
         }
-        if self.slideshow && !self.session.modified() {
+        if self.slideshow && !self.unsaved() {
             consider(
                 self.slideshow_last + Duration::from_secs(self.app_cfg.slideshow_secs.clamp(1, 60)),
             );
@@ -983,7 +957,7 @@ impl ViewApp {
                 ms = c;
             }
         };
-        if self.loading && self.decode_waker.fd().is_none() {
+        if (self.loading || self.saver.running().is_some()) && self.decode_waker.fd().is_none() {
             cap(8);
         }
         if let Some(c) = self.appearance.max_sleep_ms() {
@@ -1774,6 +1748,12 @@ impl ProvidesRegistryState for ViewApp {
     registry_handlers![OutputState, SeatState];
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 fn fetch_theme_from_wm() -> Option<Theme> {
     let socket = default_socket_path();
     let mut stream = UnixStream::connect(socket).ok()?;
@@ -1898,10 +1878,15 @@ fn main() {
             let w = decode_waker.clone();
             move || w.wake()
         }),
-        decode_waker,
+        decode_waker: decode_waker.clone(),
         session: EditSession::default(),
         loading: false,
         error_msg: None,
+        saver: Saver::new({
+            let w = decode_waker.clone();
+            move || w.wake()
+        }),
+        after_save: None,
         dialog: None,
         fullscreen: false,
         zoom: 1.0,
@@ -1947,7 +1932,7 @@ fn main() {
             std::sync::Arc::new(move || wake.wake()),
         ));
     } else {
-        app.load_current(true);
+        app.load_current();
     }
 
     if let Err(err) = event_queue.roundtrip(&mut app) {
@@ -1972,6 +1957,7 @@ fn main() {
 
         app.decode_waker.drain();
         app.drain_prefetcher();
+        app.drain_saver();
         if let Some(pdf) = app.pdf.as_mut() {
             if pdf.poll_events() {
                 app.dirty = true;
@@ -1980,7 +1966,7 @@ fn main() {
         app.process_key_repeat();
 
         if app.slideshow
-            && !app.session.modified()
+            && !app.unsaved()
             && app.slideshow_last.elapsed()
                 >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
         {
@@ -2058,4 +2044,7 @@ fn main() {
             }
         }
     }
+
+    // A save still running is brought to its end first.
+    app.saver.finish();
 }

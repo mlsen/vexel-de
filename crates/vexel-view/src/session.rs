@@ -70,11 +70,11 @@ impl EditSession {
         true
     }
 
-    /// The file now holds the pixels of the current image.
-    pub fn mark_saved(&mut self, file_size: u64) {
+    /// The file now holds the pixels of `written`, which may be older than the current ones.
+    pub fn mark_saved(&mut self, written: &DecodedImage, file_size: u64) {
+        self.saved = Some(Arc::clone(&written.rgba));
         if let Some(img) = &mut self.current {
             Arc::make_mut(img).file_size = file_size;
-            self.saved = Some(Arc::clone(&img.rgba));
         }
     }
 }
@@ -103,7 +103,8 @@ mod tests {
         assert!(!s.modified());
         rotate(&mut s);
         assert!(s.modified());
-        s.mark_saved(77);
+        let written = s.current.clone().unwrap();
+        s.mark_saved(&written, 77);
         assert!(!s.modified());
 
         // Back to the picture before the rotation; the file still has the rotated one.
@@ -139,6 +140,19 @@ mod tests {
         assert!(!s.modified());
         assert!(!s.undo());
         assert!(s.current.is_some(), "still on screen while the next loads");
+    }
+
+    #[test]
+    fn edits_made_while_saving_stay_unsaved() {
+        let mut s = EditSession::default();
+        s.show(Some(image(8)));
+        rotate(&mut s);
+        let written = s.current.clone().unwrap();
+        rotate(&mut s);
+        s.mark_saved(&written, 77);
+        assert!(s.modified());
+        assert!(s.undo());
+        assert!(!s.modified());
     }
 
     #[test]
