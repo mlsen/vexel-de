@@ -1,6 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use vte::{Params, Perform};
+
+use crate::compose::compose;
 
 const MAX_SCROLLBACK: usize = 5000;
 /// Longest window/tab title taken from OSC 0/2.
@@ -53,6 +55,8 @@ pub struct CellFlags {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cell {
+    /// The character, or a placeholder for several in one cell: [`TerminalGrid::glyph`] is
+    /// what to draw for it, [`Clusters::push_text`] what it stands for.
     pub ch: char,
     pub fg: TermColor,
     pub bg: TermColor,
@@ -364,6 +368,21 @@ fn fold_case(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// `query` the way the cells of the grid are compared: one character per cell.
+fn searchable(query: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for c in query.chars() {
+        if unicode_width::UnicodeWidthChar::width(c) == Some(0) {
+            if let Some(last) = out.last_mut() {
+                *last = compose(*last, c).unwrap_or(*last);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.into_iter().map(fold_case).collect()
+}
+
 /// The characters of `row` with their columns: no right halves of wide characters, and no
 /// padding at the end of a wrapped row.
 fn row_chars(row: &Row) -> impl Iterator<Item = (usize, char)> + '_ {
@@ -373,6 +392,95 @@ fn row_chars(row: &Row) -> impl Iterator<Item = (usize, char)> + '_ {
         .map(|c| c.ch)
         .enumerate()
         .filter(|&(_, ch)| ch != WIDE_SPACER)
+}
+
+/// Characters that share a cell: a letter and the combining marks the program sent after it.
+///
+/// Cells stay small and are copied around freely; such a cell holds a placeholder from
+/// Unicode's last private plane instead of a character, and this table knows its text. The
+/// text stays exactly what the program printed: a file name copied from the terminal must
+/// still name the file. The table only grows, but there are few different clusters.
+#[derive(Debug, Default)]
+struct Clusters {
+    list: Vec<Cluster>,
+    index: HashMap<Box<str>, char>,
+}
+
+#[derive(Debug)]
+struct Cluster {
+    text: Box<str>,
+    /// The one character that comes closest to it.
+    glyph: char,
+}
+
+impl Clusters {
+    const FIRST: u32 = 0x10_0000;
+    const MAX: usize = 0xFFFE;
+    /// Longest text in one cell, in bytes: some output piles marks up without end.
+    const MAX_TEXT: usize = 32;
+
+    fn is_placeholder(ch: char) -> bool {
+        (Self::FIRST..Self::FIRST + Self::MAX as u32).contains(&(ch as u32))
+    }
+
+    fn get(&self, ch: char) -> Option<&Cluster> {
+        if !Self::is_placeholder(ch) {
+            return None;
+        }
+        self.list.get((ch as u32 - Self::FIRST) as usize)
+    }
+
+    /// The placeholder for `text`; `None` if the table is full.
+    fn insert(&mut self, text: &str, glyph: char) -> Option<char> {
+        if let Some(&ch) = self.index.get(text) {
+            return Some(ch);
+        }
+        if self.list.len() >= Self::MAX {
+            return None;
+        }
+        let ch = char::from_u32(Self::FIRST + self.list.len() as u32)?;
+        self.list.push(Cluster {
+            text: text.into(),
+            glyph,
+        });
+        self.index.insert(text.into(), ch);
+        Some(ch)
+    }
+
+    /// Appends what the cell content `ch` stands for.
+    fn push_text(&self, ch: char, out: &mut String) {
+        match self.get(ch) {
+            Some(cluster) => out.push_str(&cluster.text),
+            None => out.push(ch),
+        }
+    }
+
+    /// The character to draw and to search for.
+    fn glyph(&self, ch: char) -> char {
+        self.get(ch).map_or(ch, |cluster| cluster.glyph)
+    }
+
+    /// The cell content for `ch` with `mark` added to it.
+    fn with_mark(&mut self, ch: char, mark: char) -> Option<char> {
+        let mut text = String::new();
+        self.push_text(ch, &mut text);
+        text.push(mark);
+        if text.len() > Self::MAX_TEXT {
+            return None;
+        }
+        let base = self.glyph(ch);
+        self.insert(&text, compose(base, mark).unwrap_or(base))
+    }
+}
+
+/// Zero-width characters that belong to the character before them. The others steer bidi and
+/// line breaking or are invisible by design: a terminal has no use for them, and copied text
+/// must not contain anything that was not to be seen.
+fn joins_previous(c: char) -> bool {
+    !matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// Rows looked at in each direction to put a wrapped URL together.
@@ -401,8 +509,9 @@ pub struct TerminalGrid {
     pub bg: TermColor,
     pub flags: CellFlags,
     charsets: Charsets,
-    /// The last character printed, for `CSI b` (REP).
-    last_printed: Option<char>,
+    /// The last character printed and its width, for `CSI b` (REP).
+    last_printed: Option<(char, usize)>,
+    clusters: Clusters,
 
     scroll_top: usize,
     scroll_bottom: usize,
@@ -474,6 +583,7 @@ impl TerminalGrid {
             flags: CellFlags::default(),
             charsets: Charsets::default(),
             last_printed: None,
+            clusters: Clusters::default(),
             scroll_top: 0,
             scroll_bottom: rows - 1,
             saved_cursor: None,
@@ -709,6 +819,11 @@ impl TerminalGrid {
         self.scroll_offset = next as usize;
     }
 
+    /// The character to draw for the content `ch` of a cell.
+    pub fn glyph(&self, ch: char) -> char {
+        self.clusters.glyph(ch)
+    }
+
     pub fn visible_row(&self, vis_row: usize) -> Option<&[Cell]> {
         if self.scroll_offset == 0 || self.is_alt_screen() {
             return self.cells.get(vis_row).map(|r| r.as_slice());
@@ -788,11 +903,10 @@ impl TerminalGrid {
                 len.saturating_sub(1)
             };
             if c0 <= c1 && c0 < len {
-                let raw: String = line[c0..=c1]
-                    .iter()
-                    .map(|c| c.ch)
-                    .filter(|&ch| ch != WIDE_SPACER)
-                    .collect();
+                let mut raw = String::new();
+                for cell in line[c0..=c1].iter().filter(|c| c.ch != WIDE_SPACER) {
+                    self.clusters.push_text(cell.ch, &mut raw);
+                }
                 if continues {
                     out.push_str(&raw);
                 } else {
@@ -822,7 +936,7 @@ impl TerminalGrid {
     /// Searches scrollback + active screen case-insensitively and returns all matches. Rows the
     /// terminal wrapped are searched as the one line they are.
     pub fn search(&self, query: &str) -> Vec<SearchMatch> {
-        let query: Vec<char> = query.trim().chars().map(fold_case).collect();
+        let query = searchable(query.trim());
         if query.is_empty() {
             return Vec::new();
         }
@@ -835,7 +949,7 @@ impl TerminalGrid {
         let rows = scrollback.into_iter().flatten().chain(&self.cells);
         for (abs_line, row) in rows.enumerate() {
             for (col, ch) in row_chars(row) {
-                line.push(fold_case(ch));
+                line.push(fold_case(self.clusters.glyph(ch)));
                 at.push((abs_line as u32, col as u32));
             }
             if row.wrapped {
@@ -923,7 +1037,10 @@ impl TerminalGrid {
         {
             end += 1;
         }
-        let token: String = chars[start..end].iter().collect();
+        let mut token = String::new();
+        for &ch in &chars[start..end] {
+            self.clusters.push_text(ch, &mut token);
+        }
         let trimmed = token.trim_end_matches(['.', ',', ';', ':', '!', '?', ']', '}']);
         if (trimmed.starts_with("https://")
             || trimmed.starts_with("http://")
@@ -1256,15 +1373,37 @@ impl TerminalGrid {
         self.cursor_col = (self.cursor_col.div_ceil(8).saturating_sub(n)) * 8;
     }
 
-    /// Writes a character at the cursor and moves on.
-    fn put_char(&mut self, c: char) {
-        // Same widths as the shell and TUIs use (wcwidth): combining marks take
-        // no cell, CJK and emoji take two.
-        let mut width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
-        if width == 0 {
+    /// Adds a combining mark to the character before the cursor.
+    fn add_mark(&mut self, mark: char) {
+        if !joins_previous(mark) {
             return;
         }
-        self.last_printed = Some(c);
+        let row = &self.cells[self.cursor_row];
+        let Some(mut col) = (if self.wrap_pending {
+            Some(self.cursor_col)
+        } else {
+            self.cursor_col.checked_sub(1)
+        }) else {
+            return;
+        };
+        if row[col].ch == WIDE_SPACER && col > 0 {
+            col -= 1;
+        }
+        let before = row[col].ch;
+        if before == WIDE_SPACER {
+            return;
+        }
+        if let Some(ch) = self.clusters.with_mark(before, mark) {
+            self.cells[self.cursor_row][col].ch = ch;
+            if let Some((last, _)) = self.last_printed.as_mut().filter(|(c, _)| *c == before) {
+                *last = ch;
+            }
+        }
+    }
+
+    /// Writes the cell content `c`, `width` columns wide, at the cursor and moves on.
+    fn put_char(&mut self, c: char, mut width: usize) {
+        self.last_printed = Some((c, width));
         if width == 2 && self.cols < 2 {
             width = 1;
         }
@@ -1334,7 +1473,19 @@ impl Perform for TerminalGrid {
         if self.pending_osc.is_some() {
             self.pending_osc = None;
         }
-        self.put_char(self.charsets.map(c));
+        let c = self.charsets.map(c);
+        // Same widths as the shell and TUIs use (wcwidth): combining marks take
+        // no cell, CJK and emoji take two.
+        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+        if width == 0 {
+            self.add_mark(c);
+        } else if Clusters::is_placeholder(c) {
+            // Printed by a program, it means itself.
+            let ch = self.clusters.insert(c.encode_utf8(&mut [0; 4]), c);
+            self.put_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER), width);
+        } else {
+            self.put_char(c, width);
+        }
     }
 
     fn execute(&mut self, byte: u8) {
@@ -1501,9 +1652,9 @@ impl Perform for TerminalGrid {
             'b' => {
                 // REP: the character before once more. A screenful is all that can be seen.
                 let n = param_or(params, 0, 1).min(self.cols * self.rows);
-                if let Some(c) = self.last_printed {
+                if let Some((c, width)) = self.last_printed {
                     for _ in 0..n {
-                        self.put_char(c);
+                        self.put_char(c, width);
                     }
                 }
             }
@@ -1706,8 +1857,12 @@ impl Perform for TerminalGrid {
             b'M' => self.reverse_index(),
             b'c' => {
                 let (c, r, sb) = (self.cols, self.rows, self.max_scrollback);
+                // The renderer compares cells with those of the last frame: a placeholder
+                // must not mean something else now.
+                let clusters = std::mem::take(&mut self.clusters);
                 *self = TerminalGrid::new(c, r);
                 self.max_scrollback = sb;
+                self.clusters = clusters;
             }
             _ => {}
         }
@@ -1818,12 +1973,12 @@ mod tests {
     #[test]
     fn wide_chars_take_two_cells() {
         let mut grid = TerminalGrid::new(10, 3);
-        feed(&mut grid, "a日b\u{301}c".as_bytes());
+        feed(&mut grid, "a日b\u{200b}c".as_bytes());
         assert_eq!(grid.cells[0][0].ch, 'a');
         assert_eq!(grid.cells[0][1].ch, '日');
         assert_eq!(grid.cells[0][2].ch, WIDE_SPACER);
         assert_eq!(grid.cells[0][3].ch, 'b');
-        // combining accent takes no cell
+        // a zero-width space takes no cell
         assert_eq!(grid.cells[0][4].ch, 'c');
         assert_eq!(grid.cursor_col, 5);
 
@@ -1905,6 +2060,8 @@ mod tests {
             "\u{65e5}".as_bytes(),
             "\u{1f600}".as_bytes(),
             "e\u{301}".as_bytes(),
+            "\u{308}".as_bytes(),
+            "\u{100001}".as_bytes(),
             b"abc",
             b"1049",
             b"47",
@@ -2693,6 +2850,63 @@ mod tests {
         let mut grid = TerminalGrid::new(10, 4);
         feed(&mut grid, b"0123456789\r\nabc");
         assert!(grid.search("9a").is_empty());
+    }
+
+    #[test]
+    fn combining_marks_stay_on_their_letter() {
+        let glyphs = |grid: &TerminalGrid, row: usize| -> String {
+            let text: String = grid.cells[row].iter().map(|c| grid.glyph(c.ch)).collect();
+            text.trim_end().to_string()
+        };
+        let select_row = |grid: &mut TerminalGrid, row: usize| {
+            let end = grid.cols - 1;
+            grid.selection = Some((GridPos { row, col: 0 }, GridPos { row, col: end }));
+            grid.extract_selected_text().unwrap()
+        };
+        // A file name from a Mac: looks like "Müller", and the copy still names the file.
+        let mac = "Mu\u{308}ller.txt";
+        let mut grid = TerminalGrid::new(20, 5);
+        feed(&mut grid, mac.as_bytes());
+        assert_eq!(glyphs(&grid, 0), "Müller.txt");
+        assert_eq!(grid.cursor_col, 10);
+        assert_eq!(select_row(&mut grid, 0), mac);
+        // Found in either spelling, and so is a "ü" typed as one character.
+        feed(&mut grid, "\r\nMÜLLER".as_bytes());
+        assert_eq!(grid.search("müller").len(), 2);
+        assert_eq!(grid.search("mu\u{308}ller").len(), 2);
+
+        // Two marks, one without a single character, on wide characters, and at the margin.
+        let marks = "a\u{323}\u{302}x\u{301}か\u{3099}❤\u{fe0f}!";
+        feed(&mut grid, format!("\r\n{marks}").as_bytes());
+        assert_eq!(glyphs(&grid, 2).replace('\0', ""), "ậxが❤!");
+        assert_eq!(select_row(&mut grid, 2), marks);
+        feed(&mut grid, "\x1b[4;20Hu\u{308}v".as_bytes());
+        assert_eq!(grid.glyph(grid.cells[3][19].ch), 'ü');
+        assert_eq!(grid.cells[4][0].ch, 'v');
+
+        // Nothing before it on the row; repeated by REP; endless marks.
+        let mut grid = TerminalGrid::new(20, 5);
+        feed(&mut grid, "\u{308}u\u{308}\x1b[2b".as_bytes());
+        assert_eq!(glyphs(&grid, 0), "üüü");
+        feed(
+            &mut grid,
+            format!("\r\nx{}", "\u{301}".repeat(5000)).as_bytes(),
+        );
+        assert!(select_row(&mut grid, 1).len() <= Clusters::MAX_TEXT);
+        // A reset does not change what the placeholders mean.
+        let before = grid.cells[0][0].ch;
+        feed(&mut grid, "\x1bce\u{301}".as_bytes());
+        assert_ne!(grid.cells[0][0].ch, before);
+        assert_eq!(glyphs(&grid, 0), "é");
+    }
+
+    #[test]
+    fn private_characters_print_as_themselves() {
+        let mut grid = TerminalGrid::new(20, 4);
+        // The first is taken as a placeholder before a program prints that character.
+        feed(&mut grid, "u\u{308}\u{100000}\u{100001}".as_bytes());
+        let text: Vec<char> = (0..3).map(|c| grid.glyph(grid.cells[0][c].ch)).collect();
+        assert_eq!(text, ['ü', '\u{100000}', '\u{100001}']);
     }
 
     #[test]

@@ -786,7 +786,7 @@ impl TermRenderer {
                     geom.row_clip(row),
                 );
                 let mut key = row_key(p_grid, row, st.cursor_vis);
-                fill_overflow(&mut self.atlas, text, &mut key, p_grid.cols, ctx.size_px);
+                fill_overflow(&mut self.atlas, text, &mut key, p_grid, ctx.size_px);
                 rows.push(key);
             }
 
@@ -885,7 +885,7 @@ impl TermRenderer {
                     key.overflow_up = old_key.overflow_up;
                     key.overflow_down = old_key.overflow_down;
                 } else {
-                    fill_overflow(&mut self.atlas, text, &mut key, grid.cols, ctx.size_px);
+                    fill_overflow(&mut self.atlas, text, &mut key, grid, ctx.size_px);
                 }
                 rows.push(key);
             }
@@ -1929,17 +1929,18 @@ fn fill_overflow(
     atlas: &mut GlyphAtlas,
     text: &mut TextEngine,
     key: &mut RowKey,
-    cols: usize,
+    grid: &TerminalGrid,
     size_px: f32,
 ) {
     let cell_h = atlas.cell_h;
     let y_off = atlas.glyph_y_offset;
     let (mut up, mut down) = (false, false);
-    for cell in key.cells.iter().take(cols) {
+    for cell in key.cells.iter().take(grid.cols) {
         if matches!(cell.ch, ' ' | '\0' | '\u{E0B0}' | '\u{E0B2}') {
             continue;
         }
-        let g = atlas.get_or_rasterize(text, cell.ch, size_px, cell.flags.bold, cell.flags.italic);
+        let glyph = grid.glyph(cell.ch);
+        let g = atlas.get_or_rasterize(text, glyph, size_px, cell.flags.bold, cell.flags.italic);
         if g.width == 0 || g.height == 0 {
             continue;
         }
@@ -2154,7 +2155,7 @@ fn draw_row(
                 let glyph_y_offset = atlas.glyph_y_offset;
                 let glyph = atlas.get_or_rasterize(
                     text,
-                    cell.ch,
+                    grid.glyph(cell.ch),
                     st.size_px,
                     cell.flags.bold,
                     cell.flags.italic,

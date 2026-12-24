@@ -1,3 +1,4 @@
+mod compose;
 mod damage;
 mod grid;
 mod palette;
