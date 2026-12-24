@@ -39,10 +39,9 @@ use wayland_client::{
 
 use crate::capture::{
     annotation_bounds, copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in,
-    encode_cropped_png, focused_window_selection, frame_selection_to_global_logical,
-    is_recording_active, open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows,
-    render_annotations, request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm,
-    start_region_recording, stop_active_recording, Annotation, CapturedFrame, ToolKind,
+    encode_cropped_png, is_recording_active, open_in_viewer, query_wm_theme, render_annotations,
+    request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
+    stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -407,10 +406,9 @@ impl ShotApp {
     }
 
     fn start_recording_selection(&mut self) {
-        let sel = self.normalized_selection();
-        let outputs = query_wm_outputs();
-        let (x, y, w, h) =
-            frame_selection_to_global_logical(sel, self.frame.width, self.frame.height, &outputs);
+        let (x, y, w, h) = self
+            .frame
+            .selection_to_global_logical(self.normalized_selection());
         match start_region_recording(x, y, w, h, self.app_cfg.save_dir.as_deref()) {
             Ok(path) => {
                 info!(path = %path.display(), x, y, w, h, "started region screen recording");
@@ -459,6 +457,14 @@ impl ShotApp {
             });
         }
         None
+    }
+
+    /// Selects the window in use; without one on this monitor the selection stays as it is.
+    fn select_window(&mut self) {
+        if let Some(sel) = self.frame.window_selection() {
+            self.selection = Some(sel);
+            self.dirty = true;
+        }
     }
 
     fn nudge_selection(&mut self, dx: f32, dy: f32) {
@@ -936,13 +942,16 @@ impl ShotApp {
                 c_text,
             ),
         ];
+        let has_window = self.frame.window_selection().is_some();
         let mut rx = tb_x + tb_w - 8.0 * s;
         for (hit, lbl, bw, bg, fg) in actions {
             rx -= bw;
             if rx < tx + 4.0 * s {
                 break;
             }
-            let hov = self.hovered == Some(hit);
+            let enabled = hit != ShotHit::WindowCapture || has_window;
+            let hov = enabled && self.hovered == Some(hit);
+            let fg = if enabled { fg } else { fg.with_alpha(96) };
             let draw_bg = if hov { c_accent } else { bg };
             canvas.fill_rounded_rect(rx, by, bw, bh, 6.0 * s, draw_bg);
             self.text_engine.draw_text(
@@ -1273,15 +1282,7 @@ impl KeyboardHandler for ShotApp {
                 self.dirty = true;
             }
             Keysym::w | Keysym::W => {
-                let wins = query_wm_windows();
-                let outs = query_wm_outputs();
-                self.selection = Some(focused_window_selection(
-                    self.frame.width,
-                    self.frame.height,
-                    &wins,
-                    &outs,
-                ));
-                self.dirty = true;
+                self.select_window();
             }
             Keysym::o | Keysym::O => self.finish_capture(false, true, true),
             Keysym::t | Keysym::T => self.finish_ocr(),
@@ -1461,15 +1462,7 @@ impl PointerHandler for ShotApp {
                                 self.dirty = true;
                             }
                             ShotHit::WindowCapture => {
-                                let wins = query_wm_windows();
-                                let outs = query_wm_outputs();
-                                self.selection = Some(focused_window_selection(
-                                    self.frame.width,
-                                    self.frame.height,
-                                    &wins,
-                                    &outs,
-                                ));
-                                self.dirty = true;
+                                self.select_window();
                             }
                             ShotHit::DelayedRecapture => {
                                 spawn_via_wm(&format!(

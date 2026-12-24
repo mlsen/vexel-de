@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, RgbaImage};
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, OutputInfo, SnapZone, Theme, WindowInfo};
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, OutputInfo, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color};
 
 #[derive(Debug, Clone)]
@@ -17,6 +17,10 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// The monitor shown.
+    pub output: Option<OutputInfo>,
+    /// The window in use on that monitor when the picture was taken.
+    pub window: Option<WindowInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +85,42 @@ pub fn decode_vxsh(bytes: &[u8]) -> Result<CapturedFrame, String> {
         width,
         height,
         rgba: bytes[12..12 + expected].to_vec(),
+        output: None,
+        window: None,
     })
+}
+
+/// Monitor name and window from the reply to `CaptureScreen`.
+fn parse_capture_reply(line: &str) -> (Option<String>, Option<WindowInfo>) {
+    let Some(mut result) = serde_json::from_str::<IpcResponse>(line)
+        .ok()
+        .and_then(|resp| resp.result)
+    else {
+        return (None, None);
+    };
+    let output = result["output"].as_str().map(str::to_string);
+    let window = serde_json::from_value(result["window"].take()).ok();
+    (output, window)
+}
+
+/// The monitor a `frame_w` x `frame_h` picture was taken from. `name` is what the compositor
+/// said; without it only the size is left to go by (primary first on ties).
+fn find_frame_output(
+    outputs: &[OutputInfo],
+    name: Option<&str>,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<OutputInfo> {
+    let matches = |o: &&OutputInfo| {
+        let (pw, ph) = (o.width.max(0) as u32, o.height.max(0) as u32);
+        (pw == frame_w && ph == frame_h) || (pw == frame_h && ph == frame_w)
+    };
+    name.and_then(|name| outputs.iter().find(|o| o.name == name))
+        .or_else(|| outputs.iter().filter(matches).find(|o| o.primary))
+        .or_else(|| outputs.iter().find(matches))
+        .or_else(|| outputs.iter().find(|o| o.primary))
+        .or_else(|| outputs.first())
+        .cloned()
 }
 
 pub fn request_wm_capture() -> Result<CapturedFrame, String> {
@@ -108,6 +147,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
     let _ = reader.read_line(&mut resp_line);
+    let (output_name, window) = parse_capture_reply(&resp_line);
 
     // Wait up to 800ms for vexel-wm's next rendered frame to atomically land the dump
     let deadline = Instant::now() + Duration::from_millis(800);
@@ -115,7 +155,15 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
         if dump_path.exists() {
             let data = fs::read(&dump_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&dump_path);
-            return decode_vxsh(&data);
+            let mut frame = decode_vxsh(&data)?;
+            frame.output = find_frame_output(
+                &query_wm_outputs(),
+                output_name.as_deref(),
+                frame.width,
+                frame.height,
+            );
+            frame.window = window;
+            return Ok(frame);
         }
         thread::sleep(Duration::from_millis(8));
     }
@@ -137,34 +185,7 @@ pub fn query_wm_theme() -> Option<Theme> {
     resp.result.and_then(|v| serde_json::from_value(v).ok())
 }
 
-pub fn query_wm_windows() -> Vec<WindowInfo> {
-    let sock = default_socket_path();
-    let Ok(mut stream) = UnixStream::connect(sock) else {
-        return Vec::new();
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::ListWindows);
-    let Ok(line) = serde_json::to_string(&req) else {
-        return Vec::new();
-    };
-    if writeln!(stream, "{line}").is_err() {
-        return Vec::new();
-    }
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    if reader.read_line(&mut resp_line).is_err() {
-        return Vec::new();
-    }
-    let Ok(resp) = serde_json::from_str::<IpcResponse>(&resp_line) else {
-        return Vec::new();
-    };
-    resp.result
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
-}
-
-pub fn query_wm_outputs() -> Vec<OutputInfo> {
+fn query_wm_outputs() -> Vec<OutputInfo> {
     let sock = default_socket_path();
     let Ok(mut stream) = UnixStream::connect(sock) else {
         return Vec::new();
@@ -191,61 +212,54 @@ pub fn query_wm_outputs() -> Vec<OutputInfo> {
         .unwrap_or_default()
 }
 
-/// Computes a window-capture selection rectangle in frame coordinates from the focused WM window.
-pub fn focused_window_selection(
-    frame_w: u32,
-    frame_h: u32,
-    windows: &[WindowInfo],
-    outputs: &[OutputInfo],
-) -> (f32, f32, f32, f32) {
-    let fw = frame_w as f32;
-    let fh = frame_h as f32;
-    let bar_h = (fh * 0.045).clamp(32.0, 56.0);
-    let work_h = (fh - bar_h).max(64.0);
-    if let Some(win) = windows.iter().find(|w| w.focused && !w.minimized) {
-        // Use exact WM window geometry whenever available, converting logical WM coords
-        // into physical frame pixels using the output's scale and origin!
-        if win.width >= 32 && win.height >= 32 {
-            let out = outputs
-                .iter()
-                .find(|o| !win.output.is_empty() && o.name == win.output)
-                .or_else(|| outputs.first());
-            let (ox, oy, scale_x, scale_y) = if let Some(o) = out {
-                let sx = if o.logical_width > 0 {
-                    fw / o.logical_width as f32
-                } else {
-                    o.scale.max(0.5)
-                };
-                let sy = if o.logical_height > 0 {
-                    fh / o.logical_height as f32
-                } else {
-                    o.scale.max(0.5)
-                };
-                (o.x as f32, o.y as f32, sx, sy)
+impl CapturedFrame {
+    /// Frame pixels per logical pixel of the monitor shown.
+    fn pixels_per_logical(&self) -> Option<(f64, f64)> {
+        let o = self.output.as_ref()?;
+        let ratio = |pixels: u32, logical: i32| {
+            if logical > 0 {
+                f64::from(pixels) / f64::from(logical)
             } else {
-                (0.0, 0.0, 1.0, 1.0)
-            };
-            let x0 = ((win.x as f32 - ox) * scale_x).clamp(0.0, fw - 16.0);
-            let y0 = ((win.y as f32 - oy) * scale_y).clamp(0.0, fh - 16.0);
-            let x1 = (((win.x + win.width) as f32 - ox) * scale_x).clamp(x0 + 16.0, fw);
-            let y1 = (((win.y + win.height) as f32 - oy) * scale_y).clamp(y0 + 16.0, fh);
-            return (x0, y0, x1, y1);
-        }
-        if let Some(snap) = win.snap {
-            return match snap {
-                SnapZone::Left => (0.0, 0.0, fw * 0.5, work_h),
-                SnapZone::Right => (fw * 0.5, 0.0, fw, work_h),
-                SnapZone::Maximize => (0.0, 0.0, fw, work_h),
-                SnapZone::TopLeft => (0.0, 0.0, fw * 0.5, work_h * 0.5),
-                SnapZone::TopRight => (fw * 0.5, 0.0, fw, work_h * 0.5),
-                SnapZone::BottomLeft => (0.0, work_h * 0.5, fw * 0.5, work_h),
-                SnapZone::BottomRight => (fw * 0.5, work_h * 0.5, fw, work_h),
-            };
-        }
+                f64::from(o.scale.max(0.5))
+            }
+        };
+        Some((
+            ratio(self.width, o.logical_width),
+            ratio(self.height, o.logical_height),
+        ))
     }
-    let mx = fw * 0.10;
-    let my = work_h * 0.08;
-    (mx, my, fw - mx, work_h - my)
+
+    /// Where the window in use lies in the picture, in frame pixels `(x0, y0, x1, y1)`.
+    /// `None` when the monitor shown has no window.
+    pub fn window_selection(&self) -> Option<(f32, f32, f32, f32)> {
+        let win = self.window.as_ref()?;
+        let out = self.output.as_ref().filter(|o| o.name == win.output)?;
+        let (sx, sy) = self.pixels_per_logical()?;
+        let edge = |pos: i32, origin: i32, scale: f64, max: u32| {
+            (f64::from(pos - origin) * scale).clamp(0.0, f64::from(max)) as f32
+        };
+        let x0 = edge(win.x, out.x, sx, self.width);
+        let y0 = edge(win.y, out.y, sy, self.height);
+        let x1 = edge(win.x + win.width, out.x, sx, self.width);
+        let y1 = edge(win.y + win.height, out.y, sy, self.height);
+        (x1 - x0 >= 16.0 && y1 - y0 >= 16.0).then_some((x0, y0, x1, y1))
+    }
+
+    /// Converts a selection in frame pixels into global logical compositor coordinates, which
+    /// is what `wf-recorder -g` expects.
+    pub fn selection_to_global_logical(
+        &self,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) -> (i32, i32, u32, u32) {
+        let (Some(o), Some((sx, sy))) = (self.output.as_ref(), self.pixels_per_logical()) else {
+            return (x as i32, y as i32, w, h);
+        };
+        let gx = o.x + (x as f64 / sx).round() as i32;
+        let gy = o.y + (y as f64 / sy).round() as i32;
+        let gw = ((w as f64 / sx).round() as u32).max(2);
+        let gh = ((h as f64 / sy).round() as u32).max(2);
+        (gx, gy, gw, gh)
+    }
 }
 
 pub fn spawn_via_wm(cmd: &str) {
@@ -769,49 +783,6 @@ pub fn format_even_region_geometry(x: i32, y: i32, w: u32, h: u32) -> (i32, i32,
     (x, y, ew, eh, format!("{x},{y} {ew}x{eh}"))
 }
 
-/// Converts a selection in the captured frame's physical pixels into global logical
-/// compositor coordinates, which is what `wf-recorder -g` expects.
-///
-/// The frame is the dump of one output; it is identified by its physical size
-/// (primary output first on ties).
-pub fn frame_selection_to_global_logical(
-    sel: (u32, u32, u32, u32),
-    frame_w: u32,
-    frame_h: u32,
-    outputs: &[OutputInfo],
-) -> (i32, i32, u32, u32) {
-    let (x, y, w, h) = sel;
-    let matches = |o: &&OutputInfo| {
-        let (pw, ph) = (o.width.max(0) as u32, o.height.max(0) as u32);
-        (pw == frame_w && ph == frame_h) || (pw == frame_h && ph == frame_w)
-    };
-    let out = outputs
-        .iter()
-        .filter(matches)
-        .find(|o| o.primary)
-        .or_else(|| outputs.iter().find(matches))
-        .or_else(|| outputs.iter().find(|o| o.primary))
-        .or_else(|| outputs.first());
-    let Some(o) = out else {
-        return (x as i32, y as i32, w, h);
-    };
-    let sx = if o.logical_width > 0 {
-        frame_w as f64 / o.logical_width as f64
-    } else {
-        f64::from(o.scale.max(0.5))
-    };
-    let sy = if o.logical_height > 0 {
-        frame_h as f64 / o.logical_height as f64
-    } else {
-        f64::from(o.scale.max(0.5))
-    };
-    let gx = o.x + (x as f64 / sx).round() as i32;
-    let gy = o.y + (y as f64 / sy).round() as i32;
-    let gw = ((w as f64 / sx).round() as u32).max(2);
-    let gh = ((h as f64 / sy).round() as u32).max(2);
-    (gx, gy, gw, gh)
-}
-
 pub fn default_recording_path(save_dir: Option<&str>) -> PathBuf {
     let base = save_dir
         .filter(|s| !s.trim().is_empty())
@@ -1027,6 +998,16 @@ mod tests {
         .unwrap()
     }
 
+    fn frame_of(outs: &[OutputInfo], name: &str, w: u32, h: u32) -> CapturedFrame {
+        CapturedFrame {
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            output: find_frame_output(outs, Some(name), w, h),
+            window: None,
+        }
+    }
+
     #[test]
     fn converts_frame_selection_to_global_logical_coordinates() {
         // Laptop 2880x1800 @2x left, external 1920x1080 @1x to its right.
@@ -1036,14 +1017,64 @@ mod tests {
         ];
         // Selection on the laptop frame: physical -> logical (halved).
         assert_eq!(
-            frame_selection_to_global_logical((200, 100, 800, 400), 2880, 1800, &outs),
+            frame_of(&outs, "eDP-1", 2880, 1800).selection_to_global_logical((200, 100, 800, 400)),
             (100, 50, 400, 200)
         );
         // Selection on the external frame: shifted by its position.
         assert_eq!(
-            frame_selection_to_global_logical((10, 20, 300, 200), 1920, 1080, &outs),
+            frame_of(&outs, "DP-1", 1920, 1080).selection_to_global_logical((10, 20, 300, 200)),
             (1450, 20, 300, 200)
         );
+    }
+
+    #[test]
+    fn a_selection_stays_on_the_monitor_shown_when_both_have_the_same_size() {
+        let outs = vec![
+            out("DP-1", 1920, 1080, 1920, 1080, 0, true),
+            out("DP-2", 1920, 1080, 1920, 1080, 1920, false),
+        ];
+        assert_eq!(
+            frame_of(&outs, "DP-2", 1920, 1080).selection_to_global_logical((10, 20, 300, 200)),
+            (1930, 20, 300, 200)
+        );
+        assert_eq!(
+            frame_of(&outs, "DP-1", 1920, 1080).selection_to_global_logical((10, 20, 300, 200)),
+            (10, 20, 300, 200)
+        );
+    }
+
+    #[test]
+    fn the_window_button_selects_the_window_in_use_on_the_monitor_shown() {
+        let reply = |window: serde_json::Value| {
+            let line = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": { "queued": "/run/x", "output": "DP-2", "window": window }
+            });
+            parse_capture_reply(&line.to_string())
+        };
+        // As sent by vexel-wm: the overlay is about to take the focus, so `focused` says nothing.
+        let win = serde_json::json!({
+            "id": 7, "app_id": "a", "title": "t", "output": "DP-2", "desktop": 1,
+            "focused": false, "minimized": false, "snap": null,
+            "x": 2020, "y": 50, "width": 400, "height": 300
+        });
+        let outs = vec![
+            out("DP-1", 1920, 1080, 1920, 1080, 0, true),
+            out("DP-2", 3840, 2160, 1920, 1080, 1920, false),
+        ];
+        let (name, window) = reply(win);
+        let mut frame = frame_of(&outs, name.as_deref().unwrap(), 3840, 2160);
+        frame.window = window;
+        assert_eq!(
+            frame.window_selection(),
+            Some((200.0, 100.0, 1000.0, 700.0))
+        );
+
+        // No window there: nothing to select, rather than some box in the middle.
+        frame.window = reply(serde_json::Value::Null).1;
+        assert_eq!(frame.window_selection(), None);
+        // An answer without the names (or none at all) is no error.
+        assert!(parse_capture_reply("").0.is_none());
     }
 
     #[test]
