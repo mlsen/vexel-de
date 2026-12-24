@@ -532,8 +532,7 @@ impl StoreWorker {
                         WorkerCmd::RunOnce(attr) => {
                             let label = vexel_i18n::tf("store.status.running", &[("pkg", &attr)]);
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
-                            let flake_ref = format!("nixpkgs#{attr}");
-                            match spawn_nix_run(&flake_ref) {
+                            match run_nix_once(&attr, &evt_tx) {
                                 Ok(()) => {
                                     send_evt(
                                         &evt_tx,
@@ -1528,15 +1527,121 @@ fn upgrade_profile(allow_unfree: bool, evt_tx: &Sender<WorkerEvent>) -> Result<(
     }
 }
 
-fn spawn_nix_run(flake_ref: &str) -> Result<(), String> {
-    let mut cmd = nix_nixpkgs_cmd()?;
-    cmd.args(["run", flake_ref])
+/// Whether a package brings a program with a window, going by its desktop entries in `outs`.
+/// One without any (ripgrep) or with `Terminal=true` (btop) needs a terminal.
+fn has_window(outs: &[PathBuf]) -> bool {
+    outs.iter()
+        .filter_map(|out| fs::read_dir(out.join("share/applications")).ok())
+        .flat_map(|dir| dir.flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "desktop"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .any(|entry| {
+            !entry
+                .lines()
+                .any(|l| l.replace(' ', "").eq_ignore_ascii_case("Terminal=true"))
+        })
+}
+
+/// Runs its arguments after the first, and keeps the terminal open so that the output of a
+/// program that ends right away can be read. The first argument is what to say then.
+const RUN_AND_WAIT_SCRIPT: &str =
+    r#"hint="$1"; shift; "$@"; printf '\n%s ' "$hint"; read -r _ || true"#;
+
+/// `cmd` wrapped so that it runs in a terminal window.
+fn in_terminal(cmd: &Command) -> Command {
+    let sibling = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("vexel-term"))
+        .filter(|p| p.is_file());
+    let mut term = match sibling {
+        Some(path) => Command::new(path),
+        None => tool_command("vexel-term"),
+    };
+    term.args(["-e", "sh", "-c", RUN_AND_WAIT_SCRIPT, "sh"])
+        .arg(vexel_i18n::t("store.status.run_press_enter"))
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            term.env(key, value);
+        }
+    }
+    term
+}
+
+/// Starts `cmd` on its own. Fails when it cannot be started or gives up within `patience`.
+fn start_detached(mut cmd: Command, patience: Duration) -> Result<(), String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(vexel_i18n::tf(
+                    "store.err.run_failed",
+                    &[("status", &status.to_string())],
+                ));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
+    // Collects the exit status once the program ends, or it would stay as a zombie.
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Tries a package without installing it. It is fetched first, so that a package that does
+/// not exist, is not available for this machine or is refused is reported with its reason.
+fn run_nix_once(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+    let flake_ref = format!("nixpkgs#{attr}");
+    let allow_unfree = is_known_unfree_attr(attr);
+    let with_flags = |args: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        if allow_unfree {
+            args.push("--impure".into());
+        }
+        args.push(flake_ref.clone());
+        args
+    };
+    let nix = |args: &[&str]| -> Result<Command, String> {
+        let mut cmd = nix_nixpkgs_cmd()?;
+        if allow_unfree {
+            cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+        }
+        cmd.args(with_flags(args));
+        Ok(cmd)
+    };
+
+    let build = with_flags(&["build", "--no-link"]);
+    let build: Vec<&str> = build.iter().map(String::as_str).collect();
+    run_nix_nixpkgs_with_repair(&build, allow_unfree, evt_tx)?;
+    let outs: Vec<PathBuf> = nix(&["build", "--no-link", "--print-out-paths"])?
+        .stdin(Stdio::null())
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let run = nix(&["run"])?;
+    let run = if has_window(&outs) {
+        run
+    } else {
+        in_terminal(&run)
+    };
+    start_detached(run, Duration::from_secs(3))
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
@@ -2671,6 +2776,64 @@ mod tests {
         assert!(update_flake_then_rebuild(&flake, &profile, update, || Ok(())).is_ok());
         assert_eq!(read(), "new lock");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programs_without_a_window_are_tried_in_a_terminal() {
+        let dir = std::env::temp_dir().join(format!("vexel-store-apps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = |name: &str, entries: &[(&str, &str)]| {
+            let apps = dir.join(name).join("share/applications");
+            fs::create_dir_all(&apps).unwrap();
+            for (file, text) in entries {
+                fs::write(apps.join(file), text).unwrap();
+            }
+            vec![dir.join(name)]
+        };
+        let gui = "[Desktop Entry]\nExec=x\nTerminal=false\n";
+        let tui = "[Desktop Entry]\nExec=btop\nTerminal=true\n";
+        assert!(has_window(&out("gimp", &[("gimp.desktop", gui)])));
+        assert!(has_window(&out(
+            "vim",
+            &[("a.desktop", tui), ("b.desktop", gui)]
+        )));
+        assert!(!has_window(&out("btop", &[("btop.desktop", tui)])));
+        assert!(!has_window(&out("odd", &[("mimeinfo.cache", gui)])));
+        assert!(!has_window(&[dir.join("ripgrep")]));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut run = Command::new("nix");
+        run.args(["run", "nixpkgs#btop"])
+            .env("NIXPKGS_ALLOW_UNFREE", "1");
+        let term = in_terminal(&run);
+        let args: Vec<_> = term.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args[0], "-e");
+        assert_eq!(args[args.len() - 3..], ["nix", "run", "nixpkgs#btop"]);
+        assert_eq!(term.get_envs().count(), 1);
+        // The part inside the terminal: the program with its arguments, then the hint.
+        let out = Command::new("sh")
+            .args(["-c", RUN_AND_WAIT_SCRIPT, "sh", "Press Enter"])
+            .args(["printf", "%s|", "a b", "c"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|c|\nPress Enter ");
+    }
+
+    #[test]
+    fn a_program_that_gives_up_at_once_is_reported() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let patience = Duration::from_millis(400);
+        let err = start_detached(sh("exit 3"), patience).unwrap_err();
+        assert!(err.contains('3'), "{err}");
+        assert_eq!(start_detached(sh("exit 0"), patience), Ok(()));
+        assert_eq!(start_detached(sh("sleep 2; exit 3"), patience), Ok(()));
+        let err = start_detached(Command::new("vexel-no-such-program"), patience).unwrap_err();
+        assert!(err.contains("vexel-no-such-program"), "{err}");
     }
 
     #[test]
