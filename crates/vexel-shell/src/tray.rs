@@ -92,9 +92,10 @@ pub enum TrayCommand {
         x: i32,
         y: i32,
     },
-    SecondaryActivate {
+    Click {
         service: String,
         object_path: String,
+        methods: ClickMethods,
         x: i32,
         y: i32,
     },
@@ -497,6 +498,22 @@ fn activate_not_offered(err: &zbus::Error) -> bool {
     }
 }
 
+/// What a click asks the program for, best choice first.
+type ClickMethods = [&'static str; 2];
+const MIDDLE_CLICK: ClickMethods = ["SecondaryActivate", "ContextMenu"];
+/// For icons without a menu of their own that the shell could show.
+const RIGHT_CLICK: ClickMethods = ["ContextMenu", "SecondaryActivate"];
+
+/// Calls the second method only if the program does not have the first one.
+fn call_first_offered(methods: ClickMethods, mut call: impl FnMut(&str) -> zbus::Result<()>) {
+    for method in methods {
+        match call(method) {
+            Err(err) if activate_not_offered(&err) => {}
+            _ => return,
+        }
+    }
+}
+
 fn query_host_watcher_items(conn: &Connection) -> Vec<String> {
     let Ok(proxy) = Proxy::new(
         conn,
@@ -753,9 +770,10 @@ impl TrayWorker {
                                 }
                             }
                         }
-                        Ok(TrayCommand::SecondaryActivate {
+                        Ok(TrayCommand::Click {
                             service,
                             object_path,
+                            methods,
                             x,
                             y,
                         }) => {
@@ -765,9 +783,7 @@ impl TrayWorker {
                                 object_path.as_str(),
                                 "org.kde.StatusNotifierItem",
                             ) {
-                                if proxy.call::<_, _, ()>("ContextMenu", &(x, y)).is_err() {
-                                    let _: Result<(), _> = proxy.call("SecondaryActivate", &(x, y));
-                                }
+                                call_first_offered(methods, |name| proxy.call(name, &(x, y)));
                             }
                         }
                         Ok(TrayCommand::Scroll {
@@ -809,9 +825,7 @@ impl TrayWorker {
                                 object_path.as_str(),
                                 "org.kde.StatusNotifierItem",
                             ) {
-                                if proxy.call::<_, _, ()>("ContextMenu", &(x, y)).is_err() {
-                                    let _: Result<(), _> = proxy.call("SecondaryActivate", &(x, y));
-                                }
+                                call_first_offered(RIGHT_CLICK, |name| proxy.call(name, &(x, y)));
                             }
                         }
                         Ok(TrayCommand::FetchSubmenu {
@@ -910,9 +924,10 @@ impl TrayWorker {
     }
 
     pub fn secondary_activate(&self, item: &TrayItem, x: i32, y: i32) {
-        let _ = self.cmd_tx.send(TrayCommand::SecondaryActivate {
+        let _ = self.cmd_tx.send(TrayCommand::Click {
             service: item.service.clone(),
             object_path: item.object_path.clone(),
+            methods: MIDDLE_CLICK,
             x,
             y,
         });
@@ -938,9 +953,10 @@ impl TrayWorker {
                 y,
             });
         } else {
-            let _ = self.cmd_tx.send(TrayCommand::SecondaryActivate {
+            let _ = self.cmd_tx.send(TrayCommand::Click {
                 service: item.service.clone(),
                 object_path: item.object_path.clone(),
+                methods: RIGHT_CLICK,
                 x,
                 y,
             });
@@ -1052,19 +1068,40 @@ mod tests {
         assert!((trimmed.opaque_fill_ratio() - 1.0).abs() < 1e-4);
     }
 
+    /// A program's error answer to a call.
+    fn answer(name: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/Item", "Activate")
+            .unwrap()
+            .build(&(1i32, 2i32))
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), name)
+            .unwrap()
+            .build(&"no such method")
+            .unwrap();
+        zbus::Error::from(reply)
+    }
+
+    #[test]
+    fn middle_click_asks_for_the_second_action_not_for_the_menu() {
+        let called = |methods, result: fn() -> zbus::Result<()>| {
+            let mut names = Vec::new();
+            call_first_offered(methods, |name| {
+                names.push(name.to_string());
+                result()
+            });
+            names
+        };
+        assert_eq!(called(MIDDLE_CLICK, || Ok(())), ["SecondaryActivate"]);
+        assert_eq!(called(RIGHT_CLICK, || Ok(())), ["ContextMenu"]);
+        let unknown = || Err(answer("org.freedesktop.DBus.Error.UnknownMethod"));
+        assert_eq!(called(MIDDLE_CLICK, unknown), MIDDLE_CLICK);
+        // Slow is not the same as missing: the action may still be on its way.
+        let slow = || Err(answer("org.freedesktop.DBus.Error.NoReply"));
+        assert_eq!(called(RIGHT_CLICK, slow), ["ContextMenu"]);
+    }
+
     #[test]
     fn icons_without_activate_are_recognised() {
-        let answer = |name: &str| {
-            let call = zbus::Message::method_call("/Item", "Activate")
-                .unwrap()
-                .build(&(1i32, 2i32))
-                .unwrap();
-            let reply = zbus::Message::error(&call.header(), name)
-                .unwrap()
-                .build(&"no such method")
-                .unwrap();
-            zbus::Error::from(reply)
-        };
         let unknown = answer("org.freedesktop.DBus.Error.UnknownMethod");
         assert!(activate_not_offered(&unknown), "{unknown:?}");
         assert!(!activate_not_offered(&answer(
