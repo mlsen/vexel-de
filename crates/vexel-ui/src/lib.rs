@@ -25,8 +25,9 @@ pub use text::{RasterizedGlyph, TextAlign, TextEngine, TextStyle};
 pub use wallpaper::{render_theme_wallpaper, WallpaperPreset};
 pub use widgets::{
     draw_choice_modal, draw_confirm_modal, draw_spinner, query_wm_locale, query_wm_theme,
-    read_clipboard_text, send_desktop_notification, write_clipboard_text, InputKey, ScrollbarHit,
-    ScrollbarMetrics, TextInput, TextInputDrawResult, TextInputEvent, UiRect,
+    read_clipboard_text, send_desktop_notification, send_desktop_notification_and_wait,
+    write_clipboard_text, InputKey, ScrollbarHit, ScrollbarMetrics, TextInput, TextInputDrawResult,
+    TextInputEvent, UiRect,
 };
 
 /// Baseline UI density multiplier for VEXEL Shell & native apps so that at any Wayland output

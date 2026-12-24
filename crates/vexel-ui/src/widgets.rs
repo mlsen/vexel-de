@@ -1685,39 +1685,44 @@ pub fn send_desktop_notification(app_name: &str, summary: &str, body: &str) {
     let app = app_name.to_string();
     let sum = summary.to_string();
     let b = body.to_string();
-    std::thread::spawn(move || {
-        let ok = Command::new("notify-send")
-            .args(["-a", &app, &sum, &b])
+    std::thread::spawn(move || send_desktop_notification_and_wait(&app, &sum, &b));
+}
+
+/// Like [`send_desktop_notification`], but returns once the notification is handed over. For
+/// programs that quit right afterwards: the end of the process also ends the thread that would
+/// have sent it.
+pub fn send_desktop_notification_and_wait(app_name: &str, summary: &str, body: &str) {
+    let ok = Command::new("notify-send")
+        .args(["-a", app_name, summary, body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                app_name,
+                "0",
+                "",
+                summary,
+                body,
+                "[]",
+                "{}",
+                "3500",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = Command::new("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.Notifications",
-                    "--object-path",
-                    "/org/freedesktop/Notifications",
-                    "--method",
-                    "org.freedesktop.Notifications.Notify",
-                    &app,
-                    "0",
-                    "",
-                    &sum,
-                    &b,
-                    "[]",
-                    "{}",
-                    "3500",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    });
+            .status();
+    }
 }
 
 #[cfg(test)]
