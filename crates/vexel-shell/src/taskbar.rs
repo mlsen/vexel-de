@@ -87,6 +87,8 @@ pub enum TaskbarHit {
     OverflowBtn,
     TelemetryBtn,
     TrayBtn(usize),
+    /// Opens the list of the tray icons there is no room for.
+    TrayOverflowBtn,
     LayoutBtn,
     QuickSettingsBtn,
     ClockBtn,
@@ -102,6 +104,9 @@ pub enum TaskbarDragVisual {
         insert_idx: Option<usize>,
     },
 }
+
+/// Places for tray icons.
+const MAX_TRAY: usize = 10;
 
 pub struct TaskbarState {
     pub theme: Theme,
@@ -178,6 +183,20 @@ impl TaskbarState {
             overflow_windows: Vec::new(),
             render_scale: 2.0,
         }
+    }
+
+    /// How many tray icons are drawn. From one more than there are places for, the last
+    /// place goes to the button that lists the others.
+    fn tray_shown(&self) -> usize {
+        match self.tray_items.len() {
+            n @ 0..=MAX_TRAY => n,
+            _ => MAX_TRAY - 1,
+        }
+    }
+
+    /// The tray icons without a place of their own.
+    pub fn tray_overflow(&self) -> &[TrayItem] {
+        &self.tray_items[self.tray_shown()..]
     }
 
     pub fn hit_test(&self, px: f64, py: f64) -> Option<TaskbarHit> {
@@ -659,11 +678,62 @@ impl TaskbarState {
             let tray_badge_s = ((18.0 * s).round() as i32).clamp(14, (tray_btn_s - 2).max(14));
             let tray_y = item_y + (item_h - tray_btn_s) / 2;
             let tray_gap = (2.0 * s).round() as i32;
-            let max_tray = self.tray_items.len().min(10);
             let err_col =
                 Color::from_hex_or(&self.theme.colors.err, Color::rgba(229, 91, 105, 255));
+            let attention_dot = |canvas: &mut Canvas, rect: HitRect| {
+                let dot = (5.0 * s).round();
+                canvas.fill_rounded_rect(
+                    (rect.x + rect.w) as f32 - dot - (2.0 * s),
+                    rect.y as f32 + (2.0 * s),
+                    dot,
+                    dot,
+                    dot * 0.5,
+                    err_col,
+                );
+            };
 
-            for idx in (0..max_tray).rev() {
+            let overflow = self.tray_overflow();
+            if !overflow.is_empty() {
+                let rect = HitRect {
+                    x: next_right_x - tray_btn_s,
+                    y: tray_y,
+                    w: tray_btn_s,
+                    h: tray_btn_s,
+                };
+                if self.hovered == Some(TaskbarHit::TrayOverflowBtn) {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        hover_col,
+                    );
+                }
+                text.draw_text(
+                    canvas,
+                    &format!("+{}", overflow.len()),
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_size * 0.92).max(9.5),
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Center,
+                    },
+                );
+                if overflow.iter().any(|item| item.needs_attention) {
+                    attention_dot(canvas, rect);
+                }
+                self.hit_zones.push((rect, TaskbarHit::TrayOverflowBtn));
+                next_right_x = rect.x - tray_gap;
+            }
+
+            for idx in (0..self.tray_shown()).rev() {
                 let item = &self.tray_items[idx];
                 let tx = next_right_x - tray_btn_s;
                 let rect = HitRect {
@@ -723,15 +793,7 @@ impl TaskbarState {
                     );
                 }
                 if item.needs_attention {
-                    let dot = (5.0 * s).round();
-                    canvas.fill_rounded_rect(
-                        (rect.x + rect.w) as f32 - dot - (2.0 * s),
-                        rect.y as f32 + (2.0 * s),
-                        dot,
-                        dot,
-                        dot * 0.5,
-                        err_col,
-                    );
+                    attention_dot(canvas, rect);
                 }
                 self.hit_zones.push((rect, TaskbarHit::TrayBtn(idx)));
                 next_right_x = tx - tray_gap;
@@ -1889,6 +1951,44 @@ mod tests {
             .hit_zones
             .iter()
             .any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
+    }
+
+    #[test]
+    fn tray_icons_without_a_place_are_in_the_overflow_menu() {
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let mut text = TextEngine::new();
+        let mut tb = TaskbarState::new(theme, "17:46".into(), "2026-12-12".into(), true);
+        for (count, shown, listed) in [(0, 0, 0), (9, 9, 0), (10, 10, 0), (11, 9, 2), (25, 9, 16)] {
+            tb.tray_items = (0..count)
+                .map(|i| TrayItem {
+                    key: format!(":1.{i}/Item"),
+                    service: format!(":1.{i}"),
+                    object_path: "/Item".into(),
+                    id: format!("app{i}"),
+                    title: String::new(),
+                    icon_name: String::new(),
+                    icon_theme_path: String::new(),
+                    menu_path: None,
+                    item_is_menu: false,
+                    needs_attention: false,
+                    pixmap: None,
+                    fill_ratio_milli: 0,
+                })
+                .collect();
+            let mut canvas = Canvas::new(1920, 48).unwrap();
+            tb.render(&mut canvas, &mut text, 1.0);
+            let hits = |want: fn(&TaskbarHit) -> bool| {
+                tb.hit_zones.iter().filter(|(_, hit)| want(hit)).count()
+            };
+            assert_eq!(hits(|h| matches!(h, TaskbarHit::TrayBtn(_))), shown);
+            assert_eq!(tb.tray_overflow().len(), listed);
+            assert_eq!(
+                hits(|h| *h == TaskbarHit::TrayOverflowBtn),
+                usize::from(listed > 0)
+            );
+            assert_eq!(shown + listed, count);
+        }
     }
 
     #[test]

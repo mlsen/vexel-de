@@ -64,7 +64,8 @@ use crate::notifications::{
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::popup_menu::{
-    render_tooltip, tray_menu_entries, PopupMenuAction, PopupMenuEntry, PopupMenuState,
+    render_tooltip, tray_menu_entries, tray_overflow_entries, PopupMenuAction, PopupMenuEntry,
+    PopupMenuState,
 };
 use crate::quick_settings::{
     quick_settings_height, QuickSettingsHit, QuickSettingsState, QuickSettingsView, QS_WIDTH,
@@ -1250,6 +1251,11 @@ impl ShellApp {
         self.close_popup_menu();
         match action {
             PopupMenuAction::TraySubmenu { .. } => {}
+            PopupMenuAction::TrayItem { key, anchor_x } => {
+                if let Some(item) = self.tray_items.iter().find(|i| i.key == key) {
+                    self.tray_worker.activate(item, anchor_x, 0);
+                }
+            }
             PopupMenuAction::TrayMenuEvent {
                 service,
                 menu_path,

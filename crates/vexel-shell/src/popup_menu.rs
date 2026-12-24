@@ -2,7 +2,7 @@ use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::taskbar::HitRect;
-use crate::tray::{TrayMenuEntry, TrayMenuResponse};
+use crate::tray::{TrayItem, TrayMenuEntry, TrayMenuResponse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupMenuAction {
@@ -10,6 +10,11 @@ pub enum PopupMenuAction {
         service: String,
         menu_path: String,
         item_id: i32,
+    },
+    /// Clicks a tray icon that has no place in the taskbar. `key` is that of the `TrayItem`.
+    TrayItem {
+        key: String,
+        anchor_x: i32,
     },
     /// Shows a submenu of a tray menu, or goes `back` to the menu it belongs to.
     TraySubmenu {
@@ -157,6 +162,31 @@ fn shortcut_width(text: &mut TextEngine, theme: &Theme, shortcut: Option<&str>, 
     })
 }
 
+/// The tray icons that have no place in the taskbar.
+pub fn tray_overflow_entries(items: &[TrayItem], anchor_x: i32) -> Vec<PopupMenuEntry> {
+    items
+        .iter()
+        .map(|item| {
+            let title = item.display_title();
+            PopupMenuEntry::Item {
+                label: if title.is_empty() {
+                    item.short_label()
+                } else {
+                    title
+                },
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::TrayItem {
+                    key: item.key.clone(),
+                    anchor_x,
+                },
+            }
+        })
+        .collect()
+}
+
 pub struct PopupMenuState {
     pub entries: Vec<PopupMenuEntry>,
     pub hovered: Option<usize>,
@@ -246,6 +276,18 @@ impl PopupMenuState {
             }
         }
         None
+    }
+
+    /// What a click at this position does.
+    pub fn action_at(&self, px: f64, py: f64) -> Option<PopupMenuAction> {
+        match self.entries.get(self.hit_test(px, py)?) {
+            Some(PopupMenuEntry::Item {
+                enabled: true,
+                action,
+                ..
+            }) => Some(action.clone()),
+            _ => None,
+        }
     }
 
     pub fn move_selection(&mut self, delta: isize) {

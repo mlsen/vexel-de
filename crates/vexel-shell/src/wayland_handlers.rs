@@ -1318,17 +1318,10 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Press {
                         button: BTN_LEFT, ..
                     } => {
-                        let act = self.popup_menu.as_ref().and_then(|pm| {
-                            let idx = pm.state.hit_test(event.position.0, event.position.1)?;
-                            match pm.state.entries.get(idx) {
-                                Some(PopupMenuEntry::Item {
-                                    enabled: true,
-                                    action,
-                                    ..
-                                }) => Some(action.clone()),
-                                _ => None,
-                            }
-                        });
+                        let act = self
+                            .popup_menu
+                            .as_ref()
+                            .and_then(|pm| pm.state.action_at(event.position.0, event.position.1));
                         if let Some(action) = act {
                             self.execute_popup_action(action, qh);
                         } else {
@@ -1338,7 +1331,18 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Press {
                         button: BTN_RIGHT, ..
                     } => {
+                        let act = self
+                            .popup_menu
+                            .as_ref()
+                            .and_then(|pm| pm.state.action_at(event.position.0, event.position.1));
                         self.close_popup_menu();
+                        // A listed tray icon has a menu of its own, like one in the taskbar.
+                        if let Some(PopupMenuAction::TrayItem { key, anchor_x }) = act {
+                            if let Some(item) = self.tray_items.iter().find(|i| i.key == key) {
+                                self.tray_worker
+                                    .open_context_menu(item, anchor_x, anchor_x, 0);
+                            }
+                        }
                     }
                     PointerEventKind::Axis {
                         vertical, source, ..
@@ -1753,6 +1757,11 @@ impl PointerHandler for ShellApp {
                                             self.show_tooltip(lbl, ax, Some(&bar_out), qh);
                                         }
                                     }
+                                    Some(TaskbarHit::TrayOverflowBtn) => {
+                                        let lbl = vexel_i18n::t("shell.tray_more");
+                                        let ax = event.position.0.round() as i32;
+                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                    }
                                     Some(TaskbarHit::PinnedBtn(idx)) => {
                                         if let Some(pin) = self.pinned_apps.get(idx) {
                                             let lbl = pin.name.clone();
@@ -1930,6 +1939,13 @@ impl PointerHandler for ShellApp {
                                 self.close_all_popups();
                                 ipc_client::switch_desktop(d);
                                 self.sync_windows_from_wm();
+                            }
+                            (Some(TaskbarHit::TrayOverflowBtn), BTN_LEFT) => {
+                                let entries = tray_overflow_entries(
+                                    self.bars[bar_idx].taskbar.tray_overflow(),
+                                    click_x,
+                                );
+                                self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
                             }
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_LEFT) => {
                                 self.close_all_popups();
