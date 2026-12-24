@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ fn current_uid_suffix() -> String {
     format!("-{uid}")
 }
 
-pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -34,7 +34,7 @@ pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::i
 }
 
 /// Removes a stored clipboard image together with its cached thumbnail.
-fn remove_image_files(path: &std::path::Path) {
+fn remove_image_files(path: &Path) {
     let _ = fs::remove_file(crate::thumb::thumb_path(path));
     let _ = fs::remove_file(path);
 }
@@ -128,7 +128,7 @@ pub struct ClipStore {
     pub entries: Vec<ClipEntry>,
 }
 
-pub fn state_dir() -> PathBuf {
+fn state_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_STATE_HOME") {
         if !xdg.is_empty() {
             return PathBuf::from(xdg).join("vexel");
@@ -138,18 +138,80 @@ pub fn state_dir() -> PathBuf {
     PathBuf::from(home).join(".local/state/vexel")
 }
 
-pub fn store_path() -> PathBuf {
-    state_dir().join("clipboard.json")
+/// A place the history can live in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Location {
+    /// JSON file with the entries.
+    file: PathBuf,
+    /// Folder of the images the entries point to.
+    images: PathBuf,
 }
 
-pub fn volatile_store_path() -> PathBuf {
-    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("vexel-clipboard.json");
+impl Location {
+    /// On disk, survives the session.
+    fn persistent() -> Self {
+        let dir = state_dir();
+        Self {
+            file: dir.join("clipboard.json"),
+            images: dir.join("clip-imgs"),
         }
     }
-    PathBuf::from("/tmp").join(format!("vexel-clipboard{}.json", current_uid_suffix()))
+
+    /// In the runtime directory, gone after logging out.
+    fn volatile() -> Self {
+        if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let dir = PathBuf::from(trimmed);
+                return Self {
+                    file: dir.join("vexel-clipboard.json"),
+                    images: dir.join("vexel-clip-imgs"),
+                };
+            }
+        }
+        let uid = current_uid_suffix();
+        let dir = PathBuf::from("/tmp");
+        Self {
+            file: dir.join(format!("vexel-clipboard{uid}.json")),
+            images: dir.join(format!("vexel-clip-imgs{uid}")),
+        }
+    }
+
+    /// Where the settings want the history, and the place it may still be in.
+    fn current_and_other() -> (Self, Self) {
+        if clip_cfg().persist_history {
+            (Self::persistent(), Self::volatile())
+        } else {
+            (Self::volatile(), Self::persistent())
+        }
+    }
+
+    /// Deletes what a history that moved away left here. Images in `entries` stay.
+    fn clear_leftovers(&self, entries: &[ClipEntry]) {
+        let _ = fs::remove_file(&self.file);
+        let Ok(files) = fs::read_dir(&self.images) else {
+            return;
+        };
+        let in_use = |file: &Path| {
+            entries.iter().any(|e| {
+                matches!(&e.content, ClipContent::Image { path, .. }
+                    if path == file || crate::thumb::thumb_path(path) == file)
+            })
+        };
+        for file in files.flatten() {
+            let ours = file.file_name().to_string_lossy().starts_with("clip-");
+            if ours && !in_use(&file.path()) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+        // Only goes when it is empty.
+        let _ = fs::remove_dir(&self.images);
+    }
+}
+
+fn create_private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
 }
 
 /// `clip.kdl`, re-parsed only when its mtime changes. A single `--ingest-*` run used to parse
@@ -177,7 +239,7 @@ fn clip_cfg() -> ClipAppConfig {
 /// entries. Released when the returned file is dropped.
 pub fn lock_store() -> Option<fs::File> {
     use std::os::fd::AsRawFd;
-    let path = volatile_store_path().with_extension("lock");
+    let path = Location::volatile().file.with_extension("lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -189,30 +251,6 @@ pub fn lock_store() -> Option<fs::File> {
         return None;
     }
     Some(file)
-}
-
-pub fn active_store_path() -> PathBuf {
-    let cfg = clip_cfg();
-    if cfg.persist_history {
-        store_path()
-    } else {
-        volatile_store_path()
-    }
-}
-
-pub fn images_dir() -> PathBuf {
-    let cfg = clip_cfg();
-    if cfg.persist_history {
-        state_dir().join("clip-imgs")
-    } else if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("vexel-clip-imgs");
-        }
-        PathBuf::from("/tmp").join(format!("vexel-clip-imgs{}", current_uid_suffix()))
-    } else {
-        PathBuf::from("/tmp").join(format!("vexel-clip-imgs{}", current_uid_suffix()))
-    }
 }
 
 fn unix_now() -> u64 {
@@ -230,12 +268,23 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 impl ClipStore {
     pub fn load() -> Self {
-        let path = active_store_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut store) = serde_json::from_str::<ClipStore>(&raw) {
-                store.sort_entries();
-                return store;
-            }
+        let (here, other) = Location::current_and_other();
+        Self::load_from(&here, &other)
+    }
+
+    /// The history in `here`. When there is none, the setting was changed since the last
+    /// save and the history still is in `other`; the next save brings it over.
+    fn load_from(here: &Location, other: &Location) -> Self {
+        let raw = match fs::read_to_string(&here.file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(&other.file),
+            read => read,
+        };
+        if let Some(mut store) = raw
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ClipStore>(&raw).ok())
+        {
+            store.sort_entries();
+            return store;
         }
         Self {
             next_id: 1,
@@ -243,29 +292,62 @@ impl ClipStore {
         }
     }
 
-    pub fn save(&self) {
-        let cfg = clip_cfg();
-        let path = if cfg.persist_history {
-            let _ = fs::remove_file(volatile_store_path());
-            store_path()
-        } else {
-            let _ = fs::remove_file(store_path());
-            volatile_store_path()
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-            if cfg.persist_history {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+    pub fn save(&mut self) {
+        let (here, other) = Location::current_and_other();
+        if here == Location::persistent() {
+            create_private_dir(&state_dir());
         }
+        self.save_to(&here, &other);
+    }
+
+    /// Writes the history and its images to `here`. `other` is emptied afterwards, and only
+    /// if that worked.
+    fn save_to(&mut self, here: &Location, other: &Location) {
+        self.bring_images_to(&here.images);
         // Compact JSON: the file is rewritten on every copy and can hold up to
         // 500 x 512 KiB of text, so pretty-printing only cost time and disk.
-        if let Ok(json) = serde_json::to_string(self) {
-            let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
-            if write_private_file(&tmp, json.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_err()
-            {
-                let _ = fs::remove_file(&tmp);
+        let Ok(json) = serde_json::to_string(self) else {
+            return;
+        };
+        let tmp = here
+            .file
+            .with_extension(format!("{}.json.tmp", std::process::id()));
+        if write_private_file(&tmp, json.as_bytes()).is_err()
+            || fs::rename(&tmp, &here.file).is_err()
+        {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        other.clear_leftovers(&self.entries);
+    }
+
+    /// Copies images that lie elsewhere into `dir`. An image that cannot be copied keeps its
+    /// old place.
+    fn bring_images_to(&mut self, dir: &Path) {
+        for entry in &mut self.entries {
+            let ClipContent::Image { path, .. } = &mut entry.content else {
+                continue;
+            };
+            if path.parent() == Some(dir) {
+                continue;
             }
+            let Ok(png) = fs::read(&*path) else {
+                continue;
+            };
+            create_private_dir(dir);
+            let target = dir.join(format!("clip-{}.png", entry.id));
+            if write_private_file(&target, &png).is_err() {
+                remove_image_files(&target);
+                continue;
+            }
+            let thumb = crate::thumb::thumb_path(&target);
+            let copied = fs::read(crate::thumb::thumb_path(path))
+                .and_then(|bytes| write_private_file(&thumb, &bytes));
+            if copied.is_err() {
+                // Made again from the image when it is needed.
+                let _ = fs::remove_file(&thumb);
+            }
+            *path = target;
         }
     }
 
@@ -336,9 +418,8 @@ impl ClipStore {
             self.sort_entries();
             return true;
         }
-        let dir = images_dir();
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let dir = Location::current_and_other().0.images;
+        create_private_dir(&dir);
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         let path = dir.join(format!("clip-{id}.png"));
@@ -491,6 +572,122 @@ pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TwoPlaces {
+        dir: PathBuf,
+        disk: Location,
+        session: Location,
+    }
+
+    impl TwoPlaces {
+        fn new(label: &str) -> Self {
+            let dir = env::temp_dir().join(format!("vexel-clip-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let place = |name: &str| {
+                let dir = dir.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                Location {
+                    file: dir.join("clipboard.json"),
+                    images: dir.join("imgs"),
+                }
+            };
+            Self {
+                disk: place("disk"),
+                session: place("session"),
+                dir,
+            }
+        }
+    }
+
+    impl Drop for TwoPlaces {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn image_entry(place: &Location, id: u64, png: &[u8]) -> ClipEntry {
+        fs::create_dir_all(&place.images).unwrap();
+        let path = place.images.join(format!("clip-{id}.png"));
+        fs::write(&path, png).unwrap();
+        fs::write(crate::thumb::thumb_path(&path), b"thumb").unwrap();
+        ClipEntry {
+            id,
+            hash: id,
+            created_unix: id,
+            pinned: true,
+            content: ClipContent::Image {
+                path,
+                bytes_len: png.len(),
+            },
+        }
+    }
+
+    fn image_path(entry: &ClipEntry) -> &Path {
+        match &entry.content {
+            ClipContent::Image { path, .. } => path,
+            ClipContent::Text { .. } => panic!("not an image"),
+        }
+    }
+
+    #[test]
+    fn the_history_moves_with_its_images_when_the_setting_changes() {
+        let places = TwoPlaces::new("move");
+        for (from, to) in [
+            (&places.session, &places.disk),
+            (&places.disk, &places.session),
+        ] {
+            let mut store = ClipStore {
+                next_id: 8,
+                entries: vec![image_entry(from, 7, b"picture")],
+            };
+            store.save_to(from, to);
+            // Left behind by an earlier version that did not move images.
+            fs::write(from.images.join("clip-3.png"), b"old").unwrap();
+
+            // The setting was changed: the history is found and brought over.
+            let mut store = ClipStore::load_from(to, from);
+            assert_eq!(store.entries.len(), 1);
+            store.save_to(to, from);
+
+            let store = ClipStore::load_from(to, from);
+            assert_eq!(store.next_id, 8);
+            let path = image_path(&store.entries[0]);
+            assert_eq!(path, to.images.join("clip-7.png"));
+            assert_eq!(fs::read(path).unwrap(), b"picture");
+            assert_eq!(fs::read(crate::thumb::thumb_path(path)).unwrap(), b"thumb");
+            assert!(!from.file.exists());
+            assert!(!from.images.exists());
+            let _ = fs::remove_dir_all(&to.images);
+            let _ = fs::remove_file(&to.file);
+        }
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_the_history_cannot_be_moved() {
+        let places = TwoPlaces::new("fail");
+        let (here, other) = (&places.disk, &places.session);
+        let mut store = ClipStore {
+            next_id: 8,
+            entries: vec![image_entry(other, 7, b"picture")],
+        };
+        store.save_to(other, here);
+
+        // The images can't be copied: they stay in use where they are.
+        fs::write(&here.images, b"in the way").unwrap();
+        let mut store = ClipStore::load_from(here, other);
+        store.save_to(here, other);
+        let path = image_path(&store.entries[0]).to_path_buf();
+        assert_eq!(path, other.images.join("clip-7.png"));
+        assert_eq!(fs::read(&path).unwrap(), b"picture");
+        assert_eq!(ClipStore::load_from(here, other).entries.len(), 1);
+
+        // The list itself can't be written: the old one stays.
+        store.save_to(other, here);
+        fs::create_dir(&here.file).unwrap();
+        store.save_to(here, other);
+        assert!(other.file.exists());
+        assert!(path.exists());
+    }
 
     #[test]
     fn search_ignores_case_beyond_ascii() {

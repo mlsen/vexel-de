@@ -160,11 +160,12 @@ impl ClipApp {
                 }
             }
             SettingsModalHit::Toggle(2) => {
-                // No reload here: the setting decides where the history is read from.
-                let _lock = store::lock_store();
                 self.app_cfg.persist_history = !self.app_cfg.persist_history;
-                let _ = self.app_cfg.save();
-                self.store.save();
+                if self.app_cfg.save().is_err() {
+                    self.app_cfg.persist_history = !self.app_cfg.persist_history;
+                }
+                // Saving moves the history to where the setting wants it.
+                self.mutate_store(ClipStore::save);
                 self.dirty = true;
             }
             _ => {}
