@@ -203,6 +203,16 @@ pub fn scan_folder_images(target: &Path) -> (Vec<PathBuf>, usize) {
     (list, idx)
 }
 
+/// Width and height from the file header.
+fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let fmt_lbl = path
@@ -398,20 +408,39 @@ pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
 #[derive(Default)]
 struct DecodeQueue {
     pending: VecDeque<PathBuf>,
+    /// Images worth keeping, the one on screen first, then by how soon they are likely to
+    /// be shown; with the size of their pixels once known.
+    wanted: Vec<(PathBuf, Option<usize>)>,
+    /// Paths handed to the worker whose result has not been drained yet (queued, being
+    /// decoded, or sitting in the result channel).
+    in_flight: HashSet<PathBuf>,
     shutdown: bool,
+}
+
+impl DecodeQueue {
+    /// Notes the size of `path`. `false` if it does not fit into `max_bytes` next to the
+    /// images that matter more: it would be thrown out of the cache right away.
+    fn fits(&mut self, path: &Path, bytes: usize, max_bytes: usize) -> bool {
+        let Some(rank) = self.wanted.iter().position(|(p, _)| p == path) else {
+            return false;
+        };
+        let ahead: usize = self.wanted[..rank].iter().filter_map(|(_, b)| *b).sum();
+        self.wanted[rank].1 = Some(bytes);
+        rank == 0 || ahead.saturating_add(bytes) <= max_bytes
+    }
 }
 
 type DecodeShared = Arc<(Mutex<DecodeQueue>, Condvar)>;
 
-/// Background decoder + LRU cache so ← / → zapping is instant for prefetched neighbours.
+/// Pixels kept in memory for images that are not on screen (a 24 MP photo takes 96 MB).
+const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Background decoder + cache so ← / → zapping is instant for prefetched neighbours.
 pub struct ImagePrefetcher {
     queue: DecodeShared,
     res_rx: Receiver<(PathBuf, Result<Arc<DecodedImage>, String>)>,
     cache: HashMap<PathBuf, Arc<DecodedImage>>,
     lru: VecDeque<PathBuf>,
-    /// Paths handed to the worker whose result has not been drained yet (queued, being
-    /// decoded, or sitting in the result channel).
-    in_flight: HashSet<PathBuf>,
     max_entries: usize,
     max_bytes: usize,
     cached_bytes: usize,
@@ -431,6 +460,10 @@ impl Drop for ImagePrefetcher {
 impl ImagePrefetcher {
     /// `wake` is called after every finished decode so the event loop can sleep on its fd.
     pub fn spawn(max_entries: usize, wake: impl Fn() + Send + 'static) -> Self {
+        Self::with_budget(max_entries, MAX_CACHE_BYTES, wake)
+    }
+
+    fn with_budget(max_entries: usize, max_bytes: usize, wake: impl Fn() + Send + 'static) -> Self {
         let queue: DecodeShared = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
         let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Result<Arc<DecodedImage>, String>)>();
 
@@ -454,6 +487,17 @@ impl ImagePrefetcher {
                         };
                     }
                 };
+                // Only a header read; a broken file gets its error from the decoder below.
+                let bytes = image_dimensions(&path).map_or(0, |(w, h)| w as usize * h as usize * 4);
+                {
+                    let Ok(mut q) = worker_queue.0.lock() else {
+                        return;
+                    };
+                    if !q.fits(&path, bytes, max_bytes) {
+                        q.in_flight.remove(&path);
+                        continue;
+                    }
+                }
                 let res = decode_image_file(&path).map(Arc::new);
                 if res_tx.send((path, res)).is_err() {
                     return;
@@ -466,34 +510,35 @@ impl ImagePrefetcher {
             res_rx,
             cache: HashMap::new(),
             lru: VecDeque::new(),
-            in_flight: HashSet::new(),
             max_entries: max_entries.max(3),
-            max_bytes: 256 * 1024 * 1024,
+            max_bytes,
             cached_bytes: 0,
         }
     }
 
     /// Replaces the decode queue: `current` (the image on screen) first, then `prefetch`
-    /// in priority order. Anything queued earlier that is not in the new list is dropped;
-    /// a decode already running is finished (and cached) but not restarted.
-    pub fn schedule(&mut self, current: Option<&Path>, prefetch: &[PathBuf]) {
+    /// in priority order, as far as they are not cached yet and fit into the cache together.
+    /// Anything queued earlier that is not in the new list is dropped; a decode already
+    /// running is finished (and cached) but not restarted.
+    pub fn schedule(&mut self, current: &Path, prefetch: &[PathBuf]) {
         let (lock, cvar) = &*self.queue;
-        let Ok(mut q) = lock.lock() else { return };
+        let Ok(mut guard) = lock.lock() else { return };
+        let q = &mut *guard;
         for stale in q.pending.drain(..) {
-            self.in_flight.remove(&stale);
+            q.in_flight.remove(&stale);
         }
-        for p in current
-            .into_iter()
-            .chain(prefetch.iter().map(PathBuf::as_path))
-        {
-            if self.cache.contains_key(p) || self.in_flight.contains(p) {
-                continue;
+        let known = std::mem::take(&mut q.wanted);
+        for p in std::iter::once(current).chain(prefetch.iter().map(PathBuf::as_path)) {
+            let cached = self.cache.get(p).map(|img| img.rgba.len());
+            // One still being decoded has its size from the previous list.
+            let bytes = cached.or_else(|| known.iter().find(|(k, _)| k == p)?.1);
+            q.wanted.push((p.to_path_buf(), bytes));
+            if cached.is_none() && q.in_flight.insert(p.to_path_buf()) {
+                q.pending.push_back(p.to_path_buf());
             }
-            self.in_flight.insert(p.to_path_buf());
-            q.pending.push_back(p.to_path_buf());
         }
         let has_work = !q.pending.is_empty();
-        drop(q);
+        drop(guard);
         if has_work {
             cvar.notify_one();
         }
@@ -522,7 +567,9 @@ impl ImagePrefetcher {
     pub fn drain_ready(&mut self) -> Vec<(PathBuf, Result<Arc<DecodedImage>, String>)> {
         let mut arrived = Vec::new();
         while let Ok((path, res)) = self.res_rx.try_recv() {
-            self.in_flight.remove(&path);
+            if let Ok(mut q) = self.queue.0.lock() {
+                q.in_flight.remove(&path);
+            }
             if let Ok(ref img) = res {
                 self.insert(path.clone(), img.clone());
             }
@@ -542,16 +589,28 @@ impl ImagePrefetcher {
         while self.lru.len() > 1
             && (self.lru.len() > self.max_entries || self.cached_bytes > self.max_bytes)
         {
-            if let Some(oldest) = self.lru.pop_front() {
-                if let Some(evicted) = self.cache.remove(&oldest) {
-                    self.cached_bytes = self.cached_bytes.saturating_sub(evicted.rgba.len());
-                }
-            }
+            let Some(victim) = self.least_useful() else {
+                break;
+            };
+            self.invalidate(&victim);
         }
+    }
+
+    /// The image to give up first: the longest unused one that is not near the current
+    /// position, else the one farthest from it.
+    fn least_useful(&self) -> Option<PathBuf> {
+        let q = self.queue.0.lock().ok()?;
+        self.lru
+            .iter()
+            .find(|p| !q.wanted.iter().any(|(w, _)| w == *p))
+            .or_else(|| {
+                let mut wanted = q.wanted.iter().rev().map(|(w, _)| w);
+                wanted.find(|w| self.cache.contains_key(*w))
+            })
+            .cloned()
     }
 }
 
-/// Empty scratch directory of one test.
 #[cfg(test)]
 pub fn test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vexel-view-{tag}-{}", std::process::id()));
@@ -591,9 +650,9 @@ mod tests {
             w.fetch_add(1, Ordering::SeqCst);
         });
         let missing = |n: &str| PathBuf::from(format!("/nonexistent/vexel-{n}.png"));
-        pf.schedule(Some(&missing("a")), &[missing("b"), missing("c")]);
+        pf.schedule(&missing("a"), &[missing("b"), missing("c")]);
         // Jump elsewhere: requests not started yet are dropped, the new one queued.
-        pf.schedule(Some(&missing("d")), &[]);
+        pf.schedule(&missing("d"), &[]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut seen = Vec::new();
         while !seen.contains(&missing("d")) && std::time::Instant::now() < deadline {
@@ -608,7 +667,38 @@ mod tests {
         // Nothing left in flight: dropped requests were forgotten, not leaked.
         std::thread::sleep(std::time::Duration::from_millis(50));
         pf.drain_ready();
-        assert!(pf.in_flight.is_empty());
+        assert!(pf.queue.0.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn next_image_is_ready_when_few_fit_into_the_cache() {
+        let dir = test_dir("prefetch");
+        let files: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("{i}.png"))).collect();
+        for f in &files {
+            image::RgbaImage::new(10, 10).save(f).unwrap();
+        }
+        // Room for two of these images, like 24 MP photos in the real cache.
+        let mut pf = ImagePrefetcher::with_budget(16, 1000, || {});
+        let mut decoded = 0;
+        for cur in 1..5usize {
+            assert!(
+                cur == 1 || pf.get_cached(&files[cur]).is_some(),
+                "image {cur} was not prefetched"
+            );
+            let near: Vec<PathBuf> = [cur + 1, cur + 2, cur + 3, cur - 1]
+                .map(|i| files[i].clone())
+                .to_vec();
+            pf.schedule(&files[cur], &near);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !pf.queue.0.lock().unwrap().in_flight.is_empty() {
+                assert!(std::time::Instant::now() < deadline);
+                decoded += pf.drain_ready().len();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // The first image, then one per step: nothing decoded in vain.
+        assert_eq!(decoded, 5);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

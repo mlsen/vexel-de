@@ -489,15 +489,13 @@ impl ViewApp {
         None
     }
 
-    /// Rebuilds the decode queue for the current position: the current image first (when
-    /// `need_current`), then the neighbours in zap direction. Older queued requests are
+    /// Rebuilds the decode queue for the current position: the current image first (unless
+    /// it is cached), then the neighbours in zap direction. Older queued requests are
     /// dropped, so holding ← / → never makes the landed-on image wait behind stale ones.
-    fn schedule_decodes(&mut self, need_current: bool) {
+    fn schedule_decodes(&mut self) {
         let len = self.images.len();
-        let current = if need_current {
-            self.images.get(self.index).cloned()
-        } else {
-            None
+        let Some(current) = self.images.get(self.index) else {
+            return;
         };
         let mut neighbours = Vec::with_capacity(4);
         if len > 1 {
@@ -509,11 +507,7 @@ impl ViewApp {
                 }
             }
         }
-        self.prefetcher.schedule(current.as_deref(), &neighbours);
-    }
-
-    fn prefetch_neighbors(&mut self) {
-        self.schedule_decodes(false);
+        self.prefetcher.schedule(current, &neighbours);
     }
 
     fn load_current(&mut self, sync_fallback: bool) {
@@ -542,7 +536,7 @@ impl ViewApp {
             } else {
                 self.zoom_to_100();
             }
-            self.prefetch_neighbors();
+            self.schedule_decodes();
             return;
         }
 
@@ -568,10 +562,10 @@ impl ViewApp {
                     self.dirty = true;
                 }
             }
-            self.prefetch_neighbors();
+            self.schedule_decodes();
         } else {
             self.loading = true;
-            self.schedule_decodes(true);
+            self.schedule_decodes();
             self.dirty = true;
         }
     }
@@ -918,7 +912,6 @@ impl ViewApp {
                         self.bump_img_gen();
                         self.error_msg = None;
                         self.fit_to_window();
-                        self.prefetch_neighbors();
                     }
                     Err(err) => {
                         self.current_img = None;
