@@ -293,21 +293,51 @@ pub fn open_in_viewer(path: &Path) {
         .spawn();
 }
 
-pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
-    let dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            if let Some(rest) = raw.strip_prefix("~/") {
-                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(raw)
-            }
-        }
-        None => {
-            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            PathBuf::from(home).join("Pictures/Screenshots")
-        }
+fn home_dir() -> PathBuf {
+    PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
+}
+
+/// The folder set in `shot.kdl`; `~` stands for the home folder.
+fn custom_save_dir(raw: Option<&str>, home: &Path) -> Option<PathBuf> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(match raw.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => home.join(raw),
+    })
+}
+
+/// Looks up a folder such as `XDG_PICTURES_DIR` in the contents of `user-dirs.dirs`, where
+/// the system keeps the translated names (`~/Bilder`). An entry that is the home folder
+/// itself means the folder is switched off.
+fn parse_user_dir(contents: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    let value = contents.lines().rev().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        (name.trim() == key).then(|| value.trim().trim_matches('"').replace('\\', ""))
+    })?;
+    let dir = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
     };
+    (dir.is_absolute() && dir != home).then_some(dir)
+}
+
+fn user_dir(key: &str, home: &Path) -> Option<PathBuf> {
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let contents = fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
+    parse_user_dir(&contents, key, home)
+}
+
+pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
+    let home = home_dir();
+    let dir = custom_save_dir(custom_dir, &home).unwrap_or_else(|| {
+        user_dir("XDG_PICTURES_DIR", &home)
+            .unwrap_or_else(|| home.join("Pictures"))
+            .join("Screenshots")
+    });
     let _ = fs::create_dir_all(&dir);
 
     let mut now: libc::time_t = 0;
@@ -784,18 +814,12 @@ pub fn format_even_region_geometry(x: i32, y: i32, w: u32, h: u32) -> (i32, i32,
 }
 
 pub fn default_recording_path(save_dir: Option<&str>) -> PathBuf {
-    let base = save_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            let videos = PathBuf::from(&home).join("Videos");
-            if videos.is_dir() {
-                videos
-            } else {
-                PathBuf::from(home).join("Pictures")
-            }
-        });
+    let home = home_dir();
+    let base = custom_save_dir(save_dir, &home)
+        .or_else(|| user_dir("XDG_VIDEOS_DIR", &home))
+        .or_else(|| Some(home.join("Videos")).filter(|dir| dir.is_dir()))
+        .or_else(|| user_dir("XDG_PICTURES_DIR", &home))
+        .unwrap_or_else(|| home.join("Pictures"));
     let _ = fs::create_dir_all(&base);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -922,6 +946,38 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tilde_in_the_save_folder_is_the_home_folder() {
+        let home = Path::new("/home/u");
+        let dir = |raw| custom_save_dir(Some(raw), home);
+        assert_eq!(dir("~/Bilder"), Some("/home/u/Bilder".into()));
+        assert_eq!(dir(" ~ "), Some("/home/u".into()));
+        assert_eq!(dir("/mnt/shots"), Some("/mnt/shots".into()));
+        assert_eq!(dir("Bilder"), Some("/home/u/Bilder".into()));
+        assert_eq!(dir("  "), None);
+        assert_eq!(custom_save_dir(None, home), None);
+    }
+
+    #[test]
+    fn the_translated_pictures_folder_is_found() {
+        let home = Path::new("/home/u");
+        let dirs = "# This file is written by xdg-user-dirs-update\n\
+                    XDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\n\
+                    XDG_PICTURES_DIR=\"$HOME/Bilder\"\n\
+                    XDG_VIDEOS_DIR=\"/mnt/filme\"\n\
+                    XDG_MUSIC_DIR=\"$HOME/\"\n";
+        let find = |key| parse_user_dir(dirs, key, home);
+        assert_eq!(find("XDG_PICTURES_DIR"), Some("/home/u/Bilder".into()));
+        assert_eq!(find("XDG_VIDEOS_DIR"), Some("/mnt/filme".into()));
+        // Switched off, or not mentioned: the caller falls back to its own default.
+        assert_eq!(find("XDG_MUSIC_DIR"), None);
+        assert_eq!(find("XDG_DOCUMENTS_DIR"), None);
+        assert_eq!(
+            parse_user_dir("XDG_PICTURES_DIR=\"\"", "XDG_PICTURES_DIR", home),
+            None
+        );
+    }
 
     /// Every pixel an annotation paints must lie inside `annotation_bounds`, or the overlay
     /// leaves trails behind while it is being drawn.
