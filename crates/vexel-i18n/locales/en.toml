@@ -2070,6 +2070,7 @@ nvidia_too_old = "This NVIDIA card is too old for NVIDIA's driver. It works with
 [install.check]
 failed = "Nothing was written to the disk: the configuration for this computer cannot be built like this. Change the selection under Hardware & Profiles and try again. Reason: {reason}"
 nvidia_offline = "Nothing was written to the disk: the hardware profile of this computer brings the NVIDIA driver, which is not on the installation medium. Connect to a network under System Check or turn the profile off under Hardware & Profiles."
+nvidia_offline = "Nothing was written to the disk: the hardware profile of this computer brings the NVIDIA driver, which is not on the installation medium. Connect to a network under System Check or turn the profile off under Hardware & Profiles."
 
 [install.net]
 checking = "Checking the network…"
