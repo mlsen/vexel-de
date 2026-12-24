@@ -731,9 +731,7 @@ impl TermApp {
             self.exit = true;
             return;
         }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.active_tab = active_tab_after_close(self.active_tab, idx, self.tabs.len());
         self.dirty = true;
     }
 
@@ -3031,6 +3029,13 @@ fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
     }
 }
 
+/// The active tab once tab `closed` is gone and `left` (at least one) remain: the same tab
+/// as before, or the neighbour of the active one if that was closed.
+fn active_tab_after_close(active: usize, closed: usize, left: usize) -> usize {
+    let active = if closed < active { active - 1 } else { active };
+    active.min(left.saturating_sub(1))
+}
+
 fn encode_key(
     sym: Keysym,
     utf8: Option<&str>,
@@ -3623,6 +3628,23 @@ mod tests {
             cmd(&["vexel-term", "--", "ls", "-la"]).unwrap(),
             want(&["ls", "-la"])
         );
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_active_one() {
+        // Of a, b, c the middle one is active.
+        let after = |active: usize, closed: usize| {
+            let mut tabs = vec!['a', 'b', 'c'];
+            tabs.remove(closed);
+            tabs[active_tab_after_close(active, closed, tabs.len())]
+        };
+        assert_eq!(after(1, 0), 'b');
+        assert_eq!(after(1, 2), 'b');
+        assert_eq!(after(2, 0), 'c');
+        assert_eq!(after(0, 2), 'a');
+        // The active one itself: its right neighbour, else the left one.
+        assert_eq!(after(1, 1), 'c');
+        assert_eq!(after(2, 2), 'b');
     }
 
     #[test]
