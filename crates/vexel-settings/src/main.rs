@@ -4,6 +4,7 @@ mod bt_pair;
 mod config_file;
 mod design_b;
 mod disks;
+mod fields;
 mod managed_state;
 mod pages_audio;
 mod pages_bt;
@@ -75,12 +76,13 @@ use crate::backend::{
 };
 use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
+use crate::fields::TextField;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::{actions_allowed, DiskForm, DiskJob};
-use crate::pages_net::{NetPageState, NetTextField};
+use crate::pages_net::NetPageState;
 use crate::pages_power::PowerPageState;
-use crate::pages_time::{TimePageState, TimeTextField};
+use crate::pages_time::TimePageState;
 use crate::pages_tools::ToolsPageState;
 use crate::pages_users::{UserForm, UsersPageState};
 use crate::ui::{
@@ -203,7 +205,11 @@ struct SettingsApp {
     new_key: String,
     new_action_kind: NewActionKind,
     new_cmd_input: TextInput,
-    new_cmd_focused: bool,
+    /// The text field on the page that was clicked last; [`Self::focused_field`] says
+    /// whether it still gets the keys.
+    focused_field: Option<TextField>,
+    /// Scroll this into view after the next drawing.
+    reveal: Option<SettingsHit>,
 
     // Search, page scrolling, dropdowns, modals & async wallpaper picker
     search_input: TextInput,
@@ -320,7 +326,6 @@ impl SettingsApp {
         let (tx, rx) = waker::channel();
         self.tools_state.disk_dlg.job = Some(job);
         self.tools_state.disk_dlg.error = None;
-        self.tools_state.disk_dlg.label_focused = false;
         self.disk_job_rx = Some(rx);
         let _ = std::thread::Builder::new()
             .name("vexel-disk-job".into())
@@ -350,6 +355,7 @@ impl SettingsApp {
     fn network_page_is_idle(&self) -> bool {
         self.page == SettingsPage::Network
             && !self.search_input.focused
+            && self.focused_field().is_none()
             && self.open_dropdown.is_none()
             && self.confirm.is_none()
     }
@@ -520,11 +526,7 @@ impl SettingsApp {
         self.dropdown_filter.clear();
         self.dropdown_filter.focused = false;
         self.dropdown_scroll = 0.0;
-        self.net_state.focused_field = None;
-        self.time_state.focused_field = None;
-        self.tools_state.autostart_focused = false;
-        self.users_state.focused = None;
-        self.tools_state.disk_dlg.label_focused = false;
+        self.focused_field = None;
         // The "all data will be lost" dialog is only drawn on the Disks page. Left open, it
         // would keep taking Tab/Enter unseen on the page switched to (`--page` from a second
         // instance switches pages even while the dialog is up).
@@ -677,24 +679,7 @@ impl SettingsApp {
 
     fn handle_click(&mut self, hit: SettingsHit, px: f32) {
         self.capturing_row = None;
-        if !matches!(hit, SettingsHit::FocusNewCmd) {
-            self.new_cmd_focused = false;
-        }
-        if !matches!(hit, SettingsHit::NetFocusField(_)) {
-            self.net_state.focused_field = None;
-        }
-        if !matches!(hit, SettingsHit::TimeFocusField(_)) {
-            self.time_state.focused_field = None;
-        }
-        if !matches!(hit, SettingsHit::AutostartFocusInput) {
-            self.tools_state.autostart_focused = false;
-        }
-        if !matches!(hit, SettingsHit::UsersFocus(_)) {
-            self.users_state.focused = None;
-        }
-        if !matches!(hit, SettingsHit::DiskFocusLabel) {
-            self.tools_state.disk_dlg.label_focused = false;
-        }
+        self.focused_field = None;
         self.search_input.focused = false;
         if !matches!(
             hit,
@@ -1029,11 +1014,8 @@ impl SettingsApp {
                 self.new_action_kind = self.new_action_kind.next();
                 self.mark_dirty();
             }
-            SettingsHit::FocusNewCmd => {
-                self.new_cmd_focused = true;
-                self.new_cmd_input.focused = true;
-                self.mark_dirty();
-            }
+            SettingsHit::FocusField(field) => self.focus_field(field),
+            SettingsHit::FieldButton(field) => self.press_field_button(field),
             SettingsHit::AddKeybind => {
                 if self.new_key.is_empty() {
                     self.set_status(vexel_i18n::t("settings.status.capture_first"));
@@ -1255,8 +1237,7 @@ impl SettingsApp {
                         self.net_worker.connect_wifi(ap.ssid, None);
                     } else {
                         self.net_state.ask_password(ap.ssid, false);
-                        self.net_state.focused_field = Some(NetTextField::WifiPassword);
-                        self.mark_dirty();
+                        self.focus_field(TextField::WifiPassword);
                     }
                 }
             }
@@ -1303,30 +1284,21 @@ impl SettingsApp {
                     self.net_worker.save_conn_ip4(
                         uuid,
                         self.net_state.edit_manual,
-                        self.net_state.edit_addr.clone(),
-                        self.net_state.edit_gateway.clone(),
-                        self.net_state.edit_dns.clone(),
+                        self.net_state.edit_addr.text().to_string(),
+                        self.net_state.edit_gateway.text().to_string(),
+                        self.net_state.edit_dns.text().to_string(),
                     );
                     self.mark_dirty();
                 }
             }
             SettingsHit::NetEditClose => {
                 self.net_state.edit_uuid = None;
-                self.net_state.focused_field = None;
-                self.mark_dirty();
-            }
-            SettingsHit::NetFocusField(field) => {
-                self.net_state.focused_field = Some(field);
-                self.mark_dirty();
-            }
-            SettingsHit::NetTogglePwReveal => {
-                self.net_state.pw_reveal = !self.net_state.pw_reveal;
                 self.mark_dirty();
             }
             SettingsHit::NetPwSubmit => {
                 if let Some(ssid) = self.net_state.pw_ssid.take() {
-                    let pw = std::mem::take(&mut self.net_state.pw_text);
-                    self.net_state.focused_field = None;
+                    let pw = self.net_state.pw_text.text().to_string();
+                    self.net_state.pw_text.clear();
                     self.net_state.loading = true;
                     self.set_status(vexel_i18n::tf(
                         "shell.quick_settings.net_connecting",
@@ -1338,7 +1310,6 @@ impl SettingsApp {
             SettingsHit::NetPwCancel => {
                 self.net_state.pw_ssid = None;
                 self.net_state.pw_text.clear();
-                self.net_state.focused_field = None;
                 self.mark_dirty();
             }
             SettingsHit::BtScan => {
@@ -1449,8 +1420,7 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::TimeSetNtpServer => {
-                let val = self.time_state.ntp_server_input.trim().to_string();
-                self.time_state.focused_field = None;
+                let val = self.time_state.ntp_server_input.text().trim().to_string();
                 self.time_state.loading = true;
                 self.time_worker.set_ntp_servers(val);
                 self.mark_dirty();
@@ -1460,12 +1430,8 @@ impl SettingsApp {
                 self.time_worker.set_timezone(tz);
                 self.mark_dirty();
             }
-            SettingsHit::TimeFocusField(field) => {
-                self.time_state.focused_field = Some(field);
-                self.mark_dirty();
-            }
             SettingsHit::TimeSetManual => {
-                let val = self.time_state.manual_input.trim().to_string();
+                let val = self.time_state.manual_input.text().trim().to_string();
                 if !val.is_empty() {
                     self.time_state.loading = true;
                     self.time_worker.set_manual_time(val);
@@ -1487,12 +1453,11 @@ impl SettingsApp {
                 if !self.users_state.busy {
                     self.users_state.users = users::list_users();
                     self.users_state.open(form);
+                    if let Some(&first) = self.users_state.fields().first() {
+                        self.focus_field(TextField::User(first));
+                    }
                     self.mark_dirty();
                 }
-            }
-            SettingsHit::UsersFocus(field) => {
-                self.users_state.focused = Some(field);
-                self.mark_dirty();
             }
             SettingsHit::UsersToggleNewAdmin => {
                 self.users_state.new_admin = !self.users_state.new_admin;
@@ -1518,16 +1483,11 @@ impl SettingsApp {
             SettingsHit::UsersSetAdmin(name, admin) => {
                 self.start_user_op(users::UserOp::SetAdmin { name, admin });
             }
-            SettingsHit::AutostartFocusInput => {
-                self.tools_state.autostart_focused = true;
-                self.mark_dirty();
-            }
             SettingsHit::AutostartAdd => {
-                let cmd = self.tools_state.autostart_input.trim().to_string();
+                let cmd = self.tools_state.autostart_input.text().trim().to_string();
                 if !cmd.is_empty() && !self.config.autostart.iter().any(|c| c == &cmd) {
                     self.config.autostart.push(cmd);
                     self.tools_state.autostart_input.clear();
-                    self.tools_state.autostart_focused = false;
                     self.save_and_apply();
                 }
             }
@@ -1632,10 +1592,6 @@ impl SettingsApp {
                     self.mark_dirty();
                 }
             }
-            SettingsHit::DiskFocusLabel => {
-                self.tools_state.disk_dlg.label_focused = true;
-                self.mark_dirty();
-            }
             SettingsHit::DiskToggleErase => {
                 let dlg = &mut self.tools_state.disk_dlg;
                 dlg.erase = !dlg.erase;
@@ -1655,7 +1611,6 @@ impl SettingsApp {
                         Ok(_) => {
                             let dlg = &mut self.tools_state.disk_dlg;
                             dlg.error = None;
-                            dlg.label_focused = false;
                             dlg.confirm = true;
                             dlg.confirm_on_danger = false;
                         }
@@ -2207,6 +2162,7 @@ impl SettingsApp {
         let scale = self.scale.factor() as f32;
 
         let new_combo = self.new_combo_display();
+        let focused_field = self.focused_field();
 
         let need_new = self
             .canvas
@@ -2266,7 +2222,7 @@ impl SettingsApp {
             capturing_row: self.capturing_row,
             new_combo_label: &new_combo,
             new_action_kind: self.new_action_kind,
-            new_cmd_focused: self.new_cmd_focused,
+            focused_field,
             page_scroll: self.page_scroll,
             sidebar_scroll: self.sidebar_scroll,
             open_dropdown: self.open_dropdown,
@@ -2287,6 +2243,14 @@ impl SettingsApp {
             &mut self.new_cmd_input,
             &mut self.dropdown_filter,
         );
+        let mut again = false;
+        // Drawing tells where things are; if the wanted one is out of view, draw again.
+        if let Some(hit) = self.reveal.take() {
+            if let Some(offset) = self.renderer.scroll_to_show(&hit, self.page_scroll) {
+                self.page_scroll = offset;
+                again = true;
+            }
+        }
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -2317,7 +2281,7 @@ impl SettingsApp {
         self.frame_pending = true;
         self.last_commit = Instant::now();
         surf.commit();
-        self.dirty = false;
+        self.dirty = again;
     }
 }
 
@@ -2469,7 +2433,8 @@ fn main() {
         new_key: String::new(),
         new_action_kind: NewActionKind::Spawn,
         new_cmd_input,
-        new_cmd_focused: false,
+        focused_field: None,
+        reveal: None,
 
         search_input,
         open_dropdown: None,
@@ -2561,47 +2526,7 @@ fn main() {
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            if matches!(sym, Keysym::Up | Keysym::Down)
-                && !app.new_cmd_focused
-                && app.open_dropdown.is_none()
-                && app.net_state.focused_field.is_none()
-                && app.time_state.focused_field.is_none()
-                && !app.tools_state.autostart_focused
-                && app.users_state.focused.is_none()
-            {
-                let delta = if sym == Keysym::Down { 1 } else { -1 };
-                app.step_sidebar_page(delta, false);
-            } else {
-                let key = keysym_to_input_key(sym, utf8.as_deref());
-                if app.search_input.focused {
-                    if matches!(
-                        app.search_input.handle_key(
-                            key,
-                            utf8.as_deref(),
-                            app.modifiers.ctrl,
-                            app.modifiers.shift,
-                            app.modifiers.alt,
-                        ),
-                        TextInputEvent::Changed | TextInputEvent::Moved
-                    ) {
-                        app.sidebar_scroll = 0.0;
-                        app.mark_dirty();
-                    }
-                } else if app.new_cmd_focused
-                    && matches!(
-                        app.new_cmd_input.handle_key(
-                            key,
-                            utf8.as_deref(),
-                            app.modifiers.ctrl,
-                            app.modifiers.shift,
-                            app.modifiers.alt,
-                        ),
-                        TextInputEvent::Changed | TextInputEvent::Moved
-                    )
-                {
-                    app.mark_dirty();
-                }
-            }
+            app.repeat_key(sym, utf8.as_deref());
         }
 
         if let Ok(picked) = app.wallpaper_rx.try_recv() {
@@ -2659,9 +2584,9 @@ fn main() {
                 } => {
                     if app.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
                         app.net_state.edit_manual = method.eq_ignore_ascii_case("manual");
-                        app.net_state.edit_addr = addr;
-                        app.net_state.edit_gateway = gateway;
-                        app.net_state.edit_dns = dns;
+                        app.net_state.edit_addr.set(addr);
+                        app.net_state.edit_gateway.set(gateway);
+                        app.net_state.edit_dns.set(dns);
                         app.mark_dirty();
                     }
                 }
@@ -2670,7 +2595,7 @@ fn main() {
                     app.net_state.loaded_once = true;
                     if app.net_state.ask_password_after_failure(&ssid) && app.network_page_is_idle()
                     {
-                        app.net_state.focused_field = Some(NetTextField::WifiPassword);
+                        app.focus_field(TextField::WifiPassword);
                     }
                     app.set_status_for(error, Duration::from_secs(8));
                 }
@@ -2748,11 +2673,16 @@ fn main() {
         while let Some(ev) = app.time_worker.poll_event() {
             match ev {
                 TimeEvent::Snapshot(snap, msg) => {
-                    if app.time_state.manual_input.is_empty() && snap.local_time_str.len() >= 16 {
-                        app.time_state.manual_input = snap.local_time_str[..16].to_string();
+                    if app.time_state.manual_input.is_empty()
+                        && app.focused_field() != Some(TextField::ManualTime)
+                        && snap.local_time_str.len() >= 16
+                    {
+                        app.time_state.manual_input.set(&snap.local_time_str[..16]);
                     }
                     if !app.time_state.ntp_input_synced && !snap.custom_ntp_servers.is_empty() {
-                        app.time_state.ntp_server_input = snap.custom_ntp_servers.clone();
+                        app.time_state
+                            .ntp_server_input
+                            .set(&snap.custom_ntp_servers);
                         app.time_state.ntp_input_synced = true;
                     }
                     app.time_state.snapshot = snap;
@@ -3179,33 +3109,6 @@ fn union_damage_rects(
             let x1 = (ax + aw).max(bx + bw);
             let y1 = (ay + ah).max(by + bh);
             Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
-        }
-    }
-}
-
-fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
-    match sym {
-        Keysym::Left => InputKey::Left,
-        Keysym::Right => InputKey::Right,
-        Keysym::Home => InputKey::Home,
-        Keysym::End => InputKey::End,
-        Keysym::BackSpace => InputKey::BackSpace,
-        Keysym::Delete => InputKey::Delete,
-        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
-        Keysym::Escape => InputKey::Escape,
-        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
-        _ => {
-            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
-                if !ch.is_control() {
-                    return InputKey::Char(ch);
-                }
-            }
-            let raw = sym.raw();
-            if (0x20..=0x7e).contains(&raw) {
-                InputKey::Char(raw as u8 as char)
-            } else {
-                InputKey::Other
-            }
         }
     }
 }

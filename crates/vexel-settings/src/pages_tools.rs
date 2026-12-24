@@ -5,14 +5,14 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
 use crate::disks::FsKind;
+use crate::fields::{PageInput, TextField};
 use crate::pages_disks::{actions_allowed, part_formattable, DiskDialog, DiskForm, Pal};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolsPageState {
     pub default_apps: Vec<DefaultAppSlot>,
-    pub autostart_input: String,
-    pub autostart_focused: bool,
+    pub autostart_input: PageInput,
     pub printers: PrintersSnapshot,
     pub printers_loading: bool,
     pub printers_loaded_once: bool,
@@ -274,31 +274,15 @@ impl SettingsRenderer {
 
         let add_w = 118.0 * s;
         let inp_w = (w - add_w - 8.0 * s).max(160.0 * s);
-        let shown = if st.tools.autostart_input.is_empty() {
-            vexel_i18n::t("settings.apps.autostart_placeholder")
-        } else if st.tools.autostart_focused {
-            format!("{}|", st.tools.autostart_input)
-        } else {
-            st.tools.autostart_input.clone()
-        };
-        self.draw_inline_field(
+        self.draw_text_field(
             canvas,
             text,
             s,
-            x,
-            cy,
-            inp_w,
-            30.0 * s,
-            &shown,
-            st.tools.autostart_input.is_empty(),
-            st.tools.autostart_focused,
-            c_bg,
-            c_border,
-            c_accent,
-            c_text,
-            c_muted,
-            mono_font,
-            SettingsHit::AutostartFocusInput,
+            (x, cy, inp_w, 30.0 * s),
+            st,
+            TextField::Autostart,
+            &st.tools.autostart_input,
+            &vexel_i18n::t("settings.apps.autostart_placeholder"),
         );
         let add_hit = SettingsHit::AutostartAdd;
         self.draw_action_btn(

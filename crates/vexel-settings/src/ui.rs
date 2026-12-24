@@ -14,14 +14,15 @@ use vexel_ui::{
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 use crate::design_b::{draw_sidebar_icon, DropdownId, PendingDropdown};
 use crate::disks::FsKind;
+use crate::fields::TextField;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::Pal as DiskPal;
-use crate::pages_net::{NetPageState, NetTextField};
+use crate::pages_net::NetPageState;
 use crate::pages_power::PowerPageState;
-use crate::pages_time::{TimePageState, TimeTextField};
+use crate::pages_time::TimePageState;
 use crate::pages_tools::ToolsPageState;
-use crate::pages_users::{UserField, UserForm, UsersPageState};
+use crate::pages_users::{UserForm, UsersPageState};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 44.0;
@@ -179,7 +180,6 @@ pub enum SettingsHit {
     StartCaptureNew,
     #[allow(dead_code)]
     CycleNewActionKind,
-    FocusNewCmd,
     AddKeybind,
     RecaptureRow(usize),
     DeleteRow(usize),
@@ -209,8 +209,6 @@ pub enum SettingsHit {
     NetEditSetManual(bool),
     NetEditSave,
     NetEditClose,
-    NetFocusField(NetTextField),
-    NetTogglePwReveal,
     NetPwSubmit,
     NetPwCancel,
     // Bluetooth
@@ -231,12 +229,10 @@ pub enum SettingsHit {
     TimeToggleNtp,
     TimeSetNtpServer,
     TimeSetTimezone(String),
-    TimeFocusField(TimeTextField),
     TimeSetManual,
     // Apps, Printers, Disks
     AppsRefresh,
     SetDefaultApp(usize, String),
-    AutostartFocusInput,
     AutostartAdd,
     AutostartRemove(usize),
     PrintersRefresh,
@@ -252,7 +248,6 @@ pub enum SettingsHit {
     DiskOpenFormat(String, Option<String>),
     DiskOpenWrite(String),
     DiskSetFs(FsKind),
-    DiskFocusLabel,
     DiskToggleErase,
     DiskPickImage,
     DiskFormNext,
@@ -264,7 +259,10 @@ pub enum SettingsHit {
     DiskModalScrim,
     // Users
     UsersOpen(UserForm),
-    UsersFocus(UserField),
+    /// Click into a text field of the page.
+    FocusField(TextField),
+    /// The button inside it: show the password, or empty the field.
+    FieldButton(TextField),
     /// Login name, new admin state.
     UsersSetAdmin(String, bool),
     UsersToggleNewAdmin,
@@ -402,7 +400,7 @@ pub struct UiState<'a> {
     pub capturing_row: Option<Option<usize>>, // Some(None) = new bind, Some(Some(i)) = edit row i
     pub new_combo_label: &'a str,
     pub new_action_kind: NewActionKind,
-    pub new_cmd_focused: bool,
+    pub focused_field: Option<TextField>,
     // Page scroll, dropdowns & modals
     pub page_scroll: f32,
     pub sidebar_scroll: f32,
@@ -418,6 +416,9 @@ pub struct UiState<'a> {
 
 pub struct SettingsRenderer {
     hits: Vec<HitRect>,
+    /// Every target on the page in full, also those scrolled out of view.
+    targets: Vec<HitRect>,
+    layout_scale: f32,
     pub(crate) wallpaper_thumbs: HashMap<String, Canvas>,
     pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
     pub scale_slider_rect: Option<UiRect>,
@@ -436,7 +437,6 @@ pub struct SettingsRenderer {
     pub hovered_scrollbar: bool,
     pub hovered_confirm: Option<bool>,
     pub confirm_rects: Option<(UiRect, UiRect)>,
-    pub cmd_input_draw: Option<TextInputDrawResult>,
     pub search_input_draw: Option<TextInputDrawResult>,
     /// Physical rect `(x, y, w, h)` of the live clock readout on the Date & Time page
     /// (clipped to the visible content pane), so the 1 Hz tick damages only that strip.
@@ -450,6 +450,8 @@ impl SettingsRenderer {
     pub fn new() -> Self {
         Self {
             hits: Vec::with_capacity(96),
+            targets: Vec::with_capacity(96),
+            layout_scale: 1.0,
             wallpaper_thumbs: HashMap::with_capacity(8),
             volume_slider_rect: None,
             scale_slider_rect: None,
@@ -468,7 +470,6 @@ impl SettingsRenderer {
             hovered_scrollbar: false,
             hovered_confirm: None,
             confirm_rects: None,
-            cmd_input_draw: None,
             search_input_draw: None,
             clock_rect: None,
             content_clip_top: 0.0,
@@ -574,10 +575,31 @@ impl SettingsRenderer {
         self.content_raw_bottom = self.content_raw_bottom.max(bottom_y);
     }
 
+    /// The scroll offset that brings `target` into view if it now lies outside, given the
+    /// `offset` the page was drawn with.
+    pub fn scroll_to_show(&self, target: &SettingsHit, offset: f32) -> Option<f32> {
+        let t = self.targets.iter().find(|t| &t.hit == target)?;
+        let s = self.layout_scale;
+        // Room for the caption above and the buttons below a field.
+        let margin = 44.0 * s;
+        let above = self.content_clip_top + margin - t.y;
+        let below = t.y + t.h + margin - self.content_clip_bottom;
+        let by = if above > 0.0 { -above } else { below.max(0.0) };
+        let next = (offset + by / s).clamp(0.0, self.content_max_scroll.max(0.0));
+        ((next - offset).abs() > 0.5).then_some(next)
+    }
+
     pub(crate) fn push_hit(&mut self, x: f32, y: f32, w: f32, h: f32, hit: SettingsHit) {
         let is_chrome = matches!(hit, SettingsHit::Nav(_) | SettingsHit::SaveAndApply);
         if !is_chrome {
             self.content_raw_bottom = self.content_raw_bottom.max(y + h);
+            self.targets.push(HitRect {
+                x,
+                y,
+                w,
+                h,
+                hit: hit.clone(),
+            });
             if y + h <= self.content_clip_top || y >= self.content_clip_bottom {
                 return;
             }
@@ -609,6 +631,7 @@ impl SettingsRenderer {
         dropdown_filter: &mut TextInput,
     ) {
         self.hits.clear();
+        self.targets.clear();
         self.volume_slider_rect = None;
         self.scale_slider_rect = None;
         self.night_slider_rect = None;
@@ -619,7 +642,6 @@ impl SettingsRenderer {
         self.content_scrollbar = None;
         self.kb_scrollbar = None;
         self.confirm_rects = None;
-        self.cmd_input_draw = None;
         self.search_input_draw = None;
         self.clock_rect = None;
         self.content_raw_bottom = 0.0;
@@ -627,6 +649,7 @@ impl SettingsRenderer {
         let w = canvas.width() as f32;
         let h = canvas.height() as f32;
         let s = vexel_ui::ui_layout_scale(scale);
+        self.layout_scale = s;
 
         let c_bg = Color::from_hex_or(&st.theme.colors.bg, Color::rgba(19, 22, 29, 255));
         let c_surface = Color::from_hex_or(&st.theme.colors.surface, Color::rgba(28, 32, 42, 255));
@@ -1679,6 +1702,7 @@ pub fn filtered_nav_pages(search_query: &str) -> Vec<SettingsPage> {
 mod tests {
     use super::*;
     use crate::backend::{bundled_theme_choices, read_host_info};
+    use vexel_protocol::sys::network::NetDeviceInfo;
 
     /// Everything a page shows, with default content to be changed by the test.
     struct Window {
@@ -1761,7 +1785,7 @@ mod tests {
                 capturing_row: None,
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
-                new_cmd_focused: false,
+                focused_field: None,
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
                 open_dropdown: None,
@@ -1791,6 +1815,61 @@ mod tests {
                 std::fs::write(Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
             }
             canvas
+        }
+    }
+
+    fn device(name: &str) -> NetDeviceInfo {
+        NetDeviceInfo {
+            device: name.into(),
+            kind: "ethernet".into(),
+            state: "connected".into(),
+            connection: "Kabel".into(),
+            ip4: "192.168.1.50/24".into(),
+            gateway: "192.168.1.1".into(),
+            dns: vec!["192.168.1.1".into()],
+            mac: "00:11:22:33:44:55".into(),
+        }
+    }
+
+    #[test]
+    fn the_wifi_password_field_is_scrolled_into_view_and_has_a_show_button() {
+        let field = TextField::WifiPassword;
+        let mut window = Window::new();
+        window.net.snapshot.available = true;
+        window.net.snapshot.devices = vec![device("eth0"); 12];
+        window.net.ask_password("Büro".into(), false);
+        window.net.pw_text.input().paste_text("korrekt-pferd");
+        let size = (1040, 740, 1.0);
+        let focus = |st: &mut UiState| st.focused_field = Some(field);
+        window.draw("wifi-password-below", size, SettingsPage::Network, focus);
+        let hit = SettingsHit::FocusField(field);
+        assert!(window.renderer.hit_rect_for(&hit).is_none(), "out of view");
+        let offset = window.renderer.scroll_to_show(&hit, 0.0).expect("scrolls");
+
+        window.draw("wifi-password", size, SettingsPage::Network, |st| {
+            focus(st);
+            st.page_scroll = offset;
+        });
+        assert!(window.renderer.hit_rect_for(&hit).is_some());
+        assert_eq!(window.renderer.scroll_to_show(&hit, offset), None);
+        let button = SettingsHit::FieldButton(field);
+        let (x, y, w, h) = window.renderer.hit_rect_for(&button).expect("button");
+        let center = ((x + w / 2) as f32, (y + h / 2) as f32);
+        assert_eq!(window.renderer.hit_test(center.0, center.1), Some(button));
+    }
+
+    #[test]
+    fn the_form_for_a_new_user_shows_all_its_fields() {
+        let mut window = Window::new();
+        window.users.open(UserForm::NewUser);
+        window.users.password.input().paste_text("geheim");
+        let first = TextField::User(window.users.fields()[0]);
+        window.draw("new-user", (1040, 740, 1.0), SettingsPage::Users, |st| {
+            st.focused_field = Some(first)
+        });
+        for &f in window.users.fields() {
+            let hit = SettingsHit::FocusField(TextField::User(f));
+            assert!(window.renderer.hit_rect_for(&hit).is_some(), "{f:?}");
         }
     }
 
@@ -1960,7 +2039,7 @@ mod tests {
                 capturing_row: None,
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
-                new_cmd_focused: false,
+                focused_field: None,
                 page_scroll,
                 sidebar_scroll: 0.0,
                 open_dropdown: if page == SettingsPage::Appearance {
@@ -2157,7 +2236,7 @@ mod tests {
                 capturing_row: None,
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
-                new_cmd_focused: false,
+                focused_field: None,
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
                 open_dropdown: None,

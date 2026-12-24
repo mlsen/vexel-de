@@ -2,25 +2,16 @@ use vexel_protocol::sys::datetime::{DateTimeSnapshot, POPULAR_TIMEZONES};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
+use crate::fields::{PageInput, TextField};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimeTextField {
-    ManualTime,
-    NtpServer,
-    #[allow(dead_code)]
-    TzFilter,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct TimePageState {
     pub snapshot: DateTimeSnapshot,
     pub loading: bool,
-    pub manual_input: String,
-    pub ntp_server_input: String,
+    pub manual_input: PageInput,
+    pub ntp_server_input: PageInput,
     pub ntp_input_synced: bool,
-    pub tz_filter: String,
-    pub focused_field: Option<TimeTextField>,
 }
 
 impl SettingsRenderer {
@@ -234,32 +225,15 @@ impl SettingsRenderer {
                 c_text,
                 c_muted,
             );
-            let focused = ts.focused_field == Some(TimeTextField::NtpServer);
-            let shown = if ts.ntp_server_input.is_empty() {
-                vexel_i18n::t("settings.time.ntp_server_placeholder")
-            } else if focused {
-                format!("{}|", ts.ntp_server_input)
-            } else {
-                ts.ntp_server_input.clone()
-            };
-            self.draw_inline_field(
+            self.draw_text_field(
                 canvas,
                 text,
                 s,
-                field_x,
-                fy,
-                field_w,
-                28.0 * s,
-                &shown,
-                ts.ntp_server_input.is_empty(),
-                focused,
-                c_bg,
-                c_border,
-                c_accent,
-                c_text,
-                c_muted,
-                mono_font,
-                SettingsHit::TimeFocusField(TimeTextField::NtpServer),
+                (field_x, fy, field_w, 28.0 * s),
+                st,
+                TextField::NtpServer,
+                &ts.ntp_server_input,
+                &vexel_i18n::t("settings.time.ntp_server_placeholder"),
             );
             let set_hit = SettingsHit::TimeSetNtpServer;
             self.draw_action_btn(
@@ -321,32 +295,15 @@ impl SettingsRenderer {
                 c_text,
                 c_muted,
             );
-            let focused = ts.focused_field == Some(TimeTextField::ManualTime);
-            let shown = if ts.manual_input.is_empty() {
-                "2026-12-13 14:30".to_string()
-            } else if focused {
-                format!("{}|", ts.manual_input)
-            } else {
-                ts.manual_input.clone()
-            };
-            self.draw_inline_field(
+            self.draw_text_field(
                 canvas,
                 text,
                 s,
-                field_x,
-                fy,
-                field_w,
-                28.0 * s,
-                &shown,
-                ts.manual_input.is_empty(),
-                focused,
-                c_bg,
-                c_border,
-                c_accent,
-                c_text,
-                c_muted,
-                mono_font,
-                SettingsHit::TimeFocusField(TimeTextField::ManualTime),
+                (field_x, fy, field_w, 28.0 * s),
+                st,
+                TextField::ManualTime,
+                &ts.manual_input,
+                "2026-12-13 14:30",
             );
             let set_hit = SettingsHit::TimeSetManual;
             self.draw_action_btn(

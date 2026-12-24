@@ -2,15 +2,8 @@ use vexel_protocol::sys::network::{NetworkSnapshot, WifiKeyKind};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
+use crate::fields::{PageInput, TextField};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetTextField {
-    WifiPassword,
-    Ip4Addr,
-    Ip4Gateway,
-    Ip4Dns,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct NetPageState {
@@ -18,17 +11,15 @@ pub struct NetPageState {
     pub loading: bool,
     pub loaded_once: bool,
     pub pw_ssid: Option<String>,
-    pub pw_text: String,
-    pub pw_reveal: bool,
+    pub pw_text: PageInput,
     /// Connecting to `pw_ssid` just failed, which is why the password is asked for.
     pub pw_retry: bool,
     pub edit_uuid: Option<String>,
     pub edit_name: String,
     pub edit_manual: bool,
-    pub edit_addr: String,
-    pub edit_gateway: String,
-    pub edit_dns: String,
-    pub focused_field: Option<NetTextField>,
+    pub edit_addr: PageInput,
+    pub edit_gateway: PageInput,
+    pub edit_dns: PageInput,
     /// SSID and password of the hotspot this window started; shown while it is on.
     pub hotspot_secret: Option<(String, String)>,
 }
@@ -47,19 +38,18 @@ impl NetPageState {
     /// Opens the password field for `ssid`.
     pub fn ask_password(&mut self, ssid: String, retry: bool) {
         self.pw_ssid = Some(ssid);
-        self.pw_text.clear();
-        self.pw_reveal = false;
+        self.pw_text = PageInput::password();
         self.pw_retry = retry;
     }
 
     /// Connecting to `ssid` failed. The password may have changed on the router, so ask for
-    /// it, unless the network takes none or the user is typing something else by now.
+    /// it, unless the network takes none or a password is being typed already.
     /// Returns whether the field was opened.
     pub fn ask_password_after_failure(&mut self, ssid: &str) -> bool {
         let takes_key = self.snapshot.wifi_networks.iter().any(|ap| {
             ap.ssid == ssid && matches!(WifiKeyKind::from_security(&ap.security), Ok(Some(_)))
         });
-        if !takes_key || self.pw_ssid.is_some() || self.focused_field.is_some() {
+        if !takes_key || self.pw_ssid.is_some() {
             return false;
         }
         self.ask_password(ssid.to_string(), true);
@@ -433,75 +423,23 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            let field_w = (w - 266.0 * s).max(150.0 * s);
-            let field_focused = net.focused_field == Some(NetTextField::WifiPassword);
-            let shown = if net.pw_text.is_empty() {
-                vexel_i18n::t("settings.network.pw_placeholder")
-            } else if net.pw_reveal {
-                if field_focused {
-                    format!("{}|", net.pw_text)
-                } else {
-                    net.pw_text.clone()
-                }
-            } else {
-                let dots = "•".repeat(net.pw_text.chars().count());
-                if field_focused {
-                    format!("{dots}|")
-                } else {
-                    dots
-                }
-            };
-            self.draw_inline_field(
+            let field_w = (w - 224.0 * s).max(150.0 * s);
+            self.draw_text_field(
                 canvas,
                 text,
                 s,
-                x + 12.0 * s,
-                py + 36.0 * s,
-                field_w,
-                30.0 * s,
-                &shown,
-                net.pw_text.is_empty(),
-                field_focused,
-                c_bg,
-                c_border,
-                c_accent,
-                c_text,
-                c_muted,
-                mono_font,
-                SettingsHit::NetFocusField(NetTextField::WifiPassword),
-            );
-            let rev_x = x + 20.0 * s + field_w;
-            let rev_hit = SettingsHit::NetTogglePwReveal;
-            self.draw_action_btn(
-                canvas,
-                text,
-                s,
-                rev_x,
-                py + 36.0 * s,
-                56.0 * s,
-                30.0 * s,
-                if net.pw_reveal { "Hide" } else { "Show" },
-                ActionBtnStyle::Ghost,
-                st.hovered == Some(&rev_hit),
-                rev_hit,
-                c_bg,
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                c_text_sec,
-                c_muted,
-                c_ok,
-                c_err,
-                ui_font,
+                (x + 12.0 * s, py + 36.0 * s, field_w, 30.0 * s),
+                st,
+                TextField::WifiPassword,
+                &net.pw_text,
+                &vexel_i18n::t("settings.network.pw_placeholder"),
             );
             let conn_hit = SettingsHit::NetPwSubmit;
             self.draw_action_btn(
                 canvas,
                 text,
                 s,
-                rev_x + 62.0 * s,
+                x + field_w + 20.0 * s,
                 py + 36.0 * s,
                 96.0 * s,
                 30.0 * s,
@@ -526,9 +464,9 @@ impl SettingsRenderer {
                 canvas,
                 text,
                 s,
-                rev_x + 164.0 * s,
+                x + field_w + 122.0 * s,
                 py + 36.0 * s,
-                72.0 * s,
+                92.0 * s,
                 30.0 * s,
                 &vexel_i18n::t("common.cancel"),
                 ActionBtnStyle::Ghost,
@@ -861,20 +799,15 @@ impl SettingsRenderer {
                     "IPv4 / CIDR",
                     &net.edit_addr,
                     "192.168.1.50/24",
-                    NetTextField::Ip4Addr,
+                    TextField::Ip4Addr,
                 ),
                 (
                     "Gateway",
                     &net.edit_gateway,
                     "192.168.1.1",
-                    NetTextField::Ip4Gateway,
+                    TextField::Ip4Gateway,
                 ),
-                (
-                    "DNS",
-                    &net.edit_dns,
-                    "1.1.1.1,9.9.9.9",
-                    NetTextField::Ip4Dns,
-                ),
+                ("DNS", &net.edit_dns, "1.1.1.1,9.9.9.9", TextField::Ip4Dns),
             ];
             for (i, (flbl, val, ph, kind)) in fields.into_iter().enumerate() {
                 let fx = x + 12.0 * s + (i as f32) * (col_w + 8.0 * s);
@@ -893,32 +826,15 @@ impl SettingsRenderer {
                         ..Default::default()
                     },
                 );
-                let focused = net.focused_field == Some(kind);
-                let shown = if val.is_empty() {
-                    ph.to_string()
-                } else if focused {
-                    format!("{val}|")
-                } else {
-                    val.clone()
-                };
-                self.draw_inline_field(
+                self.draw_text_field(
                     canvas,
                     text,
                     s,
-                    fx,
-                    ey + 58.0 * s,
-                    col_w,
-                    28.0 * s,
-                    &shown,
-                    val.is_empty(),
-                    focused,
-                    c_bg,
-                    c_border,
-                    c_accent,
-                    c_text,
-                    c_muted,
-                    mono_font,
-                    SettingsHit::NetFocusField(kind),
+                    (fx, ey + 58.0 * s, col_w, 28.0 * s),
+                    st,
+                    kind,
+                    val,
+                    ph,
                 );
             }
 

@@ -257,6 +257,9 @@ impl KeyboardHandler for SettingsApp {
         event: KeyEvent,
     ) {
         let sym = event.keysym;
+        if !sym.is_modifier_key() {
+            self.key_repeater.clear();
+        }
 
         // 0. Confirmation modal
         if let Some(question) = &self.confirm {
@@ -316,24 +319,9 @@ impl KeyboardHandler for SettingsApp {
                 return;
             }
             if self.dropdown_filter.focused {
-                let key = keysym_to_input_key(sym, event.utf8.as_deref());
-                match self.dropdown_filter.handle_key(
-                    key,
-                    event.utf8.as_deref(),
-                    self.modifiers.ctrl,
-                    self.modifiers.shift,
-                    self.modifiers.alt,
-                ) {
-                    TextInputEvent::Changed => {
-                        self.dropdown_scroll = 0.0;
-                        self.mark_dirty();
-                        if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                            self.key_repeater
-                                .on_press((event.raw_code, sym, event.utf8));
-                        }
-                    }
-                    TextInputEvent::Moved => {
-                        self.mark_dirty();
+                match self.edit_dropdown_filter(sym, event.utf8.as_deref()) {
+                    TextInputEvent::Changed | TextInputEvent::Moved => {
+                        self.repeat_while_held(&event);
                     }
                     TextInputEvent::Cancelled | TextInputEvent::Submitted => {
                         self.open_dropdown = None;
@@ -419,7 +407,7 @@ impl KeyboardHandler for SettingsApp {
         }
         if self.modifiers.ctrl && (sym == Keysym::f || sym == Keysym::F) {
             self.search_input.focused = true;
-            self.new_cmd_focused = false;
+            self.focused_field = None;
             self.mark_dirty();
             return;
         }
@@ -433,64 +421,10 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
-        // 2b. Inline Network text input (Wi-Fi password / IPv4 / Gateway / DNS)
-        if let Some(field) = self.net_state.focused_field {
-            match sym {
-                Keysym::Escape => {
-                    if field == NetTextField::WifiPassword {
-                        self.net_state.pw_ssid = None;
-                        self.net_state.pw_text.clear();
-                    }
-                    self.net_state.focused_field = None;
-                    self.mark_dirty();
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    if field == NetTextField::WifiPassword {
-                        self.handle_click(SettingsHit::NetPwSubmit, 0.0);
-                    } else {
-                        self.handle_click(SettingsHit::NetEditSave, 0.0);
-                    }
-                }
-                Keysym::Tab => {
-                    self.net_state.focused_field = Some(match field {
-                        NetTextField::WifiPassword => NetTextField::WifiPassword,
-                        NetTextField::Ip4Addr => NetTextField::Ip4Gateway,
-                        NetTextField::Ip4Gateway => NetTextField::Ip4Dns,
-                        NetTextField::Ip4Dns => NetTextField::Ip4Addr,
-                    });
-                    self.mark_dirty();
-                }
-                Keysym::BackSpace => {
-                    let target = match field {
-                        NetTextField::WifiPassword => &mut self.net_state.pw_text,
-                        NetTextField::Ip4Addr => &mut self.net_state.edit_addr,
-                        NetTextField::Ip4Gateway => &mut self.net_state.edit_gateway,
-                        NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
-                    };
-                    target.pop();
-                    self.mark_dirty();
-                }
-                _ => {
-                    if let Some(ref utf8) = event.utf8 {
-                        let target = match field {
-                            NetTextField::WifiPassword => &mut self.net_state.pw_text,
-                            NetTextField::Ip4Addr => &mut self.net_state.edit_addr,
-                            NetTextField::Ip4Gateway => &mut self.net_state.edit_gateway,
-                            NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
-                        };
-                        let mut changed = false;
-                        for ch in utf8.chars() {
-                            if !ch.is_control() && target.len() < 128 {
-                                target.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.mark_dirty();
-                        }
-                    }
-                }
-            }
+        // 2b. Text field on the page
+        if let Some(field) = self.focused_field() {
+            self.press_in_field(field, sym, event.utf8.as_deref());
+            self.repeat_while_held(&event);
             return;
         }
 
@@ -530,166 +464,6 @@ impl KeyboardHandler for SettingsApp {
             }
         }
 
-        // 2b'. Users page form fields
-        if let Some(field) = self.users_state.focused {
-            match sym {
-                Keysym::Escape => {
-                    self.handle_click(SettingsHit::UsersCancel, 0.0);
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.handle_click(SettingsHit::UsersSubmit, 0.0);
-                    if self.users_state.error.is_some() {
-                        // Invalid input: stay in the field to fix it.
-                        self.users_state.focused = Some(field);
-                    }
-                }
-                Keysym::Tab | Keysym::ISO_Left_Tab => {
-                    let fields = self.users_state.fields();
-                    if let Some(i) = fields.iter().position(|&f| f == field) {
-                        let back = self.modifiers.shift || sym == Keysym::ISO_Left_Tab;
-                        let n = fields.len();
-                        let next = if back { (i + n - 1) % n } else { (i + 1) % n };
-                        self.users_state.focused = Some(fields[next]);
-                    }
-                    self.mark_dirty();
-                }
-                Keysym::BackSpace => {
-                    self.users_state.field_mut(field).pop();
-                    self.users_state.after_edit(field);
-                    self.mark_dirty();
-                }
-                _ => {
-                    if let Some(ref utf8) = event.utf8 {
-                        let target = self.users_state.field_mut(field);
-                        let mut changed = false;
-                        for ch in utf8.chars() {
-                            if !ch.is_control() && target.chars().count() < 128 {
-                                target.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.users_state.after_edit(field);
-                            self.mark_dirty();
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // 2b''. Disks page: file system label
-        if self.tools_state.disk_dlg.label_focused {
-            match sym {
-                Keysym::Escape | Keysym::Tab | Keysym::ISO_Left_Tab => {
-                    self.tools_state.disk_dlg.label_focused = false;
-                    self.mark_dirty();
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.handle_click(SettingsHit::DiskFormNext, 0.0);
-                }
-                Keysym::BackSpace => {
-                    self.tools_state.disk_dlg.label.pop();
-                    self.tools_state.disk_dlg.error = None;
-                    self.mark_dirty();
-                }
-                _ => {
-                    if let Some(ref utf8) = event.utf8 {
-                        let dlg = &mut self.tools_state.disk_dlg;
-                        let mut changed = false;
-                        for ch in utf8.chars() {
-                            if !ch.is_control() && dlg.label.chars().count() < 64 {
-                                dlg.label.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            dlg.error = None;
-                            self.mark_dirty();
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // 2c. Inline Date/Time text input (Manual time / Timezone filter)
-        if let Some(field) = self.time_state.focused_field {
-            match sym {
-                Keysym::Escape => {
-                    self.time_state.focused_field = None;
-                    self.mark_dirty();
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    if field == TimeTextField::ManualTime {
-                        self.handle_click(SettingsHit::TimeSetManual, 0.0);
-                    } else if field == TimeTextField::NtpServer {
-                        self.handle_click(SettingsHit::TimeSetNtpServer, 0.0);
-                    } else {
-                        self.time_state.focused_field = None;
-                        self.mark_dirty();
-                    }
-                }
-                Keysym::BackSpace => {
-                    let target = match field {
-                        TimeTextField::ManualTime => &mut self.time_state.manual_input,
-                        TimeTextField::NtpServer => &mut self.time_state.ntp_server_input,
-                        TimeTextField::TzFilter => &mut self.time_state.tz_filter,
-                    };
-                    target.pop();
-                    self.mark_dirty();
-                }
-                _ => {
-                    if let Some(ref utf8) = event.utf8 {
-                        let target = match field {
-                            TimeTextField::ManualTime => &mut self.time_state.manual_input,
-                            TimeTextField::NtpServer => &mut self.time_state.ntp_server_input,
-                            TimeTextField::TzFilter => &mut self.time_state.tz_filter,
-                        };
-                        let mut changed = false;
-                        for ch in utf8.chars() {
-                            if !ch.is_control() && target.len() < 128 {
-                                target.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.mark_dirty();
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // 2d. Inline Autostart command input
-        if self.tools_state.autostart_focused {
-            match sym {
-                Keysym::Escape => {
-                    self.tools_state.autostart_focused = false;
-                    self.mark_dirty();
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.handle_click(SettingsHit::AutostartAdd, 0.0);
-                }
-                Keysym::BackSpace => {
-                    self.tools_state.autostart_input.pop();
-                    self.mark_dirty();
-                }
-                _ => {
-                    if let Some(ref utf8) = event.utf8 {
-                        for ch in utf8.chars() {
-                            if !ch.is_control() && self.tools_state.autostart_input.len() < 160 {
-                                self.tools_state.autostart_input.push(ch);
-                                self.mark_dirty();
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
         // 2a. Sidebar Search Input
         if self.search_input.focused {
             if matches!(sym, Keysym::Down | Keysym::Up) {
@@ -699,22 +473,8 @@ impl KeyboardHandler for SettingsApp {
                     .on_press((event.raw_code, sym, event.utf8));
                 return;
             }
-            let key = keysym_to_input_key(sym, event.utf8.as_deref());
-            match self.search_input.handle_key(
-                key,
-                event.utf8.as_deref(),
-                self.modifiers.ctrl,
-                self.modifiers.shift,
-                self.modifiers.alt,
-            ) {
-                TextInputEvent::Changed | TextInputEvent::Moved => {
-                    self.sidebar_scroll = 0.0;
-                    self.mark_dirty();
-                    if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                        self.key_repeater
-                            .on_press((event.raw_code, sym, event.utf8));
-                    }
-                }
+            match self.edit_search(sym, event.utf8.as_deref()) {
+                TextInputEvent::Changed | TextInputEvent::Moved => self.repeat_while_held(&event),
                 TextInputEvent::Cancelled => {
                     if !self.search_input.is_empty() {
                         self.search_input.clear();
@@ -734,39 +494,6 @@ impl KeyboardHandler for SettingsApp {
                     }
                     self.search_input.focused = false;
                     self.mark_dirty();
-                }
-                TextInputEvent::Ignored => {}
-            }
-            return;
-        }
-
-        // 2b. Command input text box
-        if self.new_cmd_focused {
-            let key = keysym_to_input_key(sym, event.utf8.as_deref());
-            match self.new_cmd_input.handle_key(
-                key,
-                event.utf8.as_deref(),
-                self.modifiers.ctrl,
-                self.modifiers.shift,
-                self.modifiers.alt,
-            ) {
-                TextInputEvent::Changed | TextInputEvent::Moved => {
-                    self.mark_dirty();
-                    if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                        self.key_repeater
-                            .on_press((event.raw_code, sym, event.utf8));
-                    }
-                }
-                TextInputEvent::Cancelled => {
-                    self.new_cmd_focused = false;
-                    self.new_cmd_input.focused = false;
-                    self.mark_dirty();
-                }
-                TextInputEvent::Submitted => {
-                    self.new_cmd_focused = false;
-                    self.new_cmd_input.focused = false;
-                    self.key_repeater.clear();
-                    self.handle_click(SettingsHit::AddKeybind, 0.0);
                 }
                 TextInputEvent::Ignored => {}
             }
@@ -841,6 +568,62 @@ impl KeyboardHandler for SettingsApp {
         _: u32,
     ) {
         self.modifiers = modifiers;
+    }
+}
+
+impl SettingsApp {
+    /// Repeats the key just pressed in a text field for as long as it is held, if it is one
+    /// that types, deletes or moves the caret.
+    fn repeat_while_held(&mut self, event: &KeyEvent) {
+        let key = InputKey::from_keysym(event.keysym.raw(), event.utf8.as_deref());
+        if key.repeats_in_text(self.modifiers.ctrl, self.modifiers.alt) {
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8.clone()));
+        }
+    }
+
+    fn edit_dropdown_filter(&mut self, sym: Keysym, utf8: Option<&str>) -> TextInputEvent {
+        let mods = self.modifiers;
+        let edited =
+            self.dropdown_filter
+                .handle_keysym(sym.raw(), utf8, mods.ctrl, mods.shift, mods.alt);
+        match edited {
+            TextInputEvent::Changed => {
+                self.dropdown_scroll = 0.0;
+                self.mark_dirty();
+            }
+            TextInputEvent::Moved => self.mark_dirty(),
+            _ => {}
+        }
+        edited
+    }
+
+    fn edit_search(&mut self, sym: Keysym, utf8: Option<&str>) -> TextInputEvent {
+        let mods = self.modifiers;
+        let edited =
+            self.search_input
+                .handle_keysym(sym.raw(), utf8, mods.ctrl, mods.shift, mods.alt);
+        if matches!(edited, TextInputEvent::Changed | TextInputEvent::Moved) {
+            self.sidebar_scroll = 0.0;
+            self.mark_dirty();
+        }
+        edited
+    }
+
+    /// A held key: it goes where a fresh press would go.
+    pub(crate) fn repeat_key(&mut self, sym: Keysym, utf8: Option<&str>) {
+        if self.confirm.is_some() || self.tools_state.disk_dlg.confirm {
+            return;
+        }
+        if self.open_dropdown.is_some() && self.dropdown_filter.focused {
+            self.edit_dropdown_filter(sym, utf8);
+        } else if let Some(field) = self.focused_field() {
+            self.edit_field(field, sym, utf8);
+        } else if matches!(sym, Keysym::Up | Keysym::Down) {
+            self.step_sidebar_page(if sym == Keysym::Down { 1 } else { -1 }, false);
+        } else if self.search_input.focused {
+            self.edit_search(sym, utf8);
+        }
     }
 }
 
@@ -1032,24 +815,14 @@ impl PointerHandler for SettingsApp {
                         if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
                             self.search_input.clear();
                             self.search_input.focused = true;
-                            self.new_cmd_focused = false;
+                            self.focused_field = None;
                             self.mark_dirty();
                             continue;
                         }
                         if draw_res.box_rect.contains(px, py) {
                             self.search_input.focused = true;
-                            self.new_cmd_focused = false;
+                            self.focused_field = None;
                             self.capturing_row = None;
-                            self.mark_dirty();
-                            continue;
-                        }
-                    }
-
-                    // Keybind command clear button
-                    if let Some(draw_res) = self.renderer.cmd_input_draw {
-                        if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
-                            self.new_cmd_input.clear();
-                            self.new_cmd_focused = true;
                             self.mark_dirty();
                             continue;
                         }
@@ -1095,7 +868,7 @@ impl PointerHandler for SettingsApp {
                         self.handle_click(hit, px);
                     } else {
                         self.capturing_row = None;
-                        self.new_cmd_focused = false;
+                        self.focused_field = None;
                         self.search_input.focused = false;
                         self.mark_dirty();
                     }

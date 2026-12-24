@@ -10,6 +10,7 @@ use vexel_ui::{
 };
 
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
+use crate::fields::TextField;
 use crate::ui::{
     describe_action, describe_window_rule, NewActionKind, SettingsHit, SettingsRenderer, UiState,
     KB_ROW_H,
@@ -2605,7 +2606,7 @@ impl SettingsRenderer {
         if st.new_action_kind == NewActionKind::Spawn {
             let cmd_x = kind_x + kind_w + 8.0 * s;
             let cmd_w = (add_btn_x - cmd_x - 8.0 * s).max(80.0);
-            new_cmd_input.focused = st.new_cmd_focused;
+            new_cmd_input.focused = st.focused_field == Some(TextField::NewCommand);
             let ph = vexel_i18n::t("settings.keybinds.cmd_placeholder");
             let draw_res = new_cmd_input.render(
                 canvas,
@@ -2620,8 +2621,17 @@ impl SettingsRenderer {
                 11.5 * s,
                 None,
             );
-            self.cmd_input_draw = Some(draw_res);
-            self.push_hit(cmd_x, cy, cmd_w, rh, SettingsHit::FocusNewCmd);
+            self.push_hit(
+                cmd_x,
+                cy,
+                cmd_w,
+                rh,
+                SettingsHit::FocusField(TextField::NewCommand),
+            );
+            if let Some(r) = draw_res.action_rect {
+                let hit = SettingsHit::FieldButton(TextField::NewCommand);
+                self.push_hit(r.x, r.y, r.w, r.h, hit);
+            }
         }
 
         let add_hit = SettingsHit::AddKeybind;

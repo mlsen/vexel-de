@@ -1,6 +1,7 @@
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
+use crate::fields::{PageInput, TextField};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 use crate::users::{LocalUser, UserOp};
 
@@ -30,22 +31,21 @@ pub enum UserForm {
 pub struct UsersPageState {
     pub users: Vec<LocalUser>,
     pub form: UserForm,
-    pub real_name: String,
-    pub username: String,
+    pub real_name: PageInput,
+    pub username: PageInput,
     /// The user typed a login name: stop deriving it from the real name.
     pub username_touched: bool,
-    pub password: String,
-    pub confirm: String,
+    pub password: PageInput,
+    pub confirm: PageInput,
     pub new_admin: bool,
     pub remove_files: bool,
-    pub focused: Option<UserField>,
     pub busy: bool,
     pub error: Option<String>,
 }
 
 impl UsersPageState {
     pub fn open(&mut self, form: UserForm) {
-        self.real_name = match &form {
+        let real_name = match &form {
             UserForm::RealName(name) => self
                 .users
                 .iter()
@@ -54,11 +54,7 @@ impl UsersPageState {
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        self.focused = match form {
-            UserForm::NewUser | UserForm::RealName(_) => Some(UserField::RealName),
-            UserForm::Password(_) => Some(UserField::Password),
-            _ => None,
-        };
+        self.real_name.set(real_name);
         self.form = form;
         self.username.clear();
         self.username_touched = false;
@@ -73,13 +69,9 @@ impl UsersPageState {
     }
 
     fn clear_secrets(&mut self) {
-        // Overwrite before dropping so the plaintext doesn't linger in freed memory.
-        for s in [&mut self.password, &mut self.confirm] {
-            let n = s.len();
-            s.clear();
-            s.extend(std::iter::repeat_n('\0', n));
-            s.clear();
-        }
+        // Dropping a password field overwrites what it held.
+        self.password = PageInput::password();
+        self.confirm = PageInput::password();
     }
 
     /// Fields of the open form, in Tab order.
@@ -97,7 +89,7 @@ impl UsersPageState {
         }
     }
 
-    pub fn field_mut(&mut self, f: UserField) -> &mut String {
+    pub fn field_mut(&mut self, f: UserField) -> &mut PageInput {
         match f {
             UserField::RealName => &mut self.real_name,
             UserField::Username => &mut self.username,
@@ -111,7 +103,8 @@ impl UsersPageState {
         match f {
             UserField::Username => self.username_touched = true,
             UserField::RealName if self.form == UserForm::NewUser && !self.username_touched => {
-                self.username = suggest_username(&self.real_name);
+                let name = suggest_username(&self.real_name.text());
+                self.username.set(name);
             }
             _ => {}
         }
@@ -120,33 +113,35 @@ impl UsersPageState {
     /// Validates the open form and turns it into the change to make.
     pub fn build_op(&self) -> Result<UserOp, String> {
         use crate::users::{validate_new_password, validate_real_name, validate_username};
+        let (real_name, username) = (self.real_name.text(), self.username.text());
+        let (password, confirm) = (self.password.text(), self.confirm.text());
         match &self.form {
             UserForm::NewUser => {
-                validate_real_name(self.real_name.trim())?;
-                validate_username(&self.username)?;
-                if self.users.iter().any(|u| u.name == self.username) {
+                validate_real_name(real_name.trim())?;
+                validate_username(&username)?;
+                if self.users.iter().any(|u| u.name == *username) {
                     return Err(vexel_i18n::t("settings.users.err_exists"));
                 }
-                validate_new_password(&self.password, &self.confirm)?;
+                validate_new_password(&password, &confirm)?;
                 Ok(UserOp::Create {
-                    name: self.username.clone(),
-                    real_name: self.real_name.trim().to_string(),
+                    name: username.to_string(),
+                    real_name: real_name.trim().to_string(),
                     admin: self.new_admin,
-                    password: self.password.clone(),
+                    password: password.to_string(),
                 })
             }
             UserForm::Password(name) => {
-                validate_new_password(&self.password, &self.confirm)?;
+                validate_new_password(&password, &confirm)?;
                 Ok(UserOp::SetPassword {
                     name: name.clone(),
-                    password: self.password.clone(),
+                    password: password.to_string(),
                 })
             }
             UserForm::RealName(name) => {
-                validate_real_name(self.real_name.trim())?;
+                validate_real_name(real_name.trim())?;
                 Ok(UserOp::SetRealName {
                     name: name.clone(),
-                    real_name: self.real_name.trim().to_string(),
+                    real_name: real_name.trim().to_string(),
                 })
             }
             UserForm::Delete { uid, .. } => Ok(UserOp::Delete {
@@ -463,11 +458,11 @@ impl SettingsRenderer {
 
         let label_w = (170.0 * s).min(fw * 0.35);
         for &f in us.fields() {
-            let (label, value, secret) = match f {
-                UserField::RealName => ("settings.users.f_real_name", &us.real_name, false),
-                UserField::Username => ("settings.users.f_username", &us.username, false),
-                UserField::Password => ("settings.users.f_password", &us.password, true),
-                UserField::Confirm => ("settings.users.f_confirm", &us.confirm, true),
+            let (label, input) = match f {
+                UserField::RealName => ("settings.users.f_real_name", &us.real_name),
+                UserField::Username => ("settings.users.f_username", &us.username),
+                UserField::Password => ("settings.users.f_password", &us.password),
+                UserField::Confirm => ("settings.users.f_confirm", &us.confirm),
             };
             text.draw_text(
                 canvas,
@@ -484,36 +479,15 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            let focused = us.focused == Some(f);
-            let shown = if secret {
-                "•".repeat(value.chars().count())
-            } else {
-                value.clone()
-            };
-            let display = if focused {
-                format!("{shown}▏")
-            } else {
-                shown.clone()
-            };
-            let placeholder = shown.is_empty() && !focused;
-            self.draw_inline_field(
+            self.draw_text_field(
                 canvas,
                 text,
                 s,
-                fx + label_w,
-                cy,
-                (fw - label_w).min(420.0 * s),
-                field_h,
-                if placeholder { "…" } else { &display },
-                placeholder,
-                focused,
-                p.bg,
-                p.border,
-                p.accent,
-                p.text,
-                p.muted,
-                ui_font,
-                SettingsHit::UsersFocus(f),
+                (fx + label_w, cy, (fw - label_w).min(420.0 * s), field_h),
+                st,
+                TextField::User(f),
+                input,
+                "",
             );
             cy += row_h;
         }
@@ -710,20 +684,20 @@ mod tests {
     fn new_user_form_validates_before_building_the_op() {
         let mut st = UsersPageState::default();
         st.open(UserForm::NewUser);
-        st.real_name = "Anna Müller".into();
+        st.real_name.set("Anna Müller");
         st.after_edit(UserField::RealName);
-        assert_eq!(st.username, "anna");
-        st.password = "pw".into();
-        st.confirm = "px".into();
+        assert_eq!(&*st.username.text(), "anna");
+        st.password.set("pw");
+        st.confirm.set("px");
         assert!(st.build_op().is_err());
-        st.confirm = "pw".into();
+        st.confirm.set("pw");
         assert!(matches!(st.build_op(), Ok(UserOp::Create { ref name, .. }) if name == "anna"));
         // A typed login name is kept when the real name changes afterwards.
-        st.username = "amueller".into();
+        st.username.set("amueller");
         st.after_edit(UserField::Username);
-        st.real_name = "Anna M.".into();
+        st.real_name.set("Anna M.");
         st.after_edit(UserField::RealName);
-        assert_eq!(st.username, "amueller");
+        assert_eq!(&*st.username.text(), "amueller");
         st.close();
         assert!(st.password.is_empty() && st.form == UserForm::None);
     }

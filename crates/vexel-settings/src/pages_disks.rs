@@ -10,6 +10,7 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
 use crate::disks::{check_image_size, validate_label, DiskOp, DiskTarget, FsKind};
+use crate::fields::{PageInput, TextField};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 /// The form open on the Disks page.
@@ -51,8 +52,7 @@ pub struct DiskJob {
 pub struct DiskDialog {
     pub form: DiskForm,
     pub fs: FsKind,
-    pub label: String,
-    pub label_focused: bool,
+    pub label: PageInput,
     pub erase: bool,
     /// Chosen image and its size.
     pub image: Option<(PathBuf, u64)>,
@@ -109,7 +109,7 @@ impl DiskDialog {
         .map(|p| p.label.clone())
         .unwrap_or_default();
         if validate_label(self.fs, &current).is_ok() {
-            self.label = current;
+            self.label.set(current);
         }
         self.form = form;
     }
@@ -148,11 +148,11 @@ impl DiskDialog {
                         return Err(vexel_i18n::tf("settings.disks.err_gone", &[("dev", p)]));
                     }
                 }
-                validate_label(self.fs, &self.label)?;
+                validate_label(self.fs, &self.label.text())?;
                 Ok(DiskOp::Format {
                     target: DiskTarget::of(dev, part.clone()),
                     fs: self.fs,
-                    label: self.label.clone(),
+                    label: self.label.text().to_string(),
                     erase: self.erase,
                 })
             }
@@ -566,32 +566,16 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            let focused = dlg.label_focused;
-            let display = if focused {
-                format!("{}▏", dlg.label)
-            } else {
-                dlg.label.clone()
-            };
-            let placeholder = dlg.label.is_empty() && !focused;
             let field_w = (fw - label_w).min(300.0 * s);
-            self.draw_inline_field(
+            self.draw_text_field(
                 canvas,
                 text,
                 s,
-                fx + label_w,
-                cy,
-                field_w,
-                30.0 * s,
-                if placeholder { "…" } else { &display },
-                placeholder,
-                focused,
-                p.bg,
-                p.border,
-                p.accent,
-                p.text,
-                p.muted,
-                ui_font,
-                SettingsHit::DiskFocusLabel,
+                (fx + label_w, cy, field_w, 30.0 * s),
+                st,
+                TextField::DiskLabel,
+                &dlg.label,
+                "",
             );
             text.draw_text_ellipsized(
                 canvas,
@@ -1027,7 +1011,7 @@ mod tests {
             &[],
         );
         assert_eq!(dlg.fs, FsKind::Exfat);
-        assert_eq!(dlg.label, "OLD STICK", "current name kept");
+        assert_eq!(&*dlg.label.text(), "OLD STICK", "current name kept");
         match dlg.build_op(&snap) {
             Ok(DiskOp::Format {
                 target, fs, erase, ..
@@ -1040,7 +1024,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         dlg.fs = FsKind::Fat32;
-        dlg.label = "VIEL ZU LANGER NAME".into();
+        dlg.label.set("VIEL ZU LANGER NAME");
         assert!(dlg.build_op(&snap).is_err());
         // Extended-partition stubs (1 KiB) and unknown partitions are not formattable.
         assert!(part_formattable(&dev, "/dev/sdb1"));
