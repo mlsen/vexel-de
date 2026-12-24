@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::names::{cmp_folded, fold};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
     Name,
@@ -367,26 +369,6 @@ pub fn entry_for_path(path: &Path, name: String) -> Option<FileEntry> {
     })
 }
 
-/// ASCII case-insensitive ordering without allocating lowercase copies
-/// (same result as comparing `to_ascii_lowercase()` strings).
-fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|c| c.to_ascii_lowercase())
-        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-}
-
-/// ASCII case-insensitive substring test; `needle_lower` must already be lowercase.
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
-}
-
 /// Applies hidden-file visibility, the name filter and the sort order to a scanned listing.
 pub fn filter_and_sort_entries(
     all: &[FileEntry],
@@ -395,35 +377,27 @@ pub fn filter_and_sort_entries(
     sort_col: SortColumn,
     sort_asc: bool,
 ) -> Vec<FileEntry> {
-    let filter_lower = filter.trim().to_ascii_lowercase();
-    let mut entries: Vec<FileEntry> = all
+    let needle = fold(filter.trim());
+    let mut entries: Vec<(String, &FileEntry)> = all
         .iter()
         .filter(|e| show_hidden || !e.is_hidden)
-        .filter(|e| filter_lower.is_empty() || contains_ci(&e.name, &filter_lower))
-        .cloned()
+        .map(|e| (fold(&e.name), e))
+        .filter(|(key, _)| key.contains(&needle))
         .collect();
 
-    entries.sort_by(|a, b| {
+    entries.sort_by(|(key_a, a), (key_b, b)| {
         // Directories always grouped before files (Windows Explorer / Power-User convention)
         match (a.is_dir, b.is_dir) {
             (true, false) => return std::cmp::Ordering::Less,
             (false, true) => return std::cmp::Ordering::Greater,
             _ => {}
         }
+        let by_name = || cmp_folded(key_a, key_b).then_with(|| a.name.cmp(&b.name));
         let ord = match sort_col {
-            SortColumn::Name => cmp_name_ci(&a.name, &b.name),
-            SortColumn::Size => a
-                .size
-                .cmp(&b.size)
-                .then_with(|| cmp_name_ci(&a.name, &b.name)),
-            SortColumn::Kind => a
-                .ext_badge
-                .cmp(&b.ext_badge)
-                .then_with(|| cmp_name_ci(&a.name, &b.name)),
-            SortColumn::Modified => a
-                .modified_secs
-                .cmp(&b.modified_secs)
-                .then_with(|| cmp_name_ci(&a.name, &b.name)),
+            SortColumn::Name => by_name(),
+            SortColumn::Size => a.size.cmp(&b.size).then_with(by_name),
+            SortColumn::Kind => a.ext_badge.cmp(&b.ext_badge).then_with(by_name),
+            SortColumn::Modified => a.modified_secs.cmp(&b.modified_secs).then_with(by_name),
         };
         if sort_asc {
             ord
@@ -432,7 +406,7 @@ pub fn filter_and_sort_entries(
         }
     });
 
-    entries
+    entries.into_iter().map(|(_, e)| e.clone()).collect()
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -1189,7 +1163,7 @@ pub fn search_recursive(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<FileEntry> {
     use std::sync::atomic::Ordering;
-    let q = query.trim().to_ascii_lowercase();
+    let q = fold(query.trim());
     if q.is_empty() {
         return Vec::new();
     }
@@ -1228,7 +1202,7 @@ pub fn search_recursive(
             }
             let path = entry.path();
 
-            if raw_name.to_ascii_lowercase().contains(q) {
+            if fold(&raw_name).contains(q) {
                 let target_meta = fs::metadata(&path)
                     .or_else(|_| fs::symlink_metadata(&path))
                     .ok();
@@ -1294,12 +1268,7 @@ pub fn search_recursive(
         &mut results,
         cancel,
     );
-    results.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    results
+    filter_and_sort_entries(&results, true, "", SortColumn::Name, true)
 }
 
 #[cfg(test)]
@@ -1323,6 +1292,51 @@ mod tests {
             classify_entry("src", true, false),
             (EntryKind::Dir, "DIR".into())
         );
+    }
+
+    #[test]
+    fn names_with_umlauts_sort_and_are_found() {
+        let tmp = env::temp_dir().join(format!("vexel-files-umlauts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // "Übung" with a separate accent, as a Mac writes it.
+        for n in [
+            "Zebra",
+            "Ärzte",
+            "Bild 10",
+            "Übersicht",
+            "Apfel",
+            "Bild 2",
+            "U\u{308}bung",
+        ] {
+            fs::write(tmp.join(n), "").unwrap();
+        }
+        let list = |filter: &str| -> Vec<String> {
+            read_directory(&tmp, true, filter, SortColumn::Name, true)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        };
+        assert_eq!(
+            list(""),
+            [
+                "Apfel",
+                "Ärzte",
+                "Bild 2",
+                "Bild 10",
+                "Übersicht",
+                "U\u{308}bung",
+                "Zebra"
+            ]
+        );
+        assert_eq!(list("übersicht"), ["Übersicht"]);
+        assert_eq!(list(" üb"), ["Übersicht", "U\u{308}bung"]);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let hits = search_recursive(&tmp, "ärzte", false, 10, &cancel);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Ärzte");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod fs_ops;
 mod git;
 mod guard;
 mod mime;
+mod names;
 mod network;
 mod places_watch;
 mod preview;
@@ -4257,16 +4258,19 @@ impl FilesApp {
         if now.duration_since(self.type_ahead.1) > Duration::from_millis(1100) {
             self.type_ahead.0.clear();
         }
-        self.type_ahead.0.push_str(&clean.to_ascii_lowercase());
+        self.type_ahead.0.push_str(&clean);
         self.type_ahead.1 = now;
-        let query = self.type_ahead.0.clone();
+        let query = names::fold(&self.type_ahead.0);
+        if query.is_empty() {
+            return false;
+        }
 
         let (vis, cols) = self.active_pane_dims();
         let p = self.tab_mut().active_mut();
         if let Some(idx) = p
             .entries
             .iter()
-            .position(|e| e.name.to_ascii_lowercase().starts_with(&query))
+            .position(|e| names::fold(&e.name).starts_with(&query))
         {
             p.select_single(idx);
             p.ensure_selected_visible(vis, cols);
