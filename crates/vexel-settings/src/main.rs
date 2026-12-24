@@ -84,8 +84,8 @@ use crate::pages_time::{TimePageState, TimeTextField};
 use crate::pages_tools::ToolsPageState;
 use crate::pages_users::{UserForm, UsersPageState};
 use crate::ui::{
-    filtered_nav_pages, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState,
-    KB_ROW_H, SIDEBAR_W,
+    filtered_nav_pages, Confirm, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer,
+    UiState, KB_ROW_H, SIDEBAR_W,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -213,7 +213,7 @@ struct SettingsApp {
     page_scroll: f32,
     sidebar_scroll: f32,
     scroll: ScrollAccumulator,
-    confirm_discard: bool,
+    confirm: Option<Confirm>,
     dragging_scrollbar: Option<(bool, f32)>,
     wallpaper_tx: waker::WakeSender<Option<String>>,
     wallpaper_rx: Receiver<Option<String>>,
@@ -351,7 +351,7 @@ impl SettingsApp {
         self.page == SettingsPage::Network
             && !self.search_input.focused
             && self.open_dropdown.is_none()
-            && !self.confirm_discard
+            && self.confirm.is_none()
     }
 
     /// `poll()` timeout derived from the next real deadline; -1 (block) when idle.
@@ -648,12 +648,31 @@ impl SettingsApp {
         }
         self.sync_unsaved();
         if self.unsaved {
-            self.confirm_discard = true;
-            self.renderer.hovered_confirm = None;
-            self.mark_dirty();
+            self.ask(Confirm::Discard);
         } else {
             self.exit = true;
         }
+    }
+
+    fn ask(&mut self, question: Confirm) {
+        self.confirm = Some(question);
+        self.renderer.hovered_confirm = None;
+        self.mark_dirty();
+    }
+
+    fn answer(&mut self, yes: bool) {
+        match self.confirm.take() {
+            Some(Confirm::Discard) if yes => self.exit = true,
+            Some(Confirm::DeleteConn { uuid, .. }) if yes => {
+                if self.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
+                    self.net_state.edit_uuid = None;
+                }
+                self.net_state.loading = true;
+                self.net_worker.delete_conn(uuid);
+            }
+            _ => {}
+        }
+        self.mark_dirty();
     }
 
     fn handle_click(&mut self, hit: SettingsHit, px: f32) {
@@ -1256,12 +1275,8 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::NetDeleteConn(uuid) => {
-                if self.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
-                    self.net_state.edit_uuid = None;
-                }
-                self.net_state.loading = true;
-                self.net_worker.delete_conn(uuid);
-                self.mark_dirty();
+                let name = self.net_state.connection_name(&uuid);
+                self.ask(Confirm::DeleteConn { uuid, name });
             }
             SettingsHit::NetToggleAutoconnect(uuid, en) => {
                 self.net_state.loading = true;
@@ -2256,7 +2271,7 @@ impl SettingsApp {
             sidebar_scroll: self.sidebar_scroll,
             open_dropdown: self.open_dropdown,
             dropdown_scroll: self.dropdown_scroll,
-            confirm_discard: self.confirm_discard,
+            confirm: self.confirm.as_ref(),
             dragging_scrollbar: self.dragging_scrollbar.is_some(),
             search_query: &search_query,
             hovered: self.hovered.as_ref(),
@@ -2463,7 +2478,7 @@ fn main() {
         page_scroll: 0.0,
         sidebar_scroll: 0.0,
         scroll: ScrollAccumulator::default(),
-        confirm_discard: false,
+        confirm: None,
         dragging_scrollbar: None,
         wallpaper_tx,
         wallpaper_rx,

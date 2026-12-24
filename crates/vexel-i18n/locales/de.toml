@@ -496,6 +496,8 @@ saved_hdr = "Gespeicherte Verbindungen ({count})"
 no_saved = "Keine gespeicherten Verbindungen vorhanden."
 ip4_editor_hdr = "IPv4 & DNS bearbeiten: {name}"
 ip4_manual = "Statisch"
+delete_title = "Verbindung löschen?"
+delete_msg = "„{name}“ wird samt Passwort oder Schlüssel und allen Einstellungen gelöscht. Das lässt sich nicht rückgängig machen."
 
 [settings.bluetooth]
 title = "Bluetooth"

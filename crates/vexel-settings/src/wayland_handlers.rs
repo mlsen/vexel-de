@@ -258,15 +258,24 @@ impl KeyboardHandler for SettingsApp {
     ) {
         let sym = event.keysym;
 
-        // 0. Unsaved-changes confirmation modal
-        if self.confirm_discard {
+        // 0. Confirmation modal
+        if let Some(question) = &self.confirm {
             match sym {
-                Keysym::Escape => {
-                    self.confirm_discard = false;
+                Keysym::Escape => self.answer(false),
+                Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Left | Keysym::Right => {
+                    let on_accept = self
+                        .renderer
+                        .hovered_confirm
+                        .unwrap_or(question.enter_accepts());
+                    self.renderer.hovered_confirm = Some(!on_accept);
                     self.mark_dirty();
                 }
                 Keysym::Return | Keysym::KP_Enter => {
-                    self.exit = true;
+                    let yes = self
+                        .renderer
+                        .hovered_confirm
+                        .unwrap_or(question.enter_accepts());
+                    self.answer(yes);
                 }
                 _ => {}
             }
@@ -850,7 +859,7 @@ impl PointerHandler for SettingsApp {
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if self.confirm_discard {
+                    if self.confirm.is_some() {
                         let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
                             if ok.contains(px, py) {
                                 Some(true)
@@ -984,13 +993,12 @@ impl PointerHandler for SettingsApp {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    if self.confirm_discard {
+                    if self.confirm.is_some() {
                         if let Some((ok, cancel)) = self.renderer.confirm_rects {
                             if ok.contains(px, py) {
-                                self.exit = true;
+                                self.answer(true);
                             } else if cancel.contains(px, py) {
-                                self.confirm_discard = false;
-                                self.mark_dirty();
+                                self.answer(false);
                             }
                         }
                         continue;
@@ -1113,7 +1121,7 @@ impl PointerHandler for SettingsApp {
                 PointerEventKind::Axis {
                     vertical, source, ..
                 } => {
-                    if self.confirm_discard || self.tools_state.disk_dlg.confirm {
+                    if self.confirm.is_some() || self.tools_state.disk_dlg.confirm {
                         continue;
                     }
                     let axis =

@@ -322,6 +322,38 @@ pub enum SettingsHit {
     SetNewActionKind(NewActionKind),
 }
 
+/// A question that has to be answered before anything else in the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    /// Close the window although there are unsaved changes.
+    Discard,
+    /// Delete a saved network or VPN connection, which takes its password or key along.
+    DeleteConn { uuid: String, name: String },
+}
+
+impl Confirm {
+    /// Title, message and the label of the button that does it.
+    fn texts(&self) -> (String, String, String) {
+        match self {
+            Self::Discard => (
+                vexel_i18n::t("ux.confirm_unsaved_title"),
+                vexel_i18n::t("ux.confirm_unsaved_msg"),
+                vexel_i18n::t("ux.btn_discard"),
+            ),
+            Self::DeleteConn { name, .. } => (
+                vexel_i18n::t("settings.network.delete_title"),
+                vexel_i18n::tf("settings.network.delete_msg", &[("name", name)]),
+                vexel_i18n::t("common.delete"),
+            ),
+        }
+    }
+
+    /// What Enter does while no button is highlighted. Nothing gets deleted by Enter alone.
+    pub fn enter_accepts(&self) -> bool {
+        *self == Self::Discard
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HitRect {
     x: f32,
@@ -376,7 +408,7 @@ pub struct UiState<'a> {
     pub sidebar_scroll: f32,
     pub open_dropdown: Option<DropdownId>,
     pub dropdown_scroll: f32,
-    pub confirm_discard: bool,
+    pub confirm: Option<&'a Confirm>,
     pub dragging_scrollbar: bool,
     pub search_query: &'a str,
     // Interaction
@@ -1411,11 +1443,9 @@ impl SettingsRenderer {
             self.render_disk_confirm(canvas, text, w, h, s, st, &pal);
         }
 
-        // 4. Unsaved Changes Confirmation Modal
-        if st.confirm_discard {
-            let title = vexel_i18n::t("ux.confirm_unsaved_title");
-            let msg = vexel_i18n::t("ux.confirm_unsaved_msg");
-            let ok_lbl = vexel_i18n::t("ux.btn_discard");
+        // 4. Confirmation Modal
+        if let Some(confirm) = st.confirm {
+            let (title, msg, ok_lbl) = confirm.texts();
             let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
             let rects = draw_confirm_modal(
                 canvas,
@@ -1650,6 +1680,137 @@ mod tests {
     use super::*;
     use crate::backend::{bundled_theme_choices, read_host_info};
 
+    /// Everything a page shows, with default content to be changed by the test.
+    struct Window {
+        themes: Vec<ThemeChoice>,
+        config: VexelConfig,
+        host: HostInfo,
+        audio_net: AudioNetStatus,
+        net: NetPageState,
+        bt: BtPageState,
+        audio: AudioPageState,
+        power: PowerPageState,
+        time: TimePageState,
+        tools: ToolsPageState,
+        users: UsersPageState,
+        managed_nix: vexel_protocol::VexelManagedConfig,
+        text: TextEngine,
+        renderer: SettingsRenderer,
+    }
+
+    impl Window {
+        fn new() -> Self {
+            Self {
+                themes: bundled_theme_choices(),
+                config: VexelConfig::default(),
+                host: read_host_info(),
+                audio_net: AudioNetStatus::default(),
+                net: NetPageState::default(),
+                bt: BtPageState::default(),
+                audio: AudioPageState::default(),
+                power: PowerPageState::default(),
+                time: TimePageState::default(),
+                tools: ToolsPageState::default(),
+                users: UsersPageState::default(),
+                managed_nix: vexel_protocol::VexelManagedConfig::default(),
+                text: TextEngine::new(),
+                renderer: SettingsRenderer::new(),
+            }
+        }
+
+        /// Draws `page` in a window of `w` x `h` buffer pixels. With `VEXEL_DUMP_PAGES=<dir>`
+        /// the picture is saved as `<name>.ppm`.
+        fn draw<'a>(
+            &'a mut self,
+            name: &str,
+            (w, h, scale): (u32, u32, f32),
+            page: SettingsPage,
+            change: impl FnOnce(&mut UiState<'a>),
+        ) -> Canvas {
+            let mut st = UiState {
+                theme: &self.themes[0].theme,
+                themes: &self.themes,
+                config: &self.config,
+                config_path: Path::new("/tmp/vexel.kdl"),
+                unsaved: false,
+                page,
+                outputs: &[],
+                selected_output: 0,
+                night_light_method: None,
+                stats: None,
+                host: &self.host,
+                audio_net: &self.audio_net,
+                net: &self.net,
+                bt: &self.bt,
+                audio: &self.audio,
+                power: &self.power,
+                time: &self.time,
+                tools: &self.tools,
+                users: &self.users,
+                managed_nix: &self.managed_nix,
+                managed_nix_available: true,
+                managed_nix_dirty: false,
+                managed_nix_busy: false,
+                managed_nix_failure: None,
+                managed_nix_failure_expanded: false,
+                ui_fonts: &[],
+                mono_fonts: &[],
+                ui_font_page: 0,
+                mono_font_page: 0,
+                kb_scroll: 0,
+                capturing_row: None,
+                new_combo_label: "",
+                new_action_kind: NewActionKind::Spawn,
+                new_cmd_focused: false,
+                page_scroll: 0.0,
+                sidebar_scroll: 0.0,
+                open_dropdown: None,
+                dropdown_scroll: 0.0,
+                confirm: None,
+                dragging_scrollbar: false,
+                search_query: "",
+                hovered: None,
+                status_msg: "",
+            };
+            change(&mut st);
+            let mut canvas = Canvas::new(w, h).expect("canvas");
+            self.renderer.render(
+                &mut canvas,
+                &mut self.text,
+                scale,
+                &st,
+                &mut TextInput::new(),
+                &mut TextInput::new(),
+                &mut TextInput::new(),
+            );
+            if let Some(dir) = std::env::var_os("VEXEL_DUMP_PAGES") {
+                let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+                for px in canvas.as_rgba_bytes().chunks(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                std::fs::write(Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
+            }
+            canvas
+        }
+    }
+
+    #[test]
+    fn deleting_a_connection_asks_first_and_enter_alone_does_not_confirm() {
+        let question = Confirm::DeleteConn {
+            uuid: "u1".into(),
+            name: "Firmen-VPN".into(),
+        };
+        assert!(!question.enter_accepts());
+        let mut window = Window::new();
+        window.draw(
+            "confirm-delete-conn",
+            (1040, 740, 1.0),
+            SettingsPage::Network,
+            |st| st.confirm = Some(&question),
+        );
+        assert!(window.renderer.confirm_rects.is_some());
+    }
+
     #[test]
     fn sidebar_search_understands_german_terms() {
         let finds = |q: &str, page: SettingsPage| filtered_nav_pages(q).contains(&page);
@@ -1808,7 +1969,7 @@ mod tests {
                     None
                 },
                 dropdown_scroll: 0.0,
-                confirm_discard: false,
+                confirm: None,
                 dragging_scrollbar: false,
                 search_query: "",
                 hovered: None,
@@ -2001,7 +2162,7 @@ mod tests {
                 sidebar_scroll: 0.0,
                 open_dropdown: None,
                 dropdown_scroll: 0.0,
-                confirm_discard: false,
+                confirm: None,
                 dragging_scrollbar: false,
                 search_query: "",
                 hovered: None,

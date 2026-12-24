@@ -34,6 +34,16 @@ pub struct NetPageState {
 }
 
 impl NetPageState {
+    /// The name of a saved connection or VPN profile.
+    pub fn connection_name(&self, uuid: &str) -> String {
+        self.snapshot
+            .saved_connections
+            .iter()
+            .chain(&self.snapshot.vpn_connections)
+            .find(|c| c.uuid == uuid)
+            .map_or_else(|| uuid.to_string(), |c| c.name.clone())
+    }
+
     /// Opens the password field for `ssid`.
     pub fn ask_password(&mut self, ssid: String, retry: bool) {
         self.pw_ssid = Some(ssid);
