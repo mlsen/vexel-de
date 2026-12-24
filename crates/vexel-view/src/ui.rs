@@ -1,5 +1,7 @@
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{draw_confirm_modal, Canvas, Color, TextAlign, TextEngine, TextStyle, UiRect};
+use vexel_ui::{
+    draw_choice_modal, draw_confirm_modal, Canvas, Color, TextAlign, TextEngine, TextStyle, UiRect,
+};
 
 use crate::loader::DecodedImage;
 
@@ -49,11 +51,15 @@ pub enum Question {
     Discard,
     /// The file holds more than the image on screen: save a copy instead?
     CopyInstead,
+    /// Another program has changed the file: overwrite it all the same?
+    ReplaceChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Confirm,
+    /// The way out in the middle: save under another name.
+    Copy,
     Cancel,
 }
 
@@ -605,36 +611,64 @@ impl ViewRenderer {
         );
 
         if let Some(question) = question {
-            let (title, msg, ok, destructive) = match question {
-                Question::Discard => (
-                    vexel_i18n::t("ux.confirm_unsaved_title"),
-                    vexel_i18n::t("ux.confirm_unsaved_msg"),
-                    vexel_i18n::t("ux.btn_discard"),
+            let (w, h, s) = (w as f32, h as f32, pal.s);
+            let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
+            let hovered = |answer| self.hovered_answer == Some(answer);
+            self.answer_rects = if question == Question::ReplaceChanged {
+                let (confirm, copy, cancel) = draw_choice_modal(
+                    canvas,
+                    text,
+                    w,
+                    h,
+                    s,
+                    theme,
+                    &vexel_i18n::t("view.changed_title"),
+                    &vexel_i18n::tf("view.changed_msg", &[("name", name)]),
+                    &vexel_i18n::t("view.btn_overwrite"),
+                    &vexel_i18n::t("view.btn_save_as_copy"),
+                    &cancel_lbl,
                     true,
-                ),
-                Question::CopyInstead => (
-                    vexel_i18n::t("view.many_images_title"),
-                    vexel_i18n::tf("view.many_images_msg", &[("name", name)]),
-                    vexel_i18n::t("view.btn_save_as_copy"),
-                    false,
-                ),
+                    hovered(Answer::Confirm),
+                    hovered(Answer::Copy),
+                    hovered(Answer::Cancel),
+                );
+                vec![
+                    (confirm, Answer::Confirm),
+                    (copy, Answer::Copy),
+                    (cancel, Answer::Cancel),
+                ]
+            } else {
+                let discard = question == Question::Discard;
+                let (title, msg, ok) = if discard {
+                    (
+                        vexel_i18n::t("ux.confirm_unsaved_title"),
+                        vexel_i18n::t("ux.confirm_unsaved_msg"),
+                        vexel_i18n::t("ux.btn_discard"),
+                    )
+                } else {
+                    (
+                        vexel_i18n::t("view.many_images_title"),
+                        vexel_i18n::tf("view.many_images_msg", &[("name", name)]),
+                        vexel_i18n::t("view.btn_save_as_copy"),
+                    )
+                };
+                let (confirm, cancel) = draw_confirm_modal(
+                    canvas,
+                    text,
+                    w,
+                    h,
+                    s,
+                    theme,
+                    &title,
+                    &msg,
+                    &ok,
+                    &cancel_lbl,
+                    discard,
+                    hovered(Answer::Confirm),
+                    hovered(Answer::Cancel),
+                );
+                vec![(confirm, Answer::Confirm), (cancel, Answer::Cancel)]
             };
-            let (confirm, cancel) = draw_confirm_modal(
-                canvas,
-                text,
-                w as f32,
-                h as f32,
-                pal.s,
-                theme,
-                &title,
-                &msg,
-                &ok,
-                &vexel_i18n::t("ux.btn_cancel"),
-                destructive,
-                self.hovered_answer == Some(Answer::Confirm),
-                self.hovered_answer == Some(Answer::Cancel),
-            );
-            self.answer_rects = vec![(confirm, Answer::Confirm), (cancel, Answer::Cancel)];
         }
 
         RenderDamage::Full
@@ -949,7 +983,7 @@ fn draw_info_card(
         ),
         (
             vexel_i18n::t("view.info_format_size"),
-            format!("{}  ·  {}", img.format_label, format_bytes(img.file_size)),
+            format!("{}  ·  {}", img.format_label, format_bytes(img.file.len)),
         ),
     ];
     for (k, v) in exif_tags.iter().take(6) {
@@ -1497,7 +1531,7 @@ fn draw_statusbar(
             img.width,
             img.height,
             img.format_label,
-            format_bytes(img.file_size),
+            format_bytes(img.file.len),
             zoom_pct
         )
     } else {

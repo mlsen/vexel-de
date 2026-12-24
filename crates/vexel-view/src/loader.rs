@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::SystemTime;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat};
 
@@ -16,12 +17,30 @@ pub struct SourceInfo {
     pub icc: Option<Vec<u8>>,
 }
 
+/// Tells whether another program has changed a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
-    pub file_size: u64,
+    /// The file these pixels (before any edit) were read from or written to.
+    pub file: FileStamp,
     pub format_label: String,
     pub source: Arc<SourceInfo>,
     pub rgba: Arc<Vec<u8>>,
@@ -30,7 +49,7 @@ pub struct DecodedImage {
 impl DecodedImage {
     pub fn from_dynamic(
         path: PathBuf,
-        file_size: u64,
+        file: FileStamp,
         format_label: String,
         source: SourceInfo,
         img: DynamicImage,
@@ -42,7 +61,7 @@ impl DecodedImage {
             path,
             width,
             height,
-            file_size,
+            file,
             format_label,
             source: Arc::new(source),
             rgba: Arc::new(rgba_img.into_raw()),
@@ -216,7 +235,11 @@ fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
-    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    // Taken before reading: a change during that time is noticed later.
+    let file = FileStamp::of(path).unwrap_or(FileStamp {
+        len: 0,
+        modified: None,
+    });
     let fmt_lbl = path
         .extension()
         .and_then(|e| e.to_str())
@@ -269,8 +292,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .find(|(k, _)| k == "Ausrichtung")
         .and_then(|(_, v)| v.parse::<u16>().ok())
         .unwrap_or(1);
-    let mut decoded =
-        DecodedImage::from_dynamic(path.to_path_buf(), file_size, fmt_lbl, source, img);
+    let mut decoded = DecodedImage::from_dynamic(path.to_path_buf(), file, fmt_lbl, source, img);
     // Orientation fix-up on the final RGBA buffer: flips (and 180° = both flips) run in place,
     // only 90° rotations need a second buffer.
     match orientation {
@@ -546,8 +568,13 @@ impl ImagePrefetcher {
         }
     }
 
+    /// The decoded image, unless the file has changed since.
     pub fn get_cached(&mut self, path: &Path) -> Option<Arc<DecodedImage>> {
         let img = self.cache.get(path)?.clone();
+        if FileStamp::of(path) != Some(img.file) {
+            self.invalidate(path);
+            return None;
+        }
         self.lru.retain(|p| p != path);
         self.lru.push_back(path.to_path_buf());
         Some(img)
@@ -628,7 +655,10 @@ pub fn test_image(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> Decoded
         path: PathBuf::from(path),
         width,
         height,
-        file_size: rgba.len() as u64,
+        file: FileStamp {
+            len: rgba.len() as u64,
+            modified: None,
+        },
         format_label: "PNG".into(),
         source: Arc::new(SourceInfo {
             format: ImageFormat::Png,
@@ -670,6 +700,19 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pf.drain_ready();
         assert!(pf.queue.0.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn file_changed_by_another_program_is_read_again() {
+        let dir = test_dir("changed");
+        let path = dir.join("a.png");
+        image::RgbaImage::new(3, 3).save(&path).unwrap();
+        let mut pf = ImagePrefetcher::spawn(4, || {});
+        pf.update_cached(Arc::new(decode_image_file(&path).unwrap()));
+        assert!(pf.get_cached(&path).is_some());
+        image::RgbaImage::new(40, 3).save(&path).unwrap();
+        assert!(pf.get_cached(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

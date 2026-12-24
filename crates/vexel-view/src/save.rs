@@ -3,7 +3,7 @@
 //! frames or pages) is either carried over or the original is left alone.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -13,11 +13,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use image::codecs::{bmp, gif, ico, jpeg, png, tiff, webp};
-use image::{AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageResult};
+use image::{
+    AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, ImageResult,
+};
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest};
 
-use crate::loader::DecodedImage;
+use crate::loader::{DecodedImage, FileStamp};
 
 /// Visually lossless; the image crate's own default (75) shows blocks after one save.
 const JPEG_QUALITY: u8 = 95;
@@ -29,6 +31,8 @@ pub enum SaveError {
     /// The file is an animation or has several pages; writing the one image on screen over
     /// it would delete the others.
     ManyImages,
+    /// Another program has changed the file since it was loaded.
+    Changed,
     Failed(String),
 }
 
@@ -52,8 +56,9 @@ impl From<image::ImageError> for SaveError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveJob {
-    /// Replace the file the image was loaded from.
-    Overwrite,
+    /// Replace the file the image was loaded from; with `force` also when another program
+    /// has changed it in the meantime.
+    Overwrite { force: bool },
     /// New file next to it.
     Copy { edited: bool },
     /// PNG at this path, handed to the clipboard.
@@ -62,7 +67,7 @@ pub enum SaveJob {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Saved {
-    Original { file_size: u64 },
+    Original(FileStamp),
     Copy(PathBuf),
     Clipboard,
 }
@@ -143,7 +148,7 @@ impl Saver {
 
 fn run(img: &DecodedImage, job: &SaveJob) -> Result<Saved, SaveError> {
     match job {
-        SaveJob::Overwrite => overwrite(img).map(|file_size| Saved::Original { file_size }),
+        SaveJob::Overwrite { force } => overwrite(img, *force).map(Saved::Original),
         SaveJob::Copy { edited } => save_copy(img, *edited).map(Saved::Copy),
         SaveJob::Clipboard(path) => {
             write_png(img, path)?;
@@ -175,12 +180,17 @@ fn offer_png(path: &Path) -> bool {
     send().is_ok()
 }
 
-/// Replaces the file `img` was loaded from. Returns the new file size.
-fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
+/// Replaces the file `img` was loaded from.
+fn overwrite(img: &DecodedImage, force: bool) -> Result<FileStamp, SaveError> {
     // Through a symlink, so the link stays one and the file it points to is changed.
     let dst = fs::canonicalize(&img.path).unwrap_or_else(|_| img.path.clone());
     let format = img.source.format;
-    if has_many_images(&dst, format).unwrap_or(false) {
+    // A file deleted meanwhile is simply written again.
+    let changed = || !force && FileStamp::of(&dst).is_some_and(|now| now != img.file);
+    if changed() {
+        return Err(SaveError::Changed);
+    }
+    if has_many_images(&dst).unwrap_or(false) {
         return Err(SaveError::ManyImages);
     }
     let tmp = TempFile::beside(&dst);
@@ -188,8 +198,12 @@ fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
     if let Ok(meta) = fs::metadata(&dst) {
         let _ = fs::set_permissions(&tmp.0, meta.permissions());
     }
+    // Encoding a large image takes long enough for another program to save.
+    if changed() {
+        return Err(SaveError::Changed);
+    }
     fs::rename(&tmp.0, &dst)?;
-    Ok(fs::metadata(&dst)?.len())
+    FileStamp::of(&dst).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
 }
 
 /// Saves `img` next to its original under a free name. Without edits the file itself is
@@ -382,8 +396,13 @@ fn uint(data: &[u8], off: usize, len: usize, le: bool) -> Option<usize> {
 
 /// Whether the file holds more than the one image the viewer shows: an animation, pages of
 /// a TIFF, or the sizes of an icon.
-fn has_many_images(path: &Path, format: ImageFormat) -> ImageResult<bool> {
-    let mut file = BufReader::new(File::open(path)?);
+fn has_many_images(path: &Path) -> ImageResult<bool> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let Some(format) = reader.format() else {
+        return Ok(false);
+    };
+    let mut file = reader.into_inner();
+    file.rewind()?;
     Ok(match format {
         ImageFormat::Gif => {
             gif::GifDecoder::new(file)?
@@ -435,7 +454,7 @@ fn tiff_has_many_pages(file: &mut (impl Read + Seek)) -> io::Result<bool> {
 mod tests {
     use super::*;
     use crate::loader::{decode_image_file, test_dir};
-    use image::{ImageDecoder, ImageReader};
+    use image::ImageDecoder;
 
     /// EXIF block with maker "VEXEL", orientation 6 and an embedded preview "PREVIEW!".
     fn exif() -> Vec<u8> {
@@ -490,8 +509,8 @@ mod tests {
         let mut img = decode_image_file(&path).unwrap();
         assert_eq!((img.width, img.height), (64, 96), "shown upright");
         img.rotate_90_cw();
-        let size = overwrite(&img).unwrap();
-        assert_eq!(size, fs::metadata(&path).unwrap().len());
+        let file = overwrite(&img, false).unwrap();
+        assert_eq!(Some(file), FileStamp::of(&path));
 
         let again = decode_image_file(&path).unwrap();
         let diff = mean_diff(&img, &again);
@@ -517,7 +536,7 @@ mod tests {
         let mut cmyk = icc();
         cmyk[16..20].copy_from_slice(b"CMYK");
         std::sync::Arc::make_mut(&mut img.source).icc = Some(cmyk);
-        overwrite(&img).unwrap();
+        overwrite(&img, false).unwrap();
         assert_eq!(decode_image_file(&path).unwrap().source.icc, None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -553,22 +572,46 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let mut img = decode_image_file(&path).unwrap();
         img.flip_horizontal();
-        assert_eq!(overwrite(&img), Err(SaveError::ManyImages));
+        assert_eq!(overwrite(&img, false), Err(SaveError::ManyImages));
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // The edited frame goes into a copy; without edits the copy is the whole animation.
         let edited = save_copy(&img, true).unwrap();
         assert_eq!(edited, dir.join("anim_edited.gif"));
-        assert!(!has_many_images(&edited, ImageFormat::Gif).unwrap());
+        assert!(!has_many_images(&edited).unwrap());
         let plain = save_copy(&img, false).unwrap();
         assert_eq!(plain, dir.join("anim_edited_2.gif"));
         assert_eq!(fs::read(&plain).unwrap(), before);
 
         let single = dir.join("still.gif");
         write_gif(&single, 1);
-        overwrite(&decode_image_file(&single).unwrap()).unwrap();
+        overwrite(&decode_image_file(&single).unwrap(), false).unwrap();
         // Nothing but the images is left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_by_another_program_is_not_overwritten() {
+        let dir = test_dir("save-changed");
+        let path = dir.join("a.png");
+        image::RgbaImage::new(6, 6).save(&path).unwrap();
+        let mut img = decode_image_file(&path).unwrap();
+        img.rotate_90_cw();
+        image::RgbaImage::new(90, 6).save(&path).unwrap();
+        let theirs = fs::read(&path).unwrap();
+        assert_eq!(overwrite(&img, false), Err(SaveError::Changed));
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+
+        // Once confirmed it is replaced, and the next save needs no question again.
+        img.file = overwrite(&img, true).unwrap();
+        assert_eq!(decode_image_file(&path).unwrap().width, 6);
+        overwrite(&img, false).unwrap();
+
+        // Deleted: nothing to lose, the image is written again.
+        fs::remove_file(&path).unwrap();
+        overwrite(&img, false).unwrap();
+        assert!(path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -604,7 +647,7 @@ mod tests {
             .encode_images(&[frame(), frame()])
             .unwrap();
         let img = decode_image_file(&path).unwrap();
-        assert_eq!(overwrite(&img), Err(SaveError::ManyImages));
+        assert_eq!(overwrite(&img, false), Err(SaveError::ManyImages));
         assert_eq!(save_copy(&img, true).unwrap(), dir.join("app_edited.png"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -623,7 +666,7 @@ mod tests {
 
         let mut img = decode_image_file(&link).unwrap();
         img.rotate_90_cw();
-        overwrite(&img).unwrap();
+        overwrite(&img, false).unwrap();
         let reader = ImageReader::open(&path)
             .unwrap()
             .with_guessed_format()
@@ -648,12 +691,12 @@ mod tests {
 
         let (woken_tx, woken) = mpsc::channel();
         let mut saver = Saver::new(move || woken_tx.send(()).unwrap());
-        assert!(saver.start(Arc::clone(&img), SaveJob::Overwrite));
-        assert_eq!(saver.running(), Some(&SaveJob::Overwrite));
-        assert!(!saver.start(Arc::clone(&img), SaveJob::Overwrite));
+        assert!(saver.start(Arc::clone(&img), SaveJob::Overwrite { force: false }));
+        assert_eq!(saver.running(), Some(&SaveJob::Overwrite { force: false }));
+        assert!(!saver.start(Arc::clone(&img), SaveJob::Overwrite { force: false }));
         woken.recv_timeout(Duration::from_secs(20)).unwrap();
         let done = saver.poll().unwrap();
-        assert!(matches!(done.result, Ok(Saved::Original { file_size }) if file_size > 0));
+        assert!(matches!(done.result, Ok(Saved::Original(_))));
         assert!(saver.running().is_none());
 
         assert!(saver.start(img, SaveJob::Copy { edited: true }));

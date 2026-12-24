@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::loader::DecodedImage;
+use crate::loader::{DecodedImage, FileStamp};
 
 const MAX_UNDO_STEPS: usize = 16;
 const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
@@ -63,18 +63,18 @@ impl EditSession {
             return false;
         };
         if let Some(cur) = &self.current {
-            // The size describes the file, which undo does not change.
-            Arc::make_mut(&mut prev).file_size = cur.file_size;
+            // Undo does not change the file.
+            Arc::make_mut(&mut prev).file = cur.file;
         }
         self.current = Some(prev);
         true
     }
 
     /// The file now holds the pixels of `written`, which may be older than the current ones.
-    pub fn mark_saved(&mut self, written: &DecodedImage, file_size: u64) {
+    pub fn mark_saved(&mut self, written: &DecodedImage, file: FileStamp) {
         self.saved = Some(Arc::clone(&written.rgba));
         if let Some(img) = &mut self.current {
-            Arc::make_mut(img).file_size = file_size;
+            Arc::make_mut(img).file = file;
         }
     }
 }
@@ -104,13 +104,14 @@ mod tests {
         rotate(&mut s);
         assert!(s.modified());
         let written = s.current.clone().unwrap();
-        s.mark_saved(&written, 77);
+        let file = image(400).file;
+        s.mark_saved(&written, file);
         assert!(!s.modified());
 
         // Back to the picture before the rotation; the file still has the rotated one.
         assert!(s.undo());
         assert!(s.modified());
-        assert_eq!(s.current.as_ref().unwrap().file_size, 77);
+        assert_eq!(s.current.as_ref().unwrap().file, file);
         assert_eq!(s.current.as_ref().unwrap().width, 2);
         assert!(!s.undo());
 
@@ -149,7 +150,7 @@ mod tests {
         rotate(&mut s);
         let written = s.current.clone().unwrap();
         rotate(&mut s);
-        s.mark_saved(&written, 77);
+        s.mark_saved(&written, written.file);
         assert!(s.modified());
         assert!(s.undo());
         assert!(!s.modified());

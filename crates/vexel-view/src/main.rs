@@ -78,6 +78,8 @@ enum Dialog {
     Discard(PendingAction),
     /// The original cannot be overwritten, see [`SaveError::ManyImages`].
     CopyInstead,
+    /// Another program has changed the file, see [`SaveError::Changed`].
+    ReplaceChanged,
 }
 
 impl Dialog {
@@ -85,6 +87,7 @@ impl Dialog {
         match self {
             Dialog::Discard(_) => Question::Discard,
             Dialog::CopyInstead => Question::CopyInstead,
+            Dialog::ReplaceChanged => Question::ReplaceChanged,
         }
     }
 }
@@ -365,7 +368,7 @@ impl ViewApp {
     }
 
     fn overwriting(&self) -> bool {
-        self.saver.running() == Some(&SaveJob::Overwrite)
+        matches!(self.saver.running(), Some(SaveJob::Overwrite { .. }))
     }
 
     fn request(&mut self, action: PendingAction) {
@@ -409,6 +412,8 @@ impl ViewApp {
         match dialog {
             Dialog::Discard(action) => self.perform(action),
             Dialog::CopyInstead => self.save_copy(),
+            Dialog::ReplaceChanged if answer == Answer::Copy => self.save_copy(),
+            Dialog::ReplaceChanged => self.start_save(SaveJob::Overwrite { force: true }),
         }
     }
 
@@ -801,7 +806,7 @@ impl ViewApp {
             self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
             return;
         }
-        self.start_save(SaveJob::Overwrite);
+        self.start_save(SaveJob::Overwrite { force: false });
     }
 
     fn save_copy(&mut self) {
@@ -826,10 +831,10 @@ impl ViewApp {
         };
         let next = self.after_save.take();
         match result {
-            Ok(Saved::Original { file_size }) => {
-                self.session.mark_saved(&img, file_size);
+            Ok(Saved::Original(file)) => {
+                self.session.mark_saved(&img, file);
                 self.bump_img_gen();
-                Arc::make_mut(&mut img).file_size = file_size;
+                Arc::make_mut(&mut img).file = file;
                 self.set_status(vexel_i18n::tf(
                     "view.status_saved",
                     &[("name", &file_name(&img.path))],
@@ -850,6 +855,7 @@ impl ViewApp {
                 }
             }
             Ok(Saved::Clipboard) => self.set_status(vexel_i18n::t("ux.copied_toast")),
+            Err(SaveError::Changed) => return self.ask(Dialog::ReplaceChanged),
             Err(SaveError::ManyImages) => return self.ask(Dialog::CopyInstead),
             Err(SaveError::Failed(msg)) => return self.set_status(msg),
         }
@@ -1280,6 +1286,12 @@ impl KeyboardHandler for ViewApp {
         if self.dialog.is_some() {
             match event.keysym {
                 Keysym::Escape => self.answer_dialog(Answer::Cancel),
+                // Enter never replaces what another program has written.
+                Keysym::Return | Keysym::KP_Enter
+                    if self.dialog == Some(Dialog::ReplaceChanged) =>
+                {
+                    self.answer_dialog(Answer::Copy)
+                }
                 Keysym::Return | Keysym::KP_Enter => self.answer_dialog(Answer::Confirm),
                 _ => {}
             }
