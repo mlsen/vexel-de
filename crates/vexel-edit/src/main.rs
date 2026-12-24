@@ -989,6 +989,7 @@ impl EditApp {
                     if !self.buf_mut().delete_selection() {
                         self.buf_mut().delete_char_under_cursor();
                     }
+                    self.sync_visible();
                     self.dirty = true;
                     return true;
                 }
