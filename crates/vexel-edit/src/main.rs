@@ -38,7 +38,7 @@ use vexel_protocol::{
     app_config_display_path, EditAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
+    query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, ScrollbarHit, SettingRow,
     SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
@@ -672,10 +672,9 @@ impl EditApp {
                     return true;
                 }
                 _ => {
-                    let key = keysym_to_input_key(sym, utf8);
                     match self
                         .proj_search_input
-                        .handle_key(key, utf8, ctrl, shift, alt)
+                        .handle_keysym(sym.raw(), utf8, ctrl, shift, alt)
                     {
                         TextInputEvent::Changed => {
                             self.proj_search_debounce =
@@ -862,7 +861,7 @@ impl EditApp {
                     self.dirty = true;
                     return true;
                 }
-                Keysym::v | Keysym::V if mode == VimMode::Insert || self.cua_mode => {
+                Keysym::v | Keysym::V if pastes_into_text(mode, self.cua_mode) => {
                     if let Some(clip) = read_wayland_clipboard() {
                         self.buf_mut().paste_text(&clip);
                         self.sync_visible();
@@ -882,8 +881,10 @@ impl EditApp {
 
         // Command & Search bar input (powered by TextInput)
         if matches!(mode, VimMode::Command | VimMode::Search) {
-            let key = keysym_to_input_key(sym, utf8);
-            match self.cmd_input.handle_key(key, utf8, ctrl, shift, alt) {
+            match self
+                .cmd_input
+                .handle_keysym(sym.raw(), utf8, ctrl, shift, alt)
+            {
                 TextInputEvent::Cancelled => {
                     self.cmd_input.clear();
                     self.buf_mut().mode = if self.cua_mode {
@@ -1499,33 +1500,6 @@ impl EditApp {
     }
 }
 
-fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
-    match sym {
-        Keysym::Left => InputKey::Left,
-        Keysym::Right => InputKey::Right,
-        Keysym::Home => InputKey::Home,
-        Keysym::End => InputKey::End,
-        Keysym::BackSpace => InputKey::BackSpace,
-        Keysym::Delete => InputKey::Delete,
-        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
-        Keysym::Escape => InputKey::Escape,
-        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
-        _ => {
-            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
-                if !ch.is_control() {
-                    return InputKey::Char(ch);
-                }
-            }
-            let raw = sym.raw();
-            if (0x20..=0x7e).contains(&raw) {
-                InputKey::Char(raw as u8 as char)
-            } else {
-                InputKey::Other
-            }
-        }
-    }
-}
-
 fn query_wm_theme() -> Option<Theme> {
     let sock = default_socket_path();
     let mut stream = UnixStream::connect(sock).ok()?;
@@ -2097,6 +2071,15 @@ fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
     active.min(left.saturating_sub(1))
 }
 
+/// Whether Ctrl+V goes into the text: not while the command or search bar has the keyboard.
+fn pastes_into_text(mode: VimMode, cua: bool) -> bool {
+    match mode {
+        VimMode::Insert => true,
+        VimMode::Command | VimMode::Search => false,
+        _ => cua,
+    }
+}
+
 /// Expand a leading `~` / `~/` in an ex-command path to `$HOME`, as a shell
 /// would; without it `:w ~/x` created a directory literally named `~`.
 fn expand_path(arg: &str) -> PathBuf {
@@ -2373,7 +2356,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_close, expand_path};
+    use super::{active_after_close, expand_path, pastes_into_text, VimMode};
     use std::path::PathBuf;
 
     #[test]
@@ -2384,6 +2367,17 @@ mod tests {
         assert_eq!(active_after_close(1, 1, 2), 1, "itself: the next one");
         assert_eq!(active_after_close(2, 2, 2), 1, "the last one");
         assert_eq!(active_after_close(2, 0, 2), 1);
+    }
+
+    #[test]
+    fn the_search_bar_gets_its_own_paste() {
+        for bar in [VimMode::Search, VimMode::Command] {
+            assert!(!pastes_into_text(bar, true));
+            assert!(!pastes_into_text(bar, false));
+        }
+        assert!(pastes_into_text(VimMode::Insert, false));
+        assert!(pastes_into_text(VimMode::Visual, true));
+        assert!(!pastes_into_text(VimMode::Normal, false));
     }
 
     #[test]
