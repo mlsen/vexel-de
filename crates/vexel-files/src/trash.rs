@@ -90,6 +90,10 @@ const LOCAL_FS: [&str; 11] = [
 /// sshfs, unknown FUSE programs) could block every look into the trash when the other
 /// side does not answer.
 fn mount_points() -> Vec<PathBuf> {
+    if cfg!(test) {
+        // A test empties the trash: that must never be the real one of a drive.
+        return Vec::new();
+    }
     fs::read_to_string("/proc/mounts")
         .map(|m| parse_mounts(&m))
         .unwrap_or_default()
@@ -680,6 +684,7 @@ broken
         fs::create_dir_all(base.join("data/sub")).unwrap();
         // Run against a private XDG_DATA_HOME (tests in this module only).
         std::env::set_var("XDG_DATA_HOME", base.join("share"));
+        assert_eq!(all_trash_dirs(), [home_trash()]);
         let mut ctx = crate::fileops::test_task_ctx(std::sync::mpsc::channel().0);
         let mut mv = |a: &Path, b: &Path| crate::fileops::move_item(a, b, &mut ctx);
         let mut trash = |p: &Path| super::trash(p, &mut mv);
