@@ -1,3 +1,4 @@
+mod arrange;
 mod backend;
 mod bt_agent;
 mod bt_pair;
@@ -990,32 +991,34 @@ impl SettingsApp {
                         let _ = ipc_reset_output_positions();
                         self.save_and_apply();
                         self.refresh_wm_state();
-                    } else if let Some(anchor) = self
-                        .outputs
-                        .iter()
-                        .enumerate()
-                        .find(|(i, _)| *i != self.selected_output)
-                        .map(|(_, o)| o.clone())
+                    } else if let Some(pos) =
+                        arrange::beside_all_others(&self.outputs, self.selected_output, (dx, dy))
                     {
-                        let (nx, ny) = match (dx, dy) {
-                            (-1, 0) => (anchor.x - out.logical_width, anchor.y),
-                            (1, 0) => (anchor.x + anchor.logical_width, anchor.y),
-                            (0, -1) => (anchor.x, anchor.y - out.logical_height),
-                            _ => (anchor.x, anchor.y + anchor.logical_height),
-                        };
-                        let ocfg = self.config.outputs.entry(out.name.clone()).or_default();
-                        ocfg.x = Some(nx);
-                        ocfg.y = Some(ny);
-                        let _ = ipc_set_output_config(
-                            &out.name,
-                            Some(nx),
-                            Some(ny),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        );
+                        // Monitors without a position line up after the others, so moving one
+                        // alone would take them along: all of them get theirs. The moved one
+                        // comes last, when the others stay put.
+                        let mut places: Vec<_> = self
+                            .outputs
+                            .iter()
+                            .filter(|o| o.name != out.name)
+                            .map(|o| (o.name.clone(), (o.x, o.y)))
+                            .collect();
+                        places.push((out.name, pos));
+                        for (name, (x, y)) in places {
+                            let _ = ipc_set_output_config(
+                                &name,
+                                Some(x),
+                                Some(y),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                            let ocfg = self.config.outputs.entry(name).or_default();
+                            ocfg.x = Some(x);
+                            ocfg.y = Some(y);
+                        }
                         self.save_and_apply();
                         self.refresh_wm_state();
                     }
