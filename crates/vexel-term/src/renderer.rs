@@ -38,6 +38,69 @@ pub enum TabBarHit {
     CloseTab(usize),
     NewTab,
     Settings,
+    /// The arrows beside the tabs when there are more than fit.
+    ScrollLeft,
+    ScrollRight,
+}
+
+/// Which tabs the tab bar shows, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabStrip {
+    /// First tab shown and how many are.
+    first: usize,
+    shown: usize,
+    /// Left edge of the first tab, and the width of each.
+    x: i32,
+    tab_w: i32,
+    /// Not all tabs fit: there is room for an arrow on both sides.
+    overflow: bool,
+}
+
+/// Sizes the tab strip is laid out with, in pixels.
+#[derive(Debug, Clone, Copy)]
+struct TabStripMetrics {
+    left: i32,
+    right: i32,
+    gap: i32,
+    arrow_w: i32,
+    min_tab_w: i32,
+    max_tab_w: i32,
+}
+
+impl TabStrip {
+    /// Fits `count` tabs between `left` and `right`, from tab `first` on if there are too
+    /// many. `reveal` is a tab that has to be among those shown.
+    fn new(count: usize, first: usize, reveal: Option<usize>, m: TabStripMetrics) -> Self {
+        let fitting = |room: i32| ((room + m.gap) / (m.min_tab_w + m.gap)).max(1) as usize;
+        let tab_w = |room: i32, n: usize| {
+            let n = n.max(1) as i32;
+            ((room - m.gap * (n - 1)) / n).clamp(1, m.max_tab_w)
+        };
+        let room = (m.right - m.left).max(1);
+        if count <= fitting(room) {
+            return Self {
+                first: 0,
+                shown: count,
+                x: m.left,
+                tab_w: tab_w(room, count),
+                overflow: false,
+            };
+        }
+        let arrow = m.arrow_w + m.gap;
+        let room = (room - 2 * arrow).max(1);
+        let shown = fitting(room);
+        let mut first = first;
+        if let Some(tab) = reveal {
+            first = first.clamp((tab + 1).saturating_sub(shown), tab);
+        }
+        Self {
+            first: first.min(count.saturating_sub(shown)),
+            shown,
+            x: m.left + arrow,
+            tab_w: tab_w(room, shown),
+            overflow: true,
+        }
+    }
 }
 
 pub struct GlyphAtlas {
@@ -141,6 +204,14 @@ pub struct TermRenderer {
     pub atlas: GlyphAtlas,
     pub tab_hits: Vec<(Rect, TabBarHit)>,
     pub hovered_tab: Option<TabBarHit>,
+    /// The tabs shown in the last frame.
+    strip: Option<TabStrip>,
+    /// First tab to show if not all fit.
+    tab_first: usize,
+    /// The user looks at other tabs than the active one, until another one becomes active.
+    tabs_scrolled: bool,
+    /// Active tab and number of tabs in the last frame.
+    tabs_seen: (usize, usize),
     pub hovered_divider: Option<SplitId>,
     pub hovered_scrollbar: Option<PaneId>,
     pub hovered_menu: Option<TermMenuAction>,
@@ -165,6 +236,10 @@ impl TermRenderer {
             atlas: GlyphAtlas::new(),
             tab_hits: Vec::new(),
             hovered_tab: None,
+            strip: None,
+            tab_first: 0,
+            tabs_scrolled: false,
+            tabs_seen: (0, 0),
             hovered_divider: None,
             hovered_scrollbar: None,
             hovered_menu: None,
@@ -321,6 +396,35 @@ impl TermRenderer {
         None
     }
 
+    /// Is this on the tab bar, and are there more tabs than fit into it?
+    pub fn over_scrollable_tabs(&self, logical_y: f64) -> bool {
+        let tab_h = TABBAR_HEIGHT_LOGICAL as f32 * vexel_ui::ui_layout_scale(self.render_scale);
+        logical_y * (self.render_scale as f64) < tab_h as f64
+            && self.strip.is_some_and(|strip| strip.overflow)
+    }
+
+    /// Shows tabs further right (or left, if negative) in the tab bar. Returns whether that
+    /// changed anything.
+    pub fn scroll_tabs(&mut self, by: isize) -> bool {
+        let Some(strip) = self.strip.filter(|strip| strip.overflow) else {
+            return false;
+        };
+        let last = self.tabs_seen.1.saturating_sub(strip.shown);
+        let first = strip.first.saturating_add_signed(by).min(last);
+        if first == strip.first {
+            return false;
+        }
+        self.tab_first = first;
+        self.tabs_scrolled = true;
+        true
+    }
+
+    /// One click on an arrow: the next tabs, with one of the previous ones still in sight.
+    pub fn tab_page(&self) -> isize {
+        self.strip
+            .map_or(1, |strip| strip.shown.saturating_sub(1).max(1) as isize)
+    }
+
     pub fn hit_test_scrollbar(
         &self,
         logical_x: f64,
@@ -473,7 +577,12 @@ impl TermRenderer {
                 .collect(),
             overlay,
         };
+        if self.tabs_seen != (active_tab, tab_titles.len()) {
+            self.tabs_seen = (active_tab, tab_titles.len());
+            self.tabs_scrolled = false;
+        }
         let tabbar_key = TabbarKey {
+            first: self.tabs_scrolled.then_some(self.tab_first),
             titles: tab_titles.to_vec(),
             active_tab,
             hovered_tab: self.hovered_tab,
@@ -1012,32 +1121,47 @@ impl TermRenderer {
         let meta_w =
             (text.measure_width(&meta_txt, meta_style).ceil() as i32 + (12.0 * s) as i32).max(90);
         let meta_x = gear_rect.x - meta_w - (6.0 * s).round() as i32;
-        if w > meta_w + gear_w + (150.0 * s) as i32 {
+        let show_meta = w > meta_w + gear_w + (150.0 * s) as i32;
+        if show_meta {
             text.draw_text(canvas, &meta_txt, meta_x, 0, meta_w, tab_h, meta_style);
         }
 
         // Tabs + "+" New Tab button
-        let mut tx = (6.0 * s).round() as i32;
         let tab_y = (3.0 * s).round() as i32;
         let item_h = (tab_h - (6.0 * s).round() as i32).max(16);
         let tab_gap = (4.0 * s).round() as i32;
         let plus_w = (26.0 * s).round() as i32;
-        let max_tabs_right = (meta_x - plus_w - (12.0 * s).round() as i32).max(tx + 80);
-        let avail_tabs_w = (max_tabs_right - tx).max(60);
-        let tab_count = tab_titles.len().max(1);
-        let tab_w = ((avail_tabs_w - tab_gap * (tab_count as i32 - 1)) / tab_count as i32)
-            .clamp((96.0 * s).round() as i32, (200.0 * s).round() as i32);
+        let arrow_w = (18.0 * s).round() as i32;
+        let left = (6.0 * s).round() as i32;
+        let tabs_end = if show_meta { meta_x } else { gear_rect.x };
+        let strip = TabStrip::new(
+            tab_titles.len(),
+            self.tab_first,
+            (!self.tabs_scrolled).then_some(active_tab),
+            TabStripMetrics {
+                left,
+                right: tabs_end - plus_w - (12.0 * s).round() as i32,
+                gap: tab_gap,
+                arrow_w,
+                min_tab_w: (96.0 * s).round() as i32,
+                max_tab_w: (200.0 * s).round() as i32,
+            },
+        );
+        self.tab_first = strip.first;
+        self.strip = Some(strip);
         let tab_r = (4.0 * s).clamp(3.0, 8.0);
 
-        for (idx, title) in tab_titles.iter().enumerate() {
-            if tx + (70.0 * s) as i32 > max_tabs_right {
-                break;
-            }
-            let w_clamped = tab_w.min(max_tabs_right - tx);
+        let mut tx = strip.x;
+        for (idx, title) in tab_titles
+            .iter()
+            .enumerate()
+            .skip(strip.first)
+            .take(strip.shown)
+        {
             let rect = Rect {
                 x: tx,
                 y: tab_y,
-                w: w_clamped,
+                w: strip.tab_w,
                 h: item_h,
             };
             let is_active = idx == active_tab;
@@ -1143,7 +1267,56 @@ impl TermRenderer {
             // Push close hit BEFORE select hit so clicking '×' wins!
             self.tab_hits.push((close_rect, TabBarHit::CloseTab(idx)));
             self.tab_hits.push((rect, TabBarHit::SelectTab(idx)));
-            tx += w_clamped + tab_gap;
+            tx += strip.tab_w + tab_gap;
+        }
+
+        if strip.overflow {
+            let more_right = strip.first + strip.shown < tab_titles.len();
+            for (x, label, hit, enabled) in [
+                (left, "‹", TabBarHit::ScrollLeft, strip.first > 0),
+                (tx, "›", TabBarHit::ScrollRight, more_right),
+            ] {
+                let rect = Rect {
+                    x,
+                    y: tab_y,
+                    w: arrow_w,
+                    h: item_h,
+                };
+                if enabled && self.hovered_tab == Some(hit) {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        tab_r,
+                        palette.tab_hover_bg,
+                    );
+                }
+                text.draw_text(
+                    canvas,
+                    label,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: tab_sz * 1.15,
+                        bold: true,
+                        color: if enabled {
+                            palette.fg
+                        } else {
+                            palette.text_sec.with_alpha(90)
+                        },
+                        align: TextAlign::Center,
+                    },
+                );
+                if enabled {
+                    self.tab_hits.push((rect, hit));
+                }
+            }
+            tx += arrow_w + tab_gap;
         }
 
         // "+" New Tab Button
@@ -1502,6 +1675,8 @@ impl PaneStateKey {
 /// Everything the tab bar shows; a change repaints just the tab bar.
 #[derive(Clone, PartialEq)]
 struct TabbarKey {
+    /// First tab shown, if the user scrolled there.
+    first: Option<usize>,
     titles: Vec<String>,
     active_tab: usize,
     hovered_tab: Option<TabBarHit>,
@@ -2123,6 +2298,7 @@ mod tests {
         scale: f32,
         font_pt: f32,
         titles: Vec<String>,
+        active_tab: usize,
         focused: bool,
     }
 
@@ -2145,6 +2321,7 @@ mod tests {
                 scale,
                 font_pt,
                 titles: vec!["shell".to_string()],
+                active_tab: 0,
                 focused: true,
             }
         }
@@ -2179,7 +2356,7 @@ mod tests {
                 &self.cfg,
                 &self.palette,
                 &self.titles,
-                0,
+                self.active_tab,
                 tree,
                 grids,
                 active,
@@ -2274,6 +2451,88 @@ mod tests {
             FrameDamage::Full => usize::MAX,
             FrameDamage::Rects(r) => r.len(),
         }
+    }
+
+    /// Tabs that can be clicked, in order; checks that nothing in the tab bar overlaps.
+    fn shown_tabs(r: &TermRenderer, w: u32) -> Vec<usize> {
+        let mut tabs = Vec::new();
+        let mut parts: Vec<Rect> = Vec::new();
+        for &(rect, hit) in &r.tab_hits {
+            assert!(
+                rect.x >= 0 && rect.x + rect.w <= w as i32,
+                "{hit:?}: {rect:?}"
+            );
+            match hit {
+                TabBarHit::CloseTab(_) => continue, // inside its tab
+                TabBarHit::SelectTab(i) => tabs.push(i),
+                _ => {}
+            }
+            for o in &parts {
+                let apart = rect.x + rect.w <= o.x || o.x + o.w <= rect.x;
+                assert!(apart, "{hit:?} {rect:?} overlaps {o:?}");
+            }
+            parts.push(rect);
+        }
+        tabs
+    }
+
+    #[test]
+    fn the_active_tab_is_always_in_the_tab_bar() {
+        for (scale, w) in [(1.0, 960), (1.0, 360), (1.0, 320), (2.0, 1200), (1.5, 800)] {
+            let mut scene = Scene::new(scale, 1.0);
+            let tree = SplitNode::leaf(1);
+            let grid = scene.grid_for(&tree, 1);
+            let mut canvas = Canvas::new(w, H).unwrap();
+            let mut r = TermRenderer::new();
+            scene.titles = (0..12).map(|i| format!("Shell {i}")).collect();
+            for active in [0, 11, 5, 6, 0, 3] {
+                scene.active_tab = active;
+                scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+                let tabs = shown_tabs(&r, w);
+                assert!(tabs.contains(&active), "{active} not in {tabs:?} at {w}");
+                assert!(r.tab_hits.iter().any(|(_, h)| *h == TabBarHit::NewTab));
+            }
+        }
+    }
+
+    #[test]
+    fn all_tabs_can_be_reached_with_the_mouse() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let grid = scene.grid_for(&tree, 1);
+        let mut canvas = Canvas::new(960, H).unwrap();
+        let mut r = TermRenderer::new();
+        scene.titles = (0..12).map(|i| format!("Shell {i}")).collect();
+        scene.active_tab = 11;
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert!(r.over_scrollable_tabs(5.0) && !r.over_scrollable_tabs(200.0));
+        let has = |r: &TermRenderer, hit| r.tab_hits.iter().any(|(_, h)| *h == hit);
+        assert!(has(&r, TabBarHit::ScrollLeft) && !has(&r, TabBarHit::ScrollRight));
+
+        let mut seen: Vec<usize> = shown_tabs(&r, 960);
+        while has(&r, TabBarHit::ScrollLeft) {
+            assert!(r.scroll_tabs(-r.tab_page()));
+            let damage = scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+            assert!(!damage.is_empty());
+            seen.extend(shown_tabs(&r, 960));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, (0..12).collect::<Vec<_>>());
+        assert!(!r.scroll_tabs(-1), "at the start already");
+        // It stays there until another tab becomes active.
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(shown_tabs(&r, 960)[0], 0);
+        scene.active_tab = 10;
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert!(shown_tabs(&r, 960).contains(&10));
+
+        // With few tabs there is nothing to scroll.
+        scene.titles.truncate(3);
+        scene.active_tab = 0;
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(shown_tabs(&r, 960), [0, 1, 2]);
+        assert!(!r.over_scrollable_tabs(5.0) && !r.scroll_tabs(1));
     }
 
     #[test]

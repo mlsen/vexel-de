@@ -51,8 +51,9 @@ use vexel_protocol::{
     PaneFocusKeys, PaneResizeKeys, TermAppConfig, TerminalConfig, Theme, VexelConfig,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, ScrollbarHit, SettingRow,
-    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
+    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
+    TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -388,6 +389,8 @@ struct TermApp {
     pointer_pos: (f64, f64),
     /// Touchpad scroll distance not yet turned into whole lines (logical pixels).
     scroll_accum: f64,
+    /// The same for the tab bar.
+    tab_scroll: ScrollAccumulator,
     /// Pane whose program was sent a left-button press and is still owed the release.
     mouse_report_down: Option<PaneId>,
     /// Last cell reported to a program tracking the pointer (one report per cell).
@@ -2584,6 +2587,12 @@ impl PointerHandler for TermApp {
                                 self.settings_modal.toggle();
                                 self.dirty = true;
                             }
+                            TabBarHit::ScrollLeft => {
+                                self.dirty |= self.renderer.scroll_tabs(-self.renderer.tab_page());
+                            }
+                            TabBarHit::ScrollRight => {
+                                self.dirty |= self.renderer.scroll_tabs(self.renderer.tab_page());
+                            }
                         }
                         continue;
                     }
@@ -2863,7 +2872,7 @@ impl PointerHandler for TermApp {
                             TabBarHit::SelectTab(i) | TabBarHit::CloseTab(i) => {
                                 self.request_close_tab(i);
                             }
-                            TabBarHit::NewTab | TabBarHit::Settings => {}
+                            _ => {}
                         }
                         continue;
                     }
@@ -2879,7 +2888,12 @@ impl PointerHandler for TermApp {
                     }
                     self.paste_clipboard(conn);
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    source,
+                    ..
+                } => {
                     if self.settings_modal.open {
                         let px_delta = if vertical.discrete != 0 {
                             (vertical.discrete as f32) * 36.0 * self.renderer.render_scale
@@ -2889,6 +2903,21 @@ impl PointerHandler for TermApp {
                         if self.settings_modal.scroll_by(px_delta) {
                             self.dirty = true;
                         }
+                        continue;
+                    }
+                    if self.renderer.over_scrollable_tabs(self.pointer_pos.1) {
+                        let along = if vertical.absolute != 0.0 || vertical.discrete != 0 {
+                            vertical
+                        } else {
+                            horizontal
+                        };
+                        let by = self.tab_scroll.steps(AxisInput::new(
+                            along.absolute,
+                            along.discrete,
+                            along.stop,
+                            source,
+                        ));
+                        self.dirty |= self.renderer.scroll_tabs(by as isize);
                         continue;
                     }
                     let delta = if vertical.discrete != 0 {
@@ -3448,6 +3477,7 @@ fn main() {
         key_repeater: KeyRepeater::desktop_default(),
         pointer_pos: (0.0, 0.0),
         scroll_accum: 0.0,
+        tab_scroll: ScrollAccumulator::default(),
         mouse_report_down: None,
         mouse_report_cell: None,
         selecting: false,
