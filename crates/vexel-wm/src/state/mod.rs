@@ -1334,6 +1334,18 @@ impl VexelState {
         Some(key)
     }
 
+    /// Monitors that do not have the scale the effective config says, with that scale.
+    pub(crate) fn differing_output_scales(&self) -> Vec<(String, f32)> {
+        self.outputs
+            .iter()
+            .filter_map(|o| {
+                let want = self.config.output_scales.get(&o.name())?.clamp(0.5, 3.0);
+                let cur = o.current_scale().fractional_scale() as f32;
+                ((want - cur).abs() > 1e-3).then(|| (o.name(), want))
+            })
+            .collect()
+    }
+
     /// Hotplug: apply the matching monitor profile (scales, positions, transforms,
     /// primary, modes). Returns `true` if a profile matched and the layout was applied.
     pub fn apply_matching_output_profile(&mut self) -> bool {
@@ -1343,16 +1355,7 @@ impl VexelState {
             return false;
         };
         info!(profile = %key, "restoring matching monitor profile");
-        let scales: Vec<(String, f32)> = self
-            .outputs
-            .iter()
-            .filter_map(|o| {
-                let want = *self.config.output_scales.get(&o.name())?;
-                let cur = o.current_scale().fractional_scale() as f32;
-                ((want - cur).abs() > 1e-3).then(|| (o.name(), want))
-            })
-            .collect();
-        for (name, scale) in scales {
+        for (name, scale) in self.differing_output_scales() {
             self.apply_single_output_scale(&name, scale);
         }
         self.relayout_outputs();

@@ -136,15 +136,13 @@ impl VexelState {
     }
 
     /// Lines the connected monitors up side by side again, whatever placed them before.
+    /// [`Self::remember_output_layout`] takes that over into the learned profile.
     pub fn reset_output_positions(&mut self) {
-        let (full_key, conn_key) = self.active_output_profile_keys();
-        let mut learned = self.learned_profiles.profile_mut(&full_key, &conn_key);
         for out in &self.outputs {
             let name = out.name();
             for entry in [
                 self.explicit_outputs.get_mut(&name),
                 self.config.outputs.get_mut(&name),
-                learned.as_mut().and_then(|p| p.get_mut(&name)),
             ]
             .into_iter()
             .flatten()
@@ -159,6 +157,37 @@ impl VexelState {
             self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
         self.notify_shell("theme_changed");
         self.mark_dirty();
+    }
+
+    /// `vexel.kdl` was edited (see [`Self::follow_edited_output_config`]) and the new
+    /// arrangement is in effect: remember it. What was forgotten is already gone from the
+    /// learned profile, so this always has something to write.
+    pub(super) fn relearn_output_layout(&mut self) {
+        self.learn_output_layout();
+        self.schedule_learned_profiles_save();
+    }
+
+    /// Everything that depends on where the monitors are, after [`Self::relayout_outputs`]
+    /// moved or turned them: windows and pointer stay reachable.
+    pub(super) fn follow_moved_outputs(&mut self) {
+        self.title_cache.clear();
+        self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
+        self.alt_tab_cache = None;
+        self.clamp_windows_to_outputs();
+        self.pointer_location =
+            self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
+    }
+
+    /// Name and place of every connected monitor, sorted by name.
+    pub(super) fn output_places(&self) -> Vec<(String, Rect)> {
+        let mut places: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|o| (o.name(), self.output_geometry_or_default(Some(o))))
+            .collect();
+        places.sort_by(|a, b| a.0.cmp(&b.0));
+        places
     }
 
     /// `vexel.kdl` was read again: what the user edited in it since the last time counts
@@ -197,7 +226,14 @@ impl VexelState {
     /// state file (never `vexel.kdl`) is written once things are quiet for two seconds, so
     /// key repeat or slider drags write it only once.
     pub fn remember_output_layout(&mut self) {
-        if !self.learn_output_layout() || self.learned_profiles_path.is_none() {
+        if self.learn_output_layout() {
+            self.schedule_learned_profiles_save();
+        }
+    }
+
+    /// The learned profile was changed: write it to the state file soon.
+    fn schedule_learned_profiles_save(&mut self) {
+        if self.learned_profiles_path.is_none() {
             return;
         }
         if let Some(token) = self.profile_snapshot_timer.take() {
@@ -532,6 +568,63 @@ mod tests {
         let (key, _) = s.state.active_output_profile_keys();
         assert_eq!(saved.profiles[&key]["TEST-1"].scale, Some(1.6));
         assert_eq!(saved.profiles[&key]["TEST-1"].x, None, "never arranged");
+    }
+
+    #[test]
+    fn what_was_forgotten_stays_forgotten_after_the_next_start() {
+        let saved = |s: &Session| {
+            let path = s.dir.join("output-profiles.json");
+            let all = vexel_protocol::output_profiles::LearnedOutputProfiles::load(&path);
+            let (key, _) = s.state.active_output_profile_keys();
+            all.profiles[&key]["TEST-2"].clone()
+        };
+        let place = |s: &mut Session| {
+            s.configure("TEST-2", |c| (c.x, c.y) = (Some(0), Some(1440)));
+            s.save("ui { scale 1.0; }\noutputs { output \"TEST-2\" { x 0; y 1440; }; }");
+            s.wait();
+        };
+        let mut s = Session::new("forget");
+        place(&mut s);
+        assert_eq!(saved(&s).y, Some(1440));
+        // "Reset arrangement" in Settings.
+        s.ipc(IpcMethod::ResetOutputPositions);
+        s.save("ui { scale 1.0; }");
+        s.wait();
+        assert_eq!((saved(&s).x, saved(&s).y), (None, None));
+        // Taken out of vexel.kdl by hand.
+        place(&mut s);
+        assert_eq!(saved(&s).y, Some(1440));
+        s.save("ui { scale 1.0; }");
+        s.wait();
+        assert_eq!((saved(&s).x, saved(&s).y), (None, None));
+    }
+
+    #[test]
+    fn a_monitor_with_its_own_scale_gets_it_back_after_the_overall_slider() {
+        let mut s = Session::new("own-scale");
+        let kdl = "ui { scale 1.0; }\noutputs { output \"TEST-2\" { scale 1.5; }; }";
+        s.save(kdl);
+        assert_eq!(s.scale("TEST-2"), 1.5);
+        // Dragged away and back again: nothing in the file changed.
+        s.ipc(IpcMethod::SetScale { scale: 1.2 });
+        s.ipc(IpcMethod::SetScale { scale: 1.0 });
+        s.save(kdl);
+        assert_eq!(s.scale("TEST-1"), 1.0);
+        assert_eq!(s.scale("TEST-2"), 1.5);
+    }
+
+    #[test]
+    fn the_pointer_stays_on_a_monitor_when_the_file_moves_them() {
+        let mut s = Session::new("pointer");
+        s.save("ui { scale 1.0; }\noutputs { output \"TEST-2\" { x 0; y 1440; }; }");
+        s.state.pointer_location = (100.0, 2800.0).into();
+        s.save("ui { scale 1.0; }");
+        assert_eq!(s.geometry("TEST-2"), (2560, 0, 2560, 1440));
+        let pos = s.state.pointer_location;
+        assert!(s.state.outputs.iter().any(|o| {
+            let geo = s.state.output_geometry_or_default(Some(o));
+            geo.to_f64().contains(pos)
+        }));
     }
 
     fn rects(list: &[(i32, i32, i32, i32)]) -> Vec<Rect> {

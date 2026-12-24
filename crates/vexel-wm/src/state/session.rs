@@ -777,6 +777,12 @@ impl VexelState {
             for (name, out_scale) in overrides {
                 let _ = self.apply_single_output_scale(&name, out_scale);
             }
+        } else {
+            // The overall slider went away and back again: monitors with a scale of their own
+            // still have the overall one.
+            for (name, out_scale) in self.differing_output_scales() {
+                self.apply_single_output_scale(&name, out_scale);
+            }
         }
 
         if self.config.theme != prev_theme || self.config.wallpaper != prev_wallpaper {
@@ -795,9 +801,13 @@ impl VexelState {
         if self.config.input != prev_input {
             self.apply_input_config();
         }
+        let places = self.output_places();
         self.relayout_outputs();
+        if self.output_places() != places {
+            self.follow_moved_outputs();
+        }
         if relearn_layout {
-            self.remember_output_layout();
+            self.relearn_output_layout();
         }
         self.notify_shell("reload_config");
         self.notify_shell(&format!(
