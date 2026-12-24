@@ -262,7 +262,10 @@ struct PaneState {
     /// are applied in memory from here instead of re-reading + re-stat'ing the directory.
     scanned: Vec<FileEntry>,
     scanned_dir: Option<PathBuf>,
+    /// Entry with the keyboard focus. It need not be selected (Ctrl+click takes an
+    /// entry out of the selection but keeps the focus on it).
     selected: usize,
+    /// What delete, copy, rename, ... act on; empty means nothing.
     selected_set: HashSet<usize>,
     selection_anchor: Option<usize>,
     /// First visible row index (1 item per row in List mode; `grid_cols` items per row in Icons mode).
@@ -331,9 +334,6 @@ impl PaneState {
         if idx >= self.entries.len() {
             return;
         }
-        if self.selected_set.is_empty() && self.selected < self.entries.len() {
-            self.selected_set.insert(self.selected);
-        }
         if !self.selected_set.remove(&idx) {
             self.selected_set.insert(idx);
         }
@@ -371,20 +371,11 @@ impl PaneState {
     }
 
     fn selected_entries(&self) -> Vec<FileEntry> {
-        if self.selected_set.len() > 1 {
-            let mut idxs: Vec<usize> = self
-                .selected_set
-                .iter()
-                .copied()
-                .filter(|&i| i < self.entries.len())
-                .collect();
-            idxs.sort_unstable();
-            idxs.into_iter().map(|i| self.entries[i].clone()).collect()
-        } else if let Some(e) = self.entries.get(self.selected) {
-            vec![e.clone()]
-        } else {
-            Vec::new()
-        }
+        let mut idxs: Vec<usize> = self.selected_set.iter().copied().collect();
+        idxs.sort_unstable();
+        idxs.into_iter()
+            .filter_map(|i| self.entries.get(i).cloned())
+            .collect()
     }
 
     fn restart_git(&mut self) {
@@ -462,29 +453,38 @@ impl PaneState {
         self.keep_selection(|p| p.reload(show_hidden));
     }
 
-    /// Runs `update` (which replaces the listing) and restores the multi-selection.
+    /// Runs `update` (which replaces the listing) and restores the selection. Entries
+    /// that are gone leave it; nothing else ever joins it, so a delete right after a
+    /// change in the folder only hits what was selected before.
     fn keep_selection(&mut self, update: impl FnOnce(&mut Self)) {
+        if self.entries.is_empty() {
+            return update(self);
+        }
+        let path_of = |p: &Self, i: usize| p.entries.get(i).map(|e| e.path.clone());
         let selected: HashSet<PathBuf> = self
             .selected_set
             .iter()
-            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
+            .filter_map(|&i| path_of(self, i))
             .collect();
-        let anchor = self
-            .selection_anchor
-            .and_then(|i| self.entries.get(i).map(|e| e.path.clone()));
+        let anchor = self.selection_anchor.and_then(|i| path_of(self, i));
+        let focus = path_of(self, self.selected);
         update(self);
-        if selected.len() > 1 {
-            self.selected_set = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| selected.contains(&e.path))
-                .map(|(i, _)| i)
-                .collect();
-            self.selected_set.insert(self.selected);
-            if let Some(path) = anchor {
-                self.selection_anchor = self.entries.iter().position(|e| e.path == path);
+        self.selected_set = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| selected.contains(&e.path))
+            .map(|(i, _)| i)
+            .collect();
+        if path_of(self, self.selected) != focus {
+            // The focused entry is gone: on to the nearest one still selected.
+            let at = self.selected;
+            if let Some(&i) = self.selected_set.iter().min_by_key(|i| i.abs_diff(at)) {
+                self.selected = i;
             }
+        }
+        if let Some(i) = anchor.and_then(|path| self.entries.iter().position(|e| e.path == path)) {
+            self.selection_anchor = Some(i);
         }
     }
 
@@ -505,6 +505,8 @@ impl PaneState {
     fn apply_view(&mut self, show_hidden: bool) {
         // By path: the merged trash view can hold two entries of one name.
         let prev_path = self.entries.get(self.selected).map(|e| e.path.clone());
+        // A focused entry that was taken out of the selection stays out of it.
+        let select = prev_path.is_none() || self.selected_set.contains(&self.selected);
         let list = filter_and_sort_entries(
             &self.scanned,
             show_hidden,
@@ -530,11 +532,12 @@ impl PaneState {
         } else {
             self.selected = self.selected.min(self.entries.len().saturating_sub(1));
         }
+        self.selection_anchor = None;
         if !self.entries.is_empty() {
-            self.selected_set.insert(self.selected);
+            if select {
+                self.selected_set.insert(self.selected);
+            }
             self.selection_anchor = Some(self.selected);
-        } else {
-            self.selection_anchor = None;
         }
     }
 
@@ -658,6 +661,8 @@ impl PaneState {
             LoadKind::Refresh => return,
         }
         self.dir = target;
+        self.entries.clear();
+        self.selected_set.clear();
         self.selected = 0;
         self.scroll = 0;
         self.filter.clear();
@@ -980,7 +985,7 @@ impl FilesApp {
                     let show = self.show_hidden;
                     let p = self.tab_mut().active_mut();
                     p.filter = q;
-                    p.selected = 0;
+                    p.select_single(0);
                     p.scroll = 0;
                     p.refilter(show);
                 } else if self.input_mode == InputMode::RecursiveSearch {
@@ -4121,7 +4126,7 @@ impl FilesApp {
             }
             _ => return false,
         }
-        if next != prev || (extend_selection && p.selected_set.is_empty()) {
+        if next != prev || p.selected_set.is_empty() {
             if extend_selection {
                 p.select_range_to(next);
             } else {
@@ -5436,7 +5441,7 @@ impl PointerHandler for FilesApp {
                                     let show = self.show_hidden;
                                     let p = self.tab_mut().active_mut();
                                     p.filter.clear();
-                                    p.selected = 0;
+                                    p.select_single(0);
                                     p.scroll = 0;
                                     p.refilter(show);
                                 } else if self.input_mode == InputMode::RecursiveSearch {
@@ -6475,6 +6480,76 @@ mod tests {
         assert!(p.loading.is_none());
         assert_eq!(p.dir, root);
         assert_eq!(p.history_back.len(), back_len);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn pane_with(tag: &str, files: &[&str]) -> (PathBuf, PaneState) {
+        let root = std::env::temp_dir().join(format!("vexel-sel-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for f in files {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let p =
+            PaneState::new_with_sort(root.clone(), false, ViewMode::List, SortColumn::Name, true);
+        (root, p)
+    }
+
+    fn selected(p: &PaneState) -> Vec<String> {
+        p.selected_entries().into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn a_deselected_file_is_not_acted_on() {
+        let (root, mut p) = pane_with("toggle", &["a", "b", "c"]);
+        p.select_single(0);
+        p.toggle_select(1);
+        assert_eq!(selected(&p), ["a", "b"]);
+        p.toggle_select(1);
+        assert_eq!(selected(&p), ["a"]);
+        // The last one too: nothing is selected then.
+        p.toggle_select(0);
+        assert!(selected(&p).is_empty());
+        // Reading the folder again does not select it either.
+        p.reload(false);
+        assert!(selected(&p).is_empty());
+        // Ctrl+click from there selects just that file.
+        p.toggle_select(2);
+        assert_eq!(selected(&p), ["c"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_change_in_the_folder_does_not_widen_the_selection() {
+        let (root, mut p) = pane_with("rescan", &["f1", "f2", "f3"]);
+        p.select_all();
+        p.toggle_select(1);
+        fs::write(root.join("f0"), "x").unwrap();
+        p.reload_keep_selection(false);
+        assert_eq!(selected(&p), ["f1", "f3"]);
+
+        // The focused file goes away: its neighbour does not take its place.
+        p.select_single(0);
+        p.toggle_select(3);
+        p.toggle_select(1);
+        assert_eq!(selected(&p), ["f0", "f1", "f3"]);
+        fs::remove_file(root.join("f1")).unwrap();
+        p.reload_keep_selection(false);
+        assert_eq!(selected(&p), ["f0", "f3"]);
+        assert!(p.selected_set.contains(&p.selected));
+
+        // The same for the only selected file, and for nothing selected.
+        p.select_single(0);
+        fs::remove_file(root.join("f0")).unwrap();
+        p.reload_keep_selection(false);
+        assert!(selected(&p).is_empty());
+        p.reload_keep_selection(false);
+        assert!(selected(&p).is_empty());
+        // A folder one opens starts with its first entry selected.
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/s"), "x").unwrap();
+        p.navigate(root.join("sub"), false);
+        assert_eq!(selected(&p), ["s"]);
         let _ = fs::remove_dir_all(&root);
     }
 }

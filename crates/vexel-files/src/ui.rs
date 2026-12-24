@@ -1253,8 +1253,10 @@ impl FilesRenderer {
                     format_size(sel_bytes)
                 )
             } else {
-                p.entries
-                    .get(p.selected)
+                p.selected_set
+                    .iter()
+                    .next()
+                    .and_then(|&i| p.entries.get(i))
                     .map(|e| {
                         if e.is_dir {
                             format!("  ·  [{}]", e.name)
@@ -2718,7 +2720,7 @@ impl FilesRenderer {
                         h: row_h,
                     };
                     let hit = UiHit::PaneRow(p_idx, e_idx);
-                    let is_sel = e_idx == pane.selected || pane.selected_set.contains(&e_idx);
+                    let is_sel = pane.selected_set.contains(&e_idx);
                     let is_hov = self.hovered.as_ref() == Some(&hit);
                     let is_drop_dir = drag_visual.is_some() && is_hov && entry.is_dir;
 
@@ -2760,6 +2762,18 @@ impl FilesRenderer {
                         );
                     } else if vis_i % 2 == 1 {
                         canvas.fill_rect_fast(row_r.x, row_r.y, row_r.w, row_r.h, row_alt);
+                    }
+                    if is_active_pane && e_idx == pane.selected && !is_sel && !is_drop_dir {
+                        // Keyboard focus on an entry that is not selected.
+                        canvas.stroke_rounded_rect(
+                            row_r.x as f32,
+                            row_r.y as f32 + 1.0,
+                            row_r.w as f32,
+                            row_r.h as f32 - 2.0,
+                            r_sm,
+                            line_t as f32,
+                            accent.with_alpha(120),
+                        );
                     }
 
                     let badge_col = kind_color(
@@ -3083,7 +3097,7 @@ impl FilesRenderer {
                             h: tile_h,
                         };
                         let hit = UiHit::PaneRow(p_idx, e_idx);
-                        let is_sel = e_idx == pane.selected || pane.selected_set.contains(&e_idx);
+                        let is_sel = pane.selected_set.contains(&e_idx);
                         let is_hov = self.hovered.as_ref() == Some(&hit);
                         let is_drop_dir = drag_visual.is_some() && is_hov && entry.is_dir;
 
@@ -3135,6 +3149,18 @@ impl FilesRenderer {
                                 tile_r.h as f32,
                                 r_tile,
                                 hover_bg,
+                            );
+                        }
+                        if is_active_pane && e_idx == pane.selected && !is_sel && !is_drop_dir {
+                            // Keyboard focus on an entry that is not selected.
+                            canvas.stroke_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                line_t as f32,
+                                accent.with_alpha(120),
                             );
                         }
 
