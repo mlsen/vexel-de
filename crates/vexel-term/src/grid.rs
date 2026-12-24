@@ -261,6 +261,68 @@ struct SavedCursor {
     fg: TermColor,
     bg: TermColor,
     flags: CellFlags,
+    charsets: Charsets,
+}
+
+/// The two character sets a program can switch between (ISO 2022): `ESC (` and `ESC )` say
+/// what G0 and G1 are, SI and SO select one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Charsets {
+    /// G0 and G1: is it the DEC line drawing set (`0`)? Every other set counts as Unicode.
+    line_drawing: [bool; 2],
+    /// SO: G1 is in use.
+    shifted_out: bool,
+}
+
+impl Charsets {
+    /// The character that `c` stands for in the active set.
+    fn map(&self, c: char) -> char {
+        if self.line_drawing[usize::from(self.shifted_out)] {
+            dec_line_drawing(c)
+        } else {
+            c
+        }
+    }
+}
+
+/// DEC Special Graphics (`ESC ( 0`), as xterm shows it. ncurses programs draw their frames
+/// with it (`acsc` in the terminal description).
+fn dec_line_drawing(c: char) -> char {
+    match c {
+        '_' => '\u{a0}',
+        '`' => '◆',
+        'a' => '▒',
+        'b' => '␉',
+        'c' => '␌',
+        'd' => '␍',
+        'e' => '␊',
+        'f' => '°',
+        'g' => '±',
+        'h' => '␤',
+        'i' => '␋',
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        _ => c,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +355,9 @@ pub struct TerminalGrid {
     pub fg: TermColor,
     pub bg: TermColor,
     pub flags: CellFlags,
+    charsets: Charsets,
+    /// The last character printed, for `CSI b` (REP).
+    last_printed: Option<char>,
 
     scroll_top: usize,
     scroll_bottom: usize,
@@ -362,6 +427,8 @@ impl TerminalGrid {
             fg: TermColor::DefaultFg,
             bg: TermColor::DefaultBg,
             flags: CellFlags::default(),
+            charsets: Charsets::default(),
+            last_printed: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             saved_cursor: None,
@@ -897,18 +964,33 @@ impl TerminalGrid {
         }
     }
 
+    fn save_cursor(&self) -> SavedCursor {
+        SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            fg: self.fg,
+            bg: self.bg,
+            flags: self.flags,
+            charsets: self.charsets,
+        }
+    }
+
+    fn restore_cursor(&mut self, sc: SavedCursor) {
+        self.cursor_row = sc.row.min(self.rows - 1);
+        self.cursor_col = sc.col.min(self.cols - 1);
+        self.fg = sc.fg;
+        self.bg = sc.bg;
+        self.flags = sc.flags;
+        self.charsets = sc.charsets;
+        self.wrap_pending = false;
+    }
+
     fn enter_alt_screen(&mut self, save_cursor: bool) {
         if self.alt_cells.is_some() {
             return;
         }
         if save_cursor {
-            self.alt_saved_cursor = Some(SavedCursor {
-                row: self.cursor_row,
-                col: self.cursor_col,
-                fg: self.fg,
-                bg: self.bg,
-                flags: self.flags,
-            });
+            self.alt_saved_cursor = Some(self.save_cursor());
         }
         let prev = std::mem::replace(&mut self.cells, vec![Row::blank(self.cols); self.rows]);
         self.alt_cells = Some(prev);
@@ -930,11 +1012,7 @@ impl TerminalGrid {
             self.selection = None;
             if restore_cursor {
                 if let Some(sc) = self.alt_saved_cursor.take() {
-                    self.cursor_row = sc.row.min(self.rows - 1);
-                    self.cursor_col = sc.col.min(self.cols - 1);
-                    self.fg = sc.fg;
-                    self.bg = sc.bg;
-                    self.flags = sc.flags;
+                    self.restore_cursor(sc);
                 }
             }
         }
@@ -1101,30 +1179,26 @@ impl TerminalGrid {
         self.linefeed();
     }
 
-    /// Overwriting one half of a double-width character orphans the other half:
-    /// blank it so neither a stray glyph nor a stray spacer is left behind.
-    fn break_wide_pair_at(&mut self, row: usize, col: usize) {
-        let line = &mut self.cells[row];
-        if line[col].ch == WIDE_SPACER && col > 0 {
-            line[col - 1].ch = ' ';
-        }
-        if col + 1 < line.len() && line[col + 1].ch == WIDE_SPACER {
-            line[col + 1].ch = ' ';
-        }
+    /// Moves the cursor to the `n`th tab stop from here (every 8 columns).
+    fn tab_forward(&mut self, n: usize) {
+        self.wrap_pending = false;
+        self.cursor_col = ((self.cursor_col / 8 + n) * 8).min(self.cols - 1);
     }
-}
 
-impl Perform for TerminalGrid {
-    fn print(&mut self, c: char) {
-        if self.pending_osc.is_some() {
-            self.pending_osc = None;
-        }
+    fn tab_backward(&mut self, n: usize) {
+        self.wrap_pending = false;
+        self.cursor_col = (self.cursor_col.div_ceil(8).saturating_sub(n)) * 8;
+    }
+
+    /// Writes a character at the cursor and moves on.
+    fn put_char(&mut self, c: char) {
         // Same widths as the shell and TUIs use (wcwidth): combining marks take
         // no cell, CJK and emoji take two.
         let mut width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
         if width == 0 {
             return;
         }
+        self.last_printed = Some(c);
         if width == 2 && self.cols < 2 {
             width = 1;
         }
@@ -1176,6 +1250,27 @@ impl Perform for TerminalGrid {
         }
     }
 
+    /// Overwriting one half of a double-width character orphans the other half:
+    /// blank it so neither a stray glyph nor a stray spacer is left behind.
+    fn break_wide_pair_at(&mut self, row: usize, col: usize) {
+        let line = &mut self.cells[row];
+        if line[col].ch == WIDE_SPACER && col > 0 {
+            line[col - 1].ch = ' ';
+        }
+        if col + 1 < line.len() && line[col + 1].ch == WIDE_SPACER {
+            line[col + 1].ch = ' ';
+        }
+    }
+}
+
+impl Perform for TerminalGrid {
+    fn print(&mut self, c: char) {
+        if self.pending_osc.is_some() {
+            self.pending_osc = None;
+        }
+        self.put_char(self.charsets.map(c));
+    }
+
     fn execute(&mut self, byte: u8) {
         self.pending_osc = None;
         match byte {
@@ -1184,16 +1279,14 @@ impl Perform for TerminalGrid {
                 self.wrap_pending = false;
                 self.cursor_col = self.cursor_col.saturating_sub(1);
             }
-            0x09 => {
-                self.wrap_pending = false;
-                let next_tab = ((self.cursor_col / 8) + 1) * 8;
-                self.cursor_col = next_tab.min(self.cols - 1);
-            }
+            0x09 => self.tab_forward(1),
             0x0a..=0x0c => self.linefeed(),
             0x0d => {
                 self.wrap_pending = false;
                 self.cursor_col = 0;
             }
+            0x0e => self.charsets.shifted_out = true,
+            0x0f => self.charsets.shifted_out = false,
             _ => {}
         }
     }
@@ -1337,6 +1430,17 @@ impl Perform for TerminalGrid {
                 self.cursor_row = row.min(self.rows - 1);
                 self.cursor_col = col.min(self.cols - 1);
             }
+            'I' => self.tab_forward(param_or(params, 0, 1)),
+            'Z' => self.tab_backward(param_or(params, 0, 1)),
+            'b' => {
+                // REP: the character before once more. A screenful is all that can be seen.
+                let n = param_or(params, 0, 1).min(self.cols * self.rows);
+                if let Some(c) = self.last_printed {
+                    for _ in 0..n {
+                        self.put_char(c);
+                    }
+                }
+            }
             'J' => {
                 let mode = param_raw(params, 0, 0);
                 let blank = self.blank_cell();
@@ -1463,22 +1567,11 @@ impl Perform for TerminalGrid {
                 self.wrap_pending = false;
             }
             's' => {
-                self.saved_cursor = Some(SavedCursor {
-                    row: self.cursor_row,
-                    col: self.cursor_col,
-                    fg: self.fg,
-                    bg: self.bg,
-                    flags: self.flags,
-                });
+                self.saved_cursor = Some(self.save_cursor());
             }
             'u' => {
                 if let Some(sc) = self.saved_cursor {
-                    self.cursor_row = sc.row.min(self.rows - 1);
-                    self.cursor_col = sc.col.min(self.cols - 1);
-                    self.fg = sc.fg;
-                    self.bg = sc.bg;
-                    self.flags = sc.flags;
-                    self.wrap_pending = false;
+                    self.restore_cursor(sc);
                 }
             }
             'm' => self.apply_sgr(params),
@@ -1518,27 +1611,25 @@ impl Perform for TerminalGrid {
         }
         // With an intermediate it is another command (`ESC # 8` DECALN, `ESC ( 7` charset
         // designation), not save/restore cursor, index or reset.
-        if !intermediates.is_empty() {
-            return;
+        match intermediates {
+            [] => {}
+            b"(" => {
+                self.charsets.line_drawing[0] = byte == b'0';
+                return;
+            }
+            b")" => {
+                self.charsets.line_drawing[1] = byte == b'0';
+                return;
+            }
+            _ => return,
         }
         match byte {
             b'7' => {
-                self.saved_cursor = Some(SavedCursor {
-                    row: self.cursor_row,
-                    col: self.cursor_col,
-                    fg: self.fg,
-                    bg: self.bg,
-                    flags: self.flags,
-                });
+                self.saved_cursor = Some(self.save_cursor());
             }
             b'8' => {
                 if let Some(sc) = self.saved_cursor {
-                    self.cursor_row = sc.row.min(self.rows - 1);
-                    self.cursor_col = sc.col.min(self.cols - 1);
-                    self.fg = sc.fg;
-                    self.bg = sc.bg;
-                    self.flags = sc.flags;
-                    self.wrap_pending = false;
+                    self.restore_cursor(sc);
                 }
             }
             b'D' => self.linefeed(),
@@ -1588,6 +1679,59 @@ mod tests {
         assert_eq!(grid.cells[0][2].ch, 'X');
         assert!(!grid.cells[0][2].flags.underline);
         assert!(!grid.cells[0][2].flags.bold);
+    }
+
+    /// What `dialog` prints for a frame with TERM=xterm-256color.
+    #[test]
+    fn line_drawing_charset_draws_frames() {
+        let mut grid = TerminalGrid::new(20, 5);
+        feed(
+            &mut grid,
+            b"\x1b(0lqq\x1b(BTest\x1b(0qqk\x1b(B\r\n\x1b(0x\x1b(B x q\r\n",
+        );
+        assert_eq!(row_text(&grid, 0), "┌──Test──┐");
+        assert_eq!(row_text(&grid, 1), "│ x q");
+
+        // The older way: G1 is the line drawing set, SO and SI switch.
+        feed(&mut grid, b"\x1b)0q\x0eq\x0fq");
+        assert_eq!(row_text(&grid, 2), "q─q");
+
+        // Save/restore cursor covers the set; a reset forgets it.
+        feed(&mut grid, b"\r\n\x1b(0\x1b7\x1b(Bq\x1b8q");
+        assert_eq!(row_text(&grid, 3), "─");
+        feed(&mut grid, b"\x1bcq");
+        assert_eq!(row_text(&grid, 0), "q");
+    }
+
+    #[test]
+    fn repeats_the_last_character() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"=\x1b[4b|\x1b[b\r\n\x1b(0q\x1b[3b\x1b(B");
+        assert_eq!(row_text(&grid, 0), "=====||");
+        assert_eq!(row_text(&grid, 1), "────");
+        feed(&mut grid, "\r\n日\x1b[2b".as_bytes());
+        assert_eq!(row_text(&grid, 2), "日\0日\0日\0");
+
+        // Nothing printed yet, and a count without end.
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"\x1b[5b");
+        assert_eq!(row_text(&grid, 0), "");
+        feed(&mut grid, b"x\x1b[65535b");
+        assert!(grid.scrollback.len() <= 1);
+    }
+
+    #[test]
+    fn moves_to_tab_stops_in_both_directions() {
+        let mut grid = TerminalGrid::new(40, 4);
+        let mut col = |seq: &[u8]| {
+            feed(&mut grid, seq);
+            grid.cursor_col
+        };
+        assert_eq!(col(b"\x1b[2I"), 16);
+        assert_eq!(col(b"abc\x1b[Z"), 16);
+        assert_eq!(col(b"\x1b[Z"), 8);
+        assert_eq!(col(b"\x1b[9Z"), 0);
+        assert_eq!(col(b"\x1b[99I"), 39);
     }
 
     #[test]
@@ -1710,6 +1854,11 @@ mod tests {
             b"\x1b8",
             b"\x07",
             b" q",
+            b"b",
+            b"I",
+            b"Z",
+            b"\x1b(0",
+            b"\x0e",
             b"\x1bP",
             b"\x1b\\",
             b"\x18",
