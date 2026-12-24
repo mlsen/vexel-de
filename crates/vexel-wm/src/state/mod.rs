@@ -5383,6 +5383,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_program_that_is_slow_to_notice_a_monitor_going_away_stays_connected() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
+        let global = second.create_global::<VexelState>(&state.display_handle);
+        let mut client = WireClient::connect(&mut display, &mut state);
+        client.events();
+        state.remove_output(&second);
+        state.retire_output_global(global);
+        display.flush_clients().unwrap();
+        // It hears of it (wl_registry.global_remove), its request was already under way.
+        client.bind(client.globals["wl_output"], "wl_output");
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+        let events = client.events();
+        assert!(events.contains(&(2, 1)));
+        assert!(!events.contains(&(1, 0)), "wl_display.error");
+        let mut late = WireClient::connect(&mut display, &mut state);
+        late.events();
+        assert!(!late.globals.contains_key("wl_output"));
+    }
+
+    #[test]
     fn capturing_a_monitor_that_is_gone_fails_instead_of_waiting() {
         let (_ev, mut display, mut state) = make_test_state();
         let second = add_output(&mut state, "TEST-2", (1920, 1080));

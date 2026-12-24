@@ -2,6 +2,10 @@
 //! monitors next to each other.
 
 use super::*;
+use smithay::reexports::{
+    calloop::timer::{TimeoutAction, Timer},
+    wayland_server::backend::GlobalId,
+};
 
 type Rect = Rectangle<i32, Logical>;
 
@@ -163,6 +167,21 @@ impl VexelState {
         }
         self.dpms_dirty = true;
         true
+    }
+
+    /// Withdraws the `wl_output` of a monitor that is no longer in use. Programs hear about
+    /// it at once, but one that is just about to bind it would be disconnected if it was
+    /// gone already: it is only removed for good later.
+    pub fn retire_output_global(&self, global: GlobalId) {
+        self.display_handle.disable_global::<Self>(global.clone());
+        let timer = Timer::from_duration(Duration::from_secs(10));
+        let removal = self.loop_handle.insert_source(timer, move |_, _, state| {
+            state.display_handle.remove_global::<Self>(global.clone());
+            TimeoutAction::Drop
+        });
+        if let Err(err) = removal {
+            warn!(error = %err, "failed to schedule removing a wl_output");
+        }
     }
 
     /// Monitors were added or removed: arranges those that are there now and brings windows

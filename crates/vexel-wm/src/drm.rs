@@ -1100,7 +1100,7 @@ pub fn run_drm_backend(
                 let in_use = state.outputs.contains(&s.output);
                 if !in_use {
                     if let Some(global) = s.global.take() {
-                        state.display_handle.remove_global::<VexelState>(global);
+                        state.retire_output_global(global);
                     }
                 } else if s.global.is_none() {
                     s.global = Some(s.output.create_global::<VexelState>(&state.display_handle));
@@ -1165,7 +1165,7 @@ pub fn run_drm_backend(
                         // of the layout.
                         state.remove_output(&removed.output);
                         if let Some(global) = removed.global {
-                            state.display_handle.remove_global::<VexelState>(global);
+                            state.retire_output_global(global);
                         }
                         layout_changed = true;
                     } else {
@@ -1390,7 +1390,7 @@ pub fn run_drm_backend(
                         Ok(c) => c,
                         Err(err) => {
                             error!(output = %conn_name, error = %err, "hotplug: failed to create DrmCompositor");
-                            state.display_handle.remove_global::<VexelState>(global);
+                            state.retire_output_global(global);
                             continue;
                         }
                     };
