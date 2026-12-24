@@ -82,13 +82,14 @@ pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
     let out = Command::new("systemctl")
         .args(["--user", action, unit])
         .output()
-        .map_err(|e| format!("systemctl Fehler: {e}"))?;
+        .map_err(|e| vexel_i18n::tf("taskmgr.err_systemctl", &[("error", &e.to_string())]))?;
     if out.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if stderr.is_empty() {
-            format!("systemctl --user {action} {unit} fehlgeschlagen")
+            let command = format!("systemctl --user {action} {unit}");
+            vexel_i18n::tf("taskmgr.err_command", &[("command", &command)])
         } else {
             stderr
         })
@@ -439,7 +440,8 @@ pub fn send_signal(pid: i32, starttime: u64, sig: i32) -> Result<(), String> {
     if pid <= 1 || pid == std::process::id() as i32 {
         return Err(vexel_i18n::t("taskmgr.protected_proc"));
     }
-    let fail = |err: std::io::Error| format!("Signal fehlgeschlagen: {err}");
+    let fail =
+        |err: std::io::Error| vexel_i18n::tf("taskmgr.err_signal", &[("error", &err.to_string())]);
     let gone = || fail(std::io::Error::from_raw_os_error(libc::ESRCH));
 
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
