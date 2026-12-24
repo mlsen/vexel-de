@@ -130,6 +130,12 @@ impl VisibleLine {
     }
 }
 
+/// The font size of the text in buffer pixels. The limits only guard against nonsense: every
+/// size that can be set (8 to 26 pt) has to look different, at every display scale.
+fn font_px(font_pt: f32, s: f32) -> f32 {
+    (font_pt * s).clamp(8.0, 128.0)
+}
+
 struct HitRect {
     x: f32,
     y: f32,
@@ -244,8 +250,8 @@ impl EditRenderer {
             self.cached_font = font.to_string();
             self.cached_px_tenths = key_sz;
             let (cw, ch) = text.measure_mono_cell(Some(font), size_px);
-            self.cell_w = cw.max(6);
-            self.cell_h = ch.max(12);
+            self.cell_w = cw.max(4);
+            self.cell_h = ch.max(8);
         }
     }
 
@@ -317,7 +323,7 @@ impl EditRenderer {
 
         let ui_font = Some(theme.typography.ui_font.as_str());
         let mono_font = theme.typography.mono_font.as_str();
-        let code_px = (font_pt * s).clamp(14.0, 56.0);
+        let code_px = font_px(font_pt, s);
         self.ensure_atlas(text, mono_font, code_px);
 
         canvas.clear(c_bg);
@@ -1580,6 +1586,26 @@ mod tests {
         ] {
             let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             assert_eq!(asked.disk_choice_at(x, y), Some(choice));
+        }
+    }
+
+    #[test]
+    fn every_font_size_looks_different() {
+        let mut text = TextEngine::new();
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let mut r = EditRenderer::new();
+            let mut sizes = Vec::new();
+            for pt in 8..=26 {
+                let px = font_px(pt as f32, vexel_ui::ui_layout_scale(scale));
+                r.ensure_atlas(&mut text, "monospace", px);
+                sizes.push((r.cached_px_tenths, r.cell_w, r.cell_h));
+            }
+            for pair in sizes.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "scale {scale}: {sizes:?}");
+                assert!(pair[0].1 <= pair[1].1 && pair[0].2 <= pair[1].2);
+            }
+            // Not just in the numbers: noticeably smaller cells at the small end.
+            assert!(sizes[0].2 + 3 <= sizes[4].2, "scale {scale}: {sizes:?}");
         }
     }
 
