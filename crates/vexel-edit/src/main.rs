@@ -38,9 +38,9 @@ use vexel_protocol::{
     app_config_display_path, EditAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
-    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
+    ScrollAccumulator, ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine,
+    TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -72,6 +72,8 @@ struct PendingSave {
     conflict: SaveConflict,
     path: Option<PathBuf>,
     then_close: bool,
+    /// The button Enter presses if the question is [`SaveConflict::Exists`].
+    focus: ModalFocus,
 }
 
 struct EditApp {
@@ -430,6 +432,9 @@ impl EditApp {
                 conflict,
                 path,
                 then_close,
+                // The name was just confirmed with Enter: a second one must not
+                // overwrite a file for good.
+                focus: ModalFocus::initial(true),
             });
             self.renderer.hovered_disk_choice = None;
             self.dirty = true;
@@ -651,8 +656,18 @@ impl EditApp {
             return false;
         }
 
-        // 0a. Question before saving over something (Enter overwrites, like Ctrl+S meant)
-        if self.pending_save.is_some() {
+        // 0a. Question before saving over something
+        if let Some(pending) = self.pending_save.as_mut() {
+            if pending.conflict == SaveConflict::Exists {
+                match pending.focus.handle_keysym(sym.raw()) {
+                    ModalKey::Confirm => self.resolve_pending_save(DiskChoice::Overwrite),
+                    ModalKey::Cancel => self.resolve_pending_save(DiskChoice::Cancel),
+                    ModalKey::Moved => self.dirty = true,
+                    ModalKey::Ignored => {}
+                }
+                return false;
+            }
+            // The buffer's own file: Enter overwrites, like Ctrl+S meant.
             match sym {
                 Keysym::Escape => self.resolve_pending_save(DiskChoice::Cancel),
                 Keysym::Return | Keysym::KP_Enter => {
@@ -1335,9 +1350,10 @@ impl EditApp {
 
         let save_question = self.pending_save.as_ref().map(|p| match p.conflict {
             SaveConflict::Changed => SaveQuestion::Changed,
-            SaveConflict::Exists => {
-                SaveQuestion::Exists(p.path.as_deref().unwrap_or(std::path::Path::new("")))
-            }
+            SaveConflict::Exists => SaveQuestion::Exists {
+                path: p.path.as_deref().unwrap_or(std::path::Path::new("")),
+                focus: p.focus,
+            },
         });
 
         self.renderer.render(

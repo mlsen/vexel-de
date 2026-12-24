@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_choice_modal, draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit,
-    ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_choice_modal, draw_confirm_modal, Canvas, Color, ModalFocus, RasterizedGlyph,
+    ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextInputDrawResult,
+    TextStyle, UiRect,
 };
 
 use crate::editor::{
@@ -47,8 +48,8 @@ pub enum EditHit {
 pub enum SaveQuestion<'a> {
     /// Another program changed the file.
     Changed,
-    /// The new name belongs to another file.
-    Exists(&'a Path),
+    /// The new name belongs to another file. Enter presses the button in `focus`.
+    Exists { path: &'a Path, focus: ModalFocus },
 }
 
 /// The ways out of a [`SaveQuestion`].
@@ -1450,7 +1451,7 @@ impl EditRenderer {
                 );
                 self.disk_choice_rects = Some((overwrite, Some(reload), cancel));
             }
-            Some(SaveQuestion::Exists(path)) => {
+            Some(SaveQuestion::Exists { path, focus }) => {
                 let (overwrite, cancel) = draw_confirm_modal(
                     canvas,
                     text,
@@ -1466,6 +1467,7 @@ impl EditRenderer {
                     self.hovered_disk_choice == Some(DiskChoice::Overwrite),
                     self.hovered_disk_choice == Some(DiskChoice::Cancel),
                 );
+                focus.draw(canvas, overwrite, cancel, s, theme);
                 self.disk_choice_rects = Some((overwrite, None, cancel));
             }
             None => {}
@@ -1565,7 +1567,10 @@ mod tests {
         // The name of another file: overwrite it or not, nothing to reload.
         let asked = render_with(
             &buf,
-            Some(SaveQuestion::Exists(Path::new("/tmp/other.txt"))),
+            Some(SaveQuestion::Exists {
+                path: Path::new("/tmp/other.txt"),
+                focus: ModalFocus::initial(true),
+            }),
         );
         let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
         assert!(reload.is_none());
