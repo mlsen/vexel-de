@@ -53,9 +53,9 @@ use vexel_protocol::{
     PaneFocusKeys, PaneResizeKeys, TermAppConfig, TerminalConfig, Theme, VexelConfig,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
-    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
+    ScrollAccumulator, ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine,
+    TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -455,6 +455,8 @@ struct TermApp {
     search_seen: Option<SearchSeen>,
     context_menu: Option<TermContextMenu>,
     pending_close: Option<CloseTarget>,
+    /// The button Enter presses in the question about `pending_close`.
+    close_focus: ModalFocus,
     settings_modal: SettingsModalState,
     mono_fonts: Option<Vec<String>>,
     dragging_scrollbar: Option<(PaneId, f32)>,
@@ -715,14 +717,19 @@ impl TermApp {
         }
     }
 
+    fn ask_close(&mut self, target: CloseTarget) {
+        self.pending_close = Some(target);
+        self.close_focus = ModalFocus::initial(true);
+        self.dirty = true;
+    }
+
     fn request_close_active_pane_or_tab(&mut self) {
         let Some(pane) = self.active_pane_ref() else {
             return;
         };
         let pane_id = pane.id;
         if self.app_cfg.confirm_close_busy && pane.pty.has_foreground_process() {
-            self.pending_close = Some(CloseTarget::Pane(pane_id));
-            self.dirty = true;
+            self.ask_close(CloseTarget::Pane(pane_id));
         } else {
             self.close_pane(pane_id);
         }
@@ -735,8 +742,9 @@ impl TermApp {
                 .get(idx)
                 .is_some_and(|t| t.panes.iter().any(|p| p.pty.has_foreground_process()));
         if busy {
-            self.pending_close = self.tabs.get(idx).map(|t| CloseTarget::Tab(t.id));
-            self.dirty = true;
+            if let Some(id) = self.tabs.get(idx).map(|t| t.id) {
+                self.ask_close(CloseTarget::Tab(id));
+            }
         } else {
             self.close_tab(idx);
         }
@@ -749,8 +757,7 @@ impl TermApp {
                 .iter()
                 .any(|t| t.panes.iter().any(|p| p.pty.has_foreground_process()));
         if busy {
-            self.pending_close = Some(CloseTarget::Window);
-            self.dirty = true;
+            self.ask_close(CloseTarget::Window);
         } else {
             self.exit = true;
         }
@@ -1626,7 +1633,7 @@ impl TermApp {
                     self.dragging_scrollbar.map(|(pid, _)| pid),
                     search_ov,
                     self.context_menu,
-                    self.pending_close.is_some(),
+                    self.pending_close.map(|_| self.close_focus),
                     self.font_pt,
                     &self.app_cfg.active_profile,
                     self.focused,
@@ -2083,19 +2090,23 @@ impl KeyboardHandler for TermApp {
 
         // Foreground-process close confirmation modal takes priority
         if self.pending_close.is_some() {
-            match event.keysym {
-                Keysym::Escape => {
+            match self.close_focus.handle_keysym(event.keysym.raw()) {
+                ModalKey::Cancel => {
                     self.pending_close = None;
                     self.dirty = true;
                     self.draw(qh);
                 }
-                Keysym::Return | Keysym::KP_Enter => {
+                ModalKey::Confirm => {
                     self.execute_pending_close();
                     if !self.exit {
                         self.draw(qh);
                     }
                 }
-                _ => {}
+                ModalKey::Moved => {
+                    self.dirty = true;
+                    self.draw(qh);
+                }
+                ModalKey::Ignored => {}
             }
             return;
         }
@@ -3643,6 +3654,7 @@ fn main() {
         search_seen: None,
         context_menu: None,
         pending_close: None,
+        close_focus: ModalFocus::initial(true),
         settings_modal: SettingsModalState::new(),
         mono_fonts: None,
         dragging_scrollbar: None,

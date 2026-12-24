@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use vexel_protocol::{CursorStyle, TerminalConfig, Theme};
 use vexel_ui::{
-    draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit, ScrollbarMetrics, TextAlign,
-    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_confirm_modal, Canvas, Color, ModalFocus, RasterizedGlyph, ScrollbarHit, ScrollbarMetrics,
+    TextAlign, TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::damage::{plan_bands, runs, BandPlan, FrameDamage, RowKey};
@@ -500,7 +500,7 @@ impl TermRenderer {
         dragging_scrollbar: Option<PaneId>,
         search: Option<SearchOverlay<'_>>,
         context_menu: Option<TermContextMenu>,
-        show_close_confirm: bool,
+        close_confirm: Option<ModalFocus>,
         font_pt: f32,
         active_profile: &str,
         window_focused: bool,
@@ -558,7 +558,7 @@ impl TermRenderer {
         );
 
         let overlay =
-            force_full || search.is_some() || context_menu.is_some() || show_close_confirm;
+            force_full || search.is_some() || context_menu.is_some() || close_confirm.is_some();
         let frame_key = FrameKey {
             size: (w, h),
             scale_bits: buf_scale.to_bits(),
@@ -691,7 +691,7 @@ impl TermRenderer {
             dragging_divider,
             search,
             context_menu,
-            show_close_confirm,
+            close_confirm,
             &mono_font,
             s,
             w,
@@ -1388,7 +1388,7 @@ impl TermRenderer {
         dragging_divider: Option<SplitId>,
         mut search: Option<SearchOverlay<'_>>,
         context_menu: Option<TermContextMenu>,
-        show_close_confirm: bool,
+        close_confirm: Option<ModalFocus>,
         mono_font: &str,
         s: f32,
         w: i32,
@@ -1609,7 +1609,7 @@ impl TermRenderer {
         }
 
         // 6. Foreground Process Close Confirmation Modal
-        if show_close_confirm {
+        if let Some(focus) = close_confirm {
             let title = vexel_i18n::t("ux.confirm_close_term_title");
             let msg = vexel_i18n::t("ux.confirm_close_term_msg");
             let confirm_lbl = vexel_i18n::t("ux.btn_close");
@@ -1629,6 +1629,7 @@ impl TermRenderer {
                 self.hovered_confirm == Some(true),
                 self.hovered_confirm == Some(false),
             );
+            focus.draw(canvas, rects.0, rects.1, s, theme);
             self.confirm_rects = Some(rects);
         }
     }
@@ -2398,7 +2399,7 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
+                None,
                 self.font_pt,
                 "Default",
                 self.focused,
