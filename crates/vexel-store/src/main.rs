@@ -303,7 +303,7 @@ impl StoreApp {
                 self.search_results.clear();
                 self.last_searched_query.clear();
                 self.rebuild_visible_packages();
-            } else if q.len() >= 2 && q != self.last_searched_query {
+            } else if search_is_due(&q, &self.last_searched_query) {
                 self.search_debounce = Some(Instant::now() + Duration::from_millis(420));
             }
         }
@@ -620,6 +620,13 @@ impl StoreApp {
                         self.set_status(message, !ok);
                     } else {
                         self.dirty = true;
+                    }
+                    // Typed on while this was running: the search waited for it.
+                    if self.tab == StoreTab::Search
+                        && self.search_debounce.is_none()
+                        && search_is_due(self.search_input.text().trim(), &self.last_searched_query)
+                    {
+                        self.search_debounce = Some(Instant::now());
                     }
                 }
             }
@@ -941,6 +948,12 @@ impl StoreApp {
         self.dirty = false;
         self.spinner_tick = false;
     }
+}
+
+/// Whether the text in the search field needs a new search by itself. Enter also searches
+/// for a single letter.
+fn search_is_due(typed: &str, last_searched: &str) -> bool {
+    typed.len() >= 2 && typed != last_searched
 }
 
 /// After the window is closed: lets an install, update or the like come to its end, because
@@ -1599,6 +1612,7 @@ fn main() {
 
         if let Some(due) = app.search_debounce {
             if Instant::now() >= due {
+                // While something is running, its end starts the search.
                 app.search_debounce = None;
                 if app.tab == StoreTab::Search && app.busy_label.is_none() {
                     app.trigger_search(false);
@@ -1703,4 +1717,19 @@ fn main() {
     let _ = conn.flush();
     drop((qh, globals, event_queue, conn));
     finish_in_background(&worker, label);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_typed_during_a_search_is_searched_for_afterwards() {
+        // "fire" is being searched, meanwhile the field says "firefox".
+        assert!(search_is_due("firefox", "fire"));
+        assert!(!search_is_due("firefox", "firefox"));
+        // Cleared, or too short to search without Enter.
+        assert!(!search_is_due("", "fire"));
+        assert!(!search_is_due("f", "fire"));
+    }
 }
