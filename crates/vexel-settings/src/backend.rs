@@ -472,6 +472,24 @@ impl SysControlWorker {
     }
 }
 
+/// Tells the window how a command went. The state is sent along after a failure too: the
+/// window shows a flipped switch at once and has to take that back.
+fn report<E>(
+    tx: &crate::waker::WakeSender<E>,
+    res: Result<String, String>,
+    error: impl FnOnce(String) -> E,
+    state: impl FnOnce(Option<String>) -> E,
+) {
+    let msg = match res {
+        Ok(msg) => Some(msg),
+        Err(err) => {
+            let _ = tx.send(error(err));
+            None
+        }
+    };
+    let _ = tx.send(state(msg));
+}
+
 #[derive(Debug, Clone)]
 pub enum NetEvent {
     Snapshot(NetworkSnapshot, Option<String>),
@@ -532,83 +550,33 @@ impl NetworkWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-net".into())
             .spawn(move || {
+                let state = |msg| NetEvent::Snapshot(network::query_network_snapshot(false), msg);
+                let done = |res| report(&ev_tx, res, NetEvent::Error, state);
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         NetCmd::Refresh { rescan } => {
                             let snap = network::query_network_snapshot(rescan);
                             let _ = ev_tx.send(NetEvent::Snapshot(snap, None));
                         }
-                        NetCmd::SetWifi(en) => match network::set_wifi_enabled(en) {
-                            Ok(msg) => {
-                                thread::sleep(Duration::from_millis(350));
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
+                        NetCmd::SetWifi(en) => {
+                            let res = network::set_wifi_enabled(en);
+                            thread::sleep(Duration::from_millis(350));
+                            done(res);
+                        }
                         NetCmd::ConnectWifi { ssid, password } => {
                             let res = match password.as_deref() {
                                 Some(pw) => network::connect_wifi_with_new_key(&ssid, pw),
                                 None => network::connect_wifi(&ssid, None),
                             };
-                            match res {
-                                Ok(msg) => {
-                                    let snap = network::query_network_snapshot(false);
-                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                                }
-                                Err(error) => {
-                                    let _ = ev_tx.send(NetEvent::WifiFailed { ssid, error });
-                                }
-                            }
+                            let failed = |error| NetEvent::WifiFailed { ssid, error };
+                            report(&ev_tx, res, failed, state);
                         }
-                        NetCmd::DisconnectDevice(dev) => match network::disconnect_device(&dev) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
-                        NetCmd::ActivateConn(id) => match network::activate_connection(&id) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
-                        NetCmd::DeactivateConn(id) => match network::deactivate_connection(&id) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
-                        NetCmd::DeleteConn(id) => match network::delete_connection(&id) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
+                        NetCmd::DisconnectDevice(dev) => done(network::disconnect_device(&dev)),
+                        NetCmd::ActivateConn(id) => done(network::activate_connection(&id)),
+                        NetCmd::DeactivateConn(id) => done(network::deactivate_connection(&id)),
+                        NetCmd::DeleteConn(id) => done(network::delete_connection(&id)),
                         NetCmd::SetAutoconnect(id, en) => {
-                            match network::set_connection_autoconnect(&id, en) {
-                                Ok(msg) => {
-                                    let snap = network::query_network_snapshot(false);
-                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(NetEvent::Error(e));
-                                }
-                            }
+                            done(network::set_connection_autoconnect(&id, en))
                         }
                         NetCmd::LoadConnIp4(uuid) => {
                             let (method, addr, gateway, dns) = network::query_connection_ip4(&uuid);
@@ -626,31 +594,14 @@ impl NetworkWorker {
                             addr,
                             gateway,
                             dns,
-                        } => {
-                            match network::set_connection_ip4(&uuid, manual, &addr, &gateway, &dns)
-                            {
-                                Ok(msg) => {
-                                    let snap = network::query_network_snapshot(false);
-                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(NetEvent::Error(e));
-                                }
-                            }
-                        }
+                        } => done(network::set_connection_ip4(
+                            &uuid, manual, &addr, &gateway, &dns,
+                        )),
                         NetCmd::ToggleHotspot {
                             enable,
                             ssid,
                             password,
-                        } => match network::toggle_hotspot(enable, &ssid, &password) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
+                        } => done(network::toggle_hotspot(enable, &ssid, &password)),
                     }
                 }
             });
@@ -754,6 +705,8 @@ impl BluetoothWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-bt".into())
             .spawn(move || {
+                let state = |msg| BtEvent::Snapshot(bluetooth::query_bluetooth_snapshot(), msg);
+                let done = |res| report(&ev_tx, res, BtEvent::Error, state);
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         BtCmd::Refresh => {
@@ -764,43 +717,14 @@ impl BluetoothWorker {
                             let snap = bluetooth::scan_for_devices(5);
                             let _ = ev_tx.send(BtEvent::Snapshot(snap, None));
                         }
-                        BtCmd::SetPower(on) => match bluetooth::set_powered(on) {
-                            Ok(m) => {
-                                thread::sleep(Duration::from_millis(500));
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
-                        BtCmd::SetDiscoverable(on) => match bluetooth::set_discoverable(on) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
-                        BtCmd::Connect(mac) => match bluetooth::connect_device(&mac) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
-                        BtCmd::Disconnect(mac) => match bluetooth::disconnect_device(&mac) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
+                        BtCmd::SetPower(on) => {
+                            let res = bluetooth::set_powered(on);
+                            thread::sleep(Duration::from_millis(500));
+                            done(res);
+                        }
+                        BtCmd::SetDiscoverable(on) => done(bluetooth::set_discoverable(on)),
+                        BtCmd::Connect(mac) => done(bluetooth::connect_device(&mac)),
+                        BtCmd::Disconnect(mac) => done(bluetooth::disconnect_device(&mac)),
                         BtCmd::Pair(mac) => {
                             let prompts = ev_tx.clone();
                             let notify: bt_agent::Notify = Arc::new(move |ev| {
@@ -813,35 +737,10 @@ impl BluetoothWorker {
                             let _ = ev_tx.send(BtEvent::PairEnded);
                             // The list changes either way: a failed attempt can leave the
                             // device known to BlueZ, a cancelled one removes it again.
-                            let snap = bluetooth::query_bluetooth_snapshot();
-                            match res {
-                                Ok(m) => {
-                                    let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(BtEvent::Snapshot(snap, None));
-                                    let _ = ev_tx.send(BtEvent::Error(e));
-                                }
-                            }
+                            done(res);
                         }
-                        BtCmd::Trust(mac, tr) => match bluetooth::set_trusted(&mac, tr) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
-                        BtCmd::Remove(mac) => match bluetooth::remove_device(&mac) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
+                        BtCmd::Trust(mac, tr) => done(bluetooth::set_trusted(&mac, tr)),
+                        BtCmd::Remove(mac) => done(bluetooth::remove_device(&mac)),
                     }
                 }
             });
@@ -1022,35 +921,17 @@ impl PowerWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-power".into())
             .spawn(move || {
+                let state = |msg| PowerEvent::Snapshot(power::query_power_snapshot(), msg);
+                let done = |res| report(&ev_tx, res, PowerEvent::Error, state);
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         PowerCmd::Refresh => {
                             let _ = ev_tx
                                 .send(PowerEvent::Snapshot(power::query_power_snapshot(), None));
                         }
-                        PowerCmd::SetProfile(p) => match power::set_power_profile(p) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(PowerEvent::Snapshot(
-                                    power::query_power_snapshot(),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(PowerEvent::Error(e));
-                            }
-                        },
+                        PowerCmd::SetProfile(p) => done(power::set_power_profile(p)),
                         PowerCmd::SetChargeLimit(bat, pct) => {
-                            match power::set_charge_limit(&bat, pct) {
-                                Ok(m) => {
-                                    let _ = ev_tx.send(PowerEvent::Snapshot(
-                                        power::query_power_snapshot(),
-                                        Some(m),
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(PowerEvent::Error(e));
-                                }
-                            }
+                            done(power::set_charge_limit(&bat, pct))
                         }
                         PowerCmd::SuspendNow => {
                             if let Err(e) = power::suspend_system() {
@@ -1203,6 +1084,11 @@ impl ToolsWorker {
             .name("vexel-settings-tools".into())
             .spawn(move || {
                 let mut fs_support_sent = false;
+                let apps = |msg| ToolsEvent::DefaultApps(tools::query_default_apps(), msg);
+                let printers =
+                    |msg| ToolsEvent::Printers(tools::query_printers_snapshot(false), msg);
+                let disks = |msg| ToolsEvent::Disks(tools::query_disks_snapshot(), msg);
+                let error = ToolsEvent::Error;
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         ToolsCmd::RefreshApps => {
@@ -1210,17 +1096,7 @@ impl ToolsWorker {
                                 .send(ToolsEvent::DefaultApps(tools::query_default_apps(), None));
                         }
                         ToolsCmd::SetDefaultApp(id, mimes) => {
-                            match tools::set_default_app(&id, &mimes) {
-                                Ok(m) => {
-                                    let _ = ev_tx.send(ToolsEvent::DefaultApps(
-                                        tools::query_default_apps(),
-                                        Some(m),
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(ToolsEvent::Error(e));
-                                }
-                            }
+                            report(&ev_tx, tools::set_default_app(&id, &mimes), error, apps)
                         }
                         ToolsCmd::RefreshPrinters { discover } => {
                             let _ = ev_tx.send(ToolsEvent::Printers(
@@ -1229,51 +1105,17 @@ impl ToolsWorker {
                             ));
                         }
                         ToolsCmd::SetDefaultPrinter(name) => {
-                            match tools::set_default_printer(&name) {
-                                Ok(m) => {
-                                    let _ = ev_tx.send(ToolsEvent::Printers(
-                                        tools::query_printers_snapshot(false),
-                                        Some(m),
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(ToolsEvent::Error(e));
-                                }
-                            }
+                            report(&ev_tx, tools::set_default_printer(&name), error, printers)
                         }
-                        ToolsCmd::TestPage(name) => match tools::print_test_page(&name) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Printers(
-                                    tools::query_printers_snapshot(false),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
-                        ToolsCmd::CancelJob(id) => match tools::cancel_print_job(&id) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Printers(
-                                    tools::query_printers_snapshot(false),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
-                        ToolsCmd::AddPrinterUri(uri) => match tools::add_discovered_printer(&uri) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Printers(
-                                    tools::query_printers_snapshot(false),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
+                        ToolsCmd::TestPage(name) => {
+                            report(&ev_tx, tools::print_test_page(&name), error, printers)
+                        }
+                        ToolsCmd::CancelJob(id) => {
+                            report(&ev_tx, tools::cancel_print_job(&id), error, printers)
+                        }
+                        ToolsCmd::AddPrinterUri(uri) => {
+                            report(&ev_tx, tools::add_discovered_printer(&uri), error, printers)
+                        }
                         ToolsCmd::RefreshDisks => {
                             let _ =
                                 ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), None));
@@ -1283,39 +1125,15 @@ impl ToolsWorker {
                                     .send(ToolsEvent::FsSupport(crate::disks::query_fs_support()));
                             }
                         }
-                        ToolsCmd::MountPart(p) => match tools::mount_partition(&p) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(
-                                    tools::query_disks_snapshot(),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
-                        ToolsCmd::UnmountPart(p) => match tools::unmount_partition(&p) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(
-                                    tools::query_disks_snapshot(),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
-                        ToolsCmd::EjectDisk(p) => match tools::eject_disk(&p) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(
-                                    tools::query_disks_snapshot(),
-                                    Some(m),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
+                        ToolsCmd::MountPart(p) => {
+                            report(&ev_tx, tools::mount_partition(&p), error, disks)
+                        }
+                        ToolsCmd::UnmountPart(p) => {
+                            report(&ev_tx, tools::unmount_partition(&p), error, disks)
+                        }
+                        ToolsCmd::EjectDisk(p) => {
+                            report(&ev_tx, tools::eject_disk(&p), error, disks)
+                        }
                     }
                 }
             });
@@ -1476,6 +1294,16 @@ fn apply_toggle_mute() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_command_reports_the_error_and_then_the_real_state() {
+        let (tx, rx) = crate::waker::channel();
+        let state = |msg: Option<String>| format!("state {msg:?}");
+        report(&tx, Err("blocked".into()), |e| e, state);
+        report(&tx, Ok("on".into()), |e| e, state);
+        let events: Vec<String> = rx.try_iter().collect();
+        assert_eq!(events, ["blocked", "state None", "state Some(\"on\")"]);
+    }
 
     #[test]
     fn loads_bundled_themes_and_host_info() {
