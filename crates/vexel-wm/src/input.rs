@@ -1094,12 +1094,8 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     .and_then(|k| state.window_meta.get(&k))
                     .map(|m| m.id)
                 {
-                    state.notify_shell(&format!(
-                        "window_menu {} {} {}",
-                        wid,
-                        pos.x.round() as i32,
-                        pos.y.round() as i32
-                    ));
+                    let anchor = state.shell_menu_anchor(pos);
+                    state.notify_shell(&format!("window_menu {wid} {anchor}"));
                 }
                 return;
             }
@@ -1202,11 +1198,8 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     state.refresh_toplevel_activation();
                 }
                 if button == BTN_RIGHT {
-                    state.notify_shell(&format!(
-                        "desktop_menu {} {}",
-                        pos.x.round() as i32,
-                        pos.y.round() as i32
-                    ));
+                    let anchor = state.shell_menu_anchor(pos);
+                    state.notify_shell(&format!("desktop_menu {anchor}"));
                 } else if button == BTN_LEFT {
                     state.notify_shell("close_popups");
                 }

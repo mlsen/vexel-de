@@ -552,7 +552,15 @@ impl ShellApp {
         self.rebuild_pinned_entries();
     }
 
-    fn open_desktop_context_menu(&mut self, x: i32, y: i32, qh: &QueueHandle<Self>) {
+    /// The output the WM means by `name`.
+    fn output_by_name(&self, name: &str) -> Option<wl_output::WlOutput> {
+        self.bars
+            .iter()
+            .find(|b| !name.is_empty() && b.output_name == name)
+            .map(|b| b.wl_output.clone())
+    }
+
+    fn open_desktop_context_menu(&mut self, at: &MenuAnchor, qh: &QueueHandle<Self>) {
         let entries = vec![
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.open_terminal"),
@@ -622,8 +630,10 @@ impl ShellApp {
                 action: PopupMenuAction::PowerAction("lock"),
             },
         ];
-        let primary_out = self.bars.first().map(|b| b.wl_output.clone());
-        self.open_popup_menu(entries, x, Some(y), primary_out.as_ref(), qh);
+        let output = self
+            .output_by_name(&at.output)
+            .or_else(|| self.bars.first().map(|b| b.wl_output.clone()));
+        self.open_popup_menu(entries, at.x, Some(at.y), output.as_ref(), qh);
     }
 
     fn close_all_popups(&mut self) {
@@ -2470,6 +2480,25 @@ impl ShellApp {
     }
 }
 
+/// Where the WM asks for a menu: `<x> <y> [<output>]`, relative to that output.
+#[derive(Debug, PartialEq, Eq)]
+struct MenuAnchor {
+    x: i32,
+    y: i32,
+    output: String,
+}
+
+impl MenuAnchor {
+    fn parse(args: &str) -> Option<Self> {
+        let mut parts = args.trim().splitn(3, ' ');
+        Some(Self {
+            x: parts.next()?.parse().ok()?,
+            y: parts.next()?.parse().ok()?,
+            output: parts.next().unwrap_or_default().trim().to_string(),
+        })
+    }
+}
+
 fn load_initial_theme() -> Theme {
     if let Some(theme) = ipc_client::get_theme() {
         return theme;
@@ -2629,23 +2658,17 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.sync_windows_from_wm();
                         app.last_ipc_poll = Instant::now();
                     } else if let Some(rest) = trimmed.strip_prefix("desktop_menu ") {
-                        let mut parts = rest.split_whitespace();
-                        if let (Some(xs), Some(ys)) = (parts.next(), parts.next()) {
-                            if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
-                                app.open_desktop_context_menu(x, y, qh);
-                            }
+                        if let Some(at) = MenuAnchor::parse(rest) {
+                            app.open_desktop_context_menu(&at, qh);
                         }
                     } else if let Some(rest) = trimmed.strip_prefix("window_menu ") {
-                        let mut parts = rest.split_whitespace();
-                        if let (Some(ids), Some(xs), Some(ys)) =
-                            (parts.next(), parts.next(), parts.next())
-                        {
-                            if let (Ok(id), Ok(x), Ok(y)) =
-                                (ids.parse::<u64>(), xs.parse::<i32>(), ys.parse::<i32>())
-                            {
-                                app.sync_windows_from_wm();
-                                app.open_window_context_menu(id, x, Some(y), None, qh);
-                            }
+                        let parsed = rest.split_once(' ').and_then(|(id, at)| {
+                            Some((id.parse::<u64>().ok()?, MenuAnchor::parse(at)?))
+                        });
+                        if let Some((id, at)) = parsed {
+                            app.sync_windows_from_wm();
+                            let output = app.output_by_name(&at.output);
+                            app.open_window_context_menu(id, at.x, Some(at.y), output.as_ref(), qh);
                         }
                     } else if let Some(rest) = trimmed.strip_prefix("osd ") {
                         app.handle_osd_command(rest.trim(), qh);
@@ -3124,6 +3147,22 @@ mod tests {
         sync_window_order(&mut order, &mut wins);
         let ids: Vec<u64> = wins.iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![4, 1, 3, 5]);
+    }
+
+    #[test]
+    fn menu_anchor_names_the_output() {
+        let at = |x, y, output: &str| {
+            Some(MenuAnchor {
+                x,
+                y,
+                output: output.into(),
+            })
+        };
+        assert_eq!(MenuAnchor::parse("300 200 DP-1"), at(300, 200, "DP-1"));
+        assert_eq!(MenuAnchor::parse("-3 0 Virtual 1"), at(-3, 0, "Virtual 1"));
+        assert_eq!(MenuAnchor::parse("300 200"), at(300, 200, ""));
+        assert_eq!(MenuAnchor::parse("300"), None);
+        assert_eq!(MenuAnchor::parse("a b DP-1"), None);
     }
 
     #[test]

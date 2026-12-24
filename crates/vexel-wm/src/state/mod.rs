@@ -879,6 +879,20 @@ impl VexelState {
         self.output_at(self.pointer_location)
     }
 
+    /// `<x> <y> <output>` for a menu the shell opens at `pos`: the shell places its panels
+    /// within one output, so the position is relative to that output.
+    pub fn shell_menu_anchor(&self, pos: Point<f64, Logical>) -> String {
+        let output = self.output_at(pos);
+        let origin = output
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .map(|geo| geo.loc)
+            .unwrap_or_default();
+        let at = pos.to_i32_round::<i32>() - origin;
+        let name = output.map(|o| o.name()).unwrap_or_default();
+        format!("{} {} {name}", at.x, at.y).trim_end().to_string()
+    }
+
     /// Whether the pending screenshot is to be taken while rendering `output`: the output
     /// that was under the pointer when it was requested, or any output if that one is gone.
     pub fn screenshot_wants_output(&self, output: &Output) -> bool {
@@ -4597,6 +4611,23 @@ mod tests {
             None => state.space.element_location(window).unwrap(),
         };
         Rectangle::new(loc, asked_size(window))
+    }
+
+    #[test]
+    fn shell_menus_open_on_the_monitor_that_was_clicked() {
+        let (_ev, _display, mut state) = make_test_state();
+        let first = state.primary_output().unwrap();
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
+        let left = state.space.output_geometry(&second).unwrap().loc.x;
+        assert!(left > 0);
+        assert_eq!(
+            state.shell_menu_anchor((300.0, 200.0).into()),
+            format!("300 200 {}", first.name())
+        );
+        assert_eq!(
+            state.shell_menu_anchor((left as f64 + 300.0, 200.0).into()),
+            "300 200 TEST-2"
+        );
     }
 
     #[test]
