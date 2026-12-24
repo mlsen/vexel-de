@@ -708,12 +708,12 @@ impl EditApp {
                     self.open_selected_search_hit();
                     return false;
                 }
-                Keysym::Up => {
+                Keysym::Up | Keysym::KP_Up => {
                     self.proj_search_sel = self.proj_search_sel.saturating_sub(1);
                     self.dirty = true;
                     return true;
                 }
-                Keysym::Down => {
+                Keysym::Down | Keysym::KP_Down => {
                     if !self.proj_search_result.hits.is_empty() {
                         self.proj_search_sel =
                             (self.proj_search_sel + 1).min(self.proj_search_result.hits.len() - 1);
@@ -985,7 +985,7 @@ impl EditApp {
                     self.dirty = true;
                     return true;
                 }
-                Keysym::Delete => {
+                Keysym::Delete | Keysym::KP_Delete => {
                     if !self.buf_mut().delete_selection() {
                         self.buf_mut().delete_char_under_cursor();
                     }
@@ -1986,20 +1986,21 @@ fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
     active.min(left.saturating_sub(1))
 }
 
+/// The movement of an arrow or page key. With Num Lock off the number pad has them as well.
 fn nav_for_key(sym: Keysym, ctrl: bool) -> Option<Nav> {
     Some(match sym {
-        Keysym::Left if ctrl => Nav::WordPrev,
-        Keysym::Left => Nav::Left,
-        Keysym::Right if ctrl => Nav::WordNext,
-        Keysym::Right => Nav::Right,
-        Keysym::Up => Nav::Up,
-        Keysym::Down => Nav::Down,
-        Keysym::Page_Up => Nav::PageUp,
-        Keysym::Page_Down => Nav::PageDown,
-        Keysym::Home if ctrl => Nav::DocStart,
-        Keysym::Home => Nav::LineStart,
-        Keysym::End if ctrl => Nav::DocEnd,
-        Keysym::End => Nav::LineEnd,
+        Keysym::Left | Keysym::KP_Left if ctrl => Nav::WordPrev,
+        Keysym::Left | Keysym::KP_Left => Nav::Left,
+        Keysym::Right | Keysym::KP_Right if ctrl => Nav::WordNext,
+        Keysym::Right | Keysym::KP_Right => Nav::Right,
+        Keysym::Up | Keysym::KP_Up => Nav::Up,
+        Keysym::Down | Keysym::KP_Down => Nav::Down,
+        Keysym::Page_Up | Keysym::KP_Page_Up => Nav::PageUp,
+        Keysym::Page_Down | Keysym::KP_Page_Down => Nav::PageDown,
+        Keysym::Home | Keysym::KP_Home if ctrl => Nav::DocStart,
+        Keysym::Home | Keysym::KP_Home => Nav::LineStart,
+        Keysym::End | Keysym::KP_End if ctrl => Nav::DocEnd,
+        Keysym::End | Keysym::KP_End => Nav::LineEnd,
         _ => return None,
     })
 }
@@ -2299,7 +2300,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_close, expand_path, pastes_into_text, VimMode};
+    use super::{
+        active_after_close, expand_path, nav_for_key, pastes_into_text, Keysym, Nav, VimMode,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -2321,6 +2324,28 @@ mod tests {
         assert!(pastes_into_text(VimMode::Insert, false));
         assert!(pastes_into_text(VimMode::Visual, true));
         assert!(!pastes_into_text(VimMode::Normal, false));
+    }
+
+    #[test]
+    fn number_pad_without_num_lock_moves_the_cursor() {
+        for (pad, key) in [
+            (Keysym::KP_Left, Keysym::Left),
+            (Keysym::KP_Right, Keysym::Right),
+            (Keysym::KP_Up, Keysym::Up),
+            (Keysym::KP_Down, Keysym::Down),
+            (Keysym::KP_Page_Up, Keysym::Page_Up),
+            (Keysym::KP_Page_Down, Keysym::Page_Down),
+            (Keysym::KP_Home, Keysym::Home),
+            (Keysym::KP_End, Keysym::End),
+        ] {
+            for ctrl in [false, true] {
+                assert!(nav_for_key(pad, ctrl).is_some());
+                assert_eq!(nav_for_key(pad, ctrl), nav_for_key(key, ctrl));
+            }
+        }
+        assert_eq!(nav_for_key(Keysym::KP_End, true), Some(Nav::DocEnd));
+        // With Num Lock on they are digits.
+        assert_eq!(nav_for_key(Keysym::KP_7, false), None);
     }
 
     #[test]
