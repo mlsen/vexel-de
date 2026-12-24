@@ -4622,6 +4622,7 @@ impl FilesApp {
                 chooser_view,
             );
             if let Some(state) = self.dialog.as_mut() {
+                state.kind.fit_list(phys_h as f32, ui_layout_scale(factor));
                 let view = state.kind.view();
                 self.dialog_layout = dialogs::render_dialog(
                     canvas,

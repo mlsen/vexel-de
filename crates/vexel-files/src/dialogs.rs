@@ -227,6 +227,46 @@ fn row_height(row: &DlgRow<'_>, s: f32, inner_w: f32) -> f32 {
     }
 }
 
+const TITLE_PX: f32 = 34.0;
+const BUTTON_PX: f32 = 30.0;
+
+fn rows_height(view: &DialogView<'_>, s: f32, inner_w: f32) -> f32 {
+    view.rows
+        .iter()
+        .map(|r| row_height(r, s, inner_w) + 4.0 * s)
+        .sum()
+}
+
+fn footer_height(view: &DialogView<'_>, s: f32) -> f32 {
+    if view.buttons.is_empty() {
+        8.0 * s
+    } else {
+        (BUTTON_PX + 26.0) * s
+    }
+}
+
+/// How tall a dialog gets in a window of `h` pixels.
+fn max_height(h: f32, s: f32) -> f32 {
+    h - 24.0 * s
+}
+
+/// How many rows the list in `view` can have so that the whole dialog fits into a window of
+/// `h` pixels. A row that does not fit is not drawn at all, nor is what comes after it.
+pub fn fitting_list_rows(view: &DialogView<'_>, h: f32, s: f32) -> usize {
+    let listed: usize = view
+        .rows
+        .iter()
+        .map(|r| match r {
+            DlgRow::List { rows, .. } => *rows,
+            _ => 0,
+        })
+        .sum();
+    let row = LIST_ROW_PX as f32 * s;
+    let others = rows_height(view, s, 0.0) - listed as f32 * row;
+    let free = max_height(h, s) - (TITLE_PX + 10.0) * s - footer_height(view, s) - others;
+    (free / row).max(0.0) as usize
+}
+
 fn rect_f(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect {
         x: x.round() as i32,
@@ -269,19 +309,11 @@ pub fn render_dialog(
     let pad = 16.0 * s;
     let dlg_w = (view.width * s).min(w - 24.0 * s).max(260.0_f32.min(w));
     let inner_w = dlg_w - pad * 2.0;
-    let title_h = 34.0 * s;
-    let btn_h = 30.0 * s;
-    let rows_h: f32 = view
-        .rows
-        .iter()
-        .map(|r| row_height(r, s, inner_w) + 4.0 * s)
-        .sum();
-    let footer_h = if view.buttons.is_empty() {
-        8.0 * s
-    } else {
-        btn_h + 26.0 * s
-    };
-    let dlg_h = (title_h + 10.0 * s + rows_h + footer_h).min(h - 24.0 * s);
+    let title_h = TITLE_PX * s;
+    let btn_h = BUTTON_PX * s;
+    let rows_h = rows_height(view, s, inner_w);
+    let footer_h = footer_height(view, s);
+    let dlg_h = (title_h + 10.0 * s + rows_h + footer_h).min(max_height(h, s));
     let dx = ((w - dlg_w) * 0.5).round();
     let dy = ((h - dlg_h) * 0.5).round();
     let mut layout = DialogLayout {

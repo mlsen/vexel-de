@@ -14,7 +14,7 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 use vexel_ui::{TextInput, TextInputEvent};
 
 use crate::dialogs::{
-    clamp_scroll, BtnKind, DialogView, DlgButton, DlgHit, DlgRow, ListItem, Tone,
+    clamp_scroll, fitting_list_rows, BtnKind, DialogView, DlgButton, DlgHit, DlgRow, ListItem, Tone,
 };
 use crate::fileops::{ConflictChoice, ConflictQuestion, EntryInfo};
 use crate::fs_ops::{format_size, format_timestamp};
@@ -60,7 +60,10 @@ static LAST_FORMAT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub struct ListState {
     pub selected: usize,
     pub scroll: usize,
+    /// Rows drawn at the moment.
     pub rows: usize,
+    /// Rows drawn where the window is tall enough.
+    max_rows: usize,
 }
 
 impl ListState {
@@ -69,6 +72,22 @@ impl ListState {
             selected: 0,
             scroll: 0,
             rows,
+            max_rows: rows,
+        }
+    }
+
+    /// Back to the top, for another set of items.
+    pub fn restart(&mut self) {
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    /// Takes over how many rows fit into the window.
+    pub fn fit(&mut self, fitting: usize, len: usize) {
+        let rows = self.max_rows.min(fitting).max(1);
+        if rows != self.rows {
+            self.rows = rows;
+            self.clamp(len);
         }
     }
 
@@ -954,6 +973,25 @@ fn parent_display(p: &std::path::Path) -> String {
 }
 
 impl DialogKind {
+    /// Shows as many rows of the dialog's list as fit into a window of `h` pixels.
+    pub fn fit_list(&mut self, h: f32, s: f32) {
+        let (fitting, len) = {
+            let view = self.view();
+            let Some(DlgRow::List { items, .. }) =
+                view.rows.iter().find(|r| matches!(r, DlgRow::List { .. }))
+            else {
+                return;
+            };
+            (fitting_list_rows(&view, h, s), items.len())
+        };
+        match self {
+            DialogKind::BatchRename(d) => d.list.fit(fitting, len),
+            DialogKind::OpenWith(d) => d.list.fit(fitting, len),
+            DialogKind::Versions(d) => d.list.fit(fitting, len),
+            _ => {}
+        }
+    }
+
     pub fn view(&self) -> DialogView<'_> {
         match self {
             DialogKind::Compress(d) => compress_view(d),
@@ -1630,12 +1668,12 @@ impl FilesApp {
             DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => return None,
             DlgEvent::Toggle(TOGGLE_SHOW_ALL) => {
                 d.show_all = !d.show_all;
-                d.list = ListState::new(d.list.rows);
+                d.list.restart();
             }
             DlgEvent::Toggle(TOGGLE_REMEMBER) => d.remember = !d.remember,
             DlgEvent::InputChanged => {
                 d.filter = filter;
-                d.list = ListState::new(d.list.rows);
+                d.list.restart();
             }
             DlgEvent::Nav(sym) => {
                 d.list.nav(sym, len);
@@ -1783,6 +1821,41 @@ impl FilesApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_of_new_names_is_seen_in_a_small_window() {
+        let olds: Vec<String> = (0..20).map(|i| format!("{i}.txt")).collect();
+        let mut kind = DialogKind::BatchRename(Box::new(BatchRenameDlg::new("/tmp".into(), olds)));
+        let rows = |kind: &DialogKind| match kind {
+            DialogKind::BatchRename(d) => d.list.rows,
+            _ => unreachable!(),
+        };
+        let theme = vexel_protocol::Theme::from_toml_str(include_str!(
+            "../../../themes/catppuccin-mocha.toml"
+        ))
+        .unwrap();
+        for (h, s) in [(1080.0, 1.75), (620.0, 1.0), (900.0, 1.0)] {
+            kind.fit_list(h, s);
+            let mut canvas = vexel_ui::Canvas::new(1200, h as u32).unwrap();
+            let layout = crate::dialogs::render_dialog(
+                &mut canvas,
+                &mut vexel_ui::TextEngine::new(),
+                &theme,
+                s,
+                &kind.view(),
+                &mut [TextInput::new(), TextInput::new()],
+                None,
+            );
+            let shown = layout
+                .zones
+                .iter()
+                .filter(|(_, hit)| matches!(hit, DlgHit::Item(LIST_MAIN, _)))
+                .count();
+            assert_eq!(shown, rows(&kind));
+            assert!(shown >= 3, "{shown} rows at {h}");
+        }
+        assert_eq!(rows(&kind), 9, "all of them where there is room");
+    }
 
     #[test]
     fn typing_does_not_answer_a_conflict_question() {
