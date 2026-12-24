@@ -31,7 +31,7 @@ let
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    ${pkgs.poppler-utils}/bin/pdftoppm -png -singlefile -f 1 -l 1 -scale-to "$1" -- "$2" "$tmp/page"
+    ${pkgs.poppler-utils}/bin/pdftoppm -cropbox -png -singlefile -f 1 -l 1 -scale-to "$1" -- "$2" "$tmp/page"
     mv "$tmp/page.png" "$3"
   '';
   pdfThumbnailer = pkgs.writeTextDir "share/thumbnailers/vexel-pdf.thumbnailer" ''
