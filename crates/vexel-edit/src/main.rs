@@ -162,11 +162,12 @@ impl EditApp {
         self.project_entries = scan_project_files(&self.project_root, 200);
     }
 
-    fn apply_cfg_to_buffer(buf: &mut EditorBuffer, cfg: &EditAppConfig) {
+    /// `cua` is not taken from `cfg`: the button in the status line changes it for the session.
+    fn apply_cfg_to_buffer(buf: &mut EditorBuffer, cfg: &EditAppConfig, cua: bool) {
         buf.show_numbers = cfg.show_numbers;
         buf.relative_numbers = cfg.relative_numbers;
         buf.trim_trailing_whitespace = cfg.trim_trailing_whitespace;
-        buf.set_cua(cfg.cua_mode);
+        buf.set_cua(cua);
     }
 
     fn apply_app_cfg(&mut self, save: bool) {
@@ -174,7 +175,7 @@ impl EditApp {
         self.cua_mode = self.app_cfg.cua_mode;
         let cfg = self.app_cfg.clone();
         for tab in &mut self.tabs {
-            Self::apply_cfg_to_buffer(tab, &cfg);
+            Self::apply_cfg_to_buffer(tab, &cfg, self.cua_mode);
         }
         if save {
             if let Err(err) = self.app_cfg.save() {
@@ -307,7 +308,7 @@ impl EditApp {
         } else {
             match EditorBuffer::from_file(path.clone()) {
                 Ok(mut buf) => {
-                    Self::apply_cfg_to_buffer(&mut buf, &self.app_cfg);
+                    Self::apply_cfg_to_buffer(&mut buf, &self.app_cfg, self.cua_mode);
                     // Replace a single pristine untitled tab instead of cluttering tabbar
                     if self.tabs.len() == 1
                         && self.tabs[0].path.is_none()
@@ -549,7 +550,7 @@ impl EditApp {
                 } else if let Some(p) = arg {
                     match EditorBuffer::from_file(expand_path(p)) {
                         Ok(mut b) => {
-                            Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
+                            Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                             self.tabs[self.active_tab] = b;
                             self.set_status(vexel_i18n::tf("edit.opened", &[("path", p)]));
                         }
@@ -564,7 +565,7 @@ impl EditApp {
                 } else {
                     EditorBuffer::new_empty()
                 };
-                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
+                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                 self.tabs.push(b);
                 self.active_tab = self.tabs.len() - 1;
                 self.dirty = true;
@@ -739,10 +740,7 @@ impl EditApp {
                 }
                 Keysym::t | Keysym::T => {
                     let mut b = EditorBuffer::new_empty();
-                    Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
-                    if self.cua_mode {
-                        b.mode = VimMode::Insert;
-                    }
+                    Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                     self.tabs.push(b);
                     self.active_tab = self.tabs.len() - 1;
                     self.dirty = true;
@@ -1946,7 +1944,7 @@ impl PointerHandler for EditApp {
                             EditHit::CloseTab(i) => self.close_tab(i, false),
                             EditHit::NewTab => {
                                 let mut b = EditorBuffer::new_empty();
-                                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
+                                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                                 self.tabs.push(b);
                                 self.active_tab = self.tabs.len() - 1;
                                 self.dirty = true;
@@ -2230,7 +2228,7 @@ fn main() {
 
     let app_cfg = EditAppConfig::load();
     for tab in &mut tabs {
-        EditApp::apply_cfg_to_buffer(tab, &app_cfg);
+        EditApp::apply_cfg_to_buffer(tab, &app_cfg, app_cfg.cua_mode);
     }
 
     let mut app = EditApp {
