@@ -5,6 +5,7 @@ pub mod fractional;
 pub mod icons;
 pub mod mem;
 pub mod repeat;
+pub mod scroll;
 pub mod settings_modal;
 pub mod text;
 pub mod wallpaper;
@@ -18,6 +19,7 @@ pub use icons::{
     app_icon_name, builtin_app_icon_name, decode_png_thumbnail, IconLoader, IconPixmap,
 };
 pub use repeat::KeyRepeater;
+pub use scroll::{AxisInput, ScrollAccumulator};
 pub use settings_modal::{SettingRow, SettingsModalHit, SettingsModalState};
 pub use text::{RasterizedGlyph, TextAlign, TextEngine, TextStyle};
 pub use wallpaper::{render_theme_wallpaper, WallpaperPreset};
