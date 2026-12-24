@@ -137,6 +137,8 @@ pub struct WindowMeta {
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
+    /// Minimized by "show desktop", which brings it back again.
+    pub hidden_by_show_desktop: bool,
     /// Being resized at its left or upper edge (see [`ResizeAnchor`]).
     pub resize_anchor: Option<ResizeAnchor>,
     pub foreign_handle: Option<ForeignToplevelHandle>,
@@ -3129,6 +3131,7 @@ impl VexelState {
                 pending_location: None,
                 last_acked_serial: None,
                 resize_anchor: None,
+                hidden_by_show_desktop: false,
                 foreign_handle: None,
                 last_foreign_title: String::new(),
                 last_foreign_app_id: String::new(),
@@ -3289,6 +3292,7 @@ impl VexelState {
         if let Some(key) = Self::window_key(window) {
             if let Some(meta) = self.window_meta.get_mut(&key) {
                 meta.minimized = true;
+                meta.hidden_by_show_desktop = false;
             }
         }
         let next = self
@@ -3307,12 +3311,15 @@ impl VexelState {
         }
     }
 
+    /// Hides all windows of the desktop, or brings back the ones hidden that way. What the
+    /// user minimized by hand stays minimized.
     pub fn show_desktop_toggle(&mut self) {
         let active = self.active_desktop;
         let any_visible = self.space.elements().any(|w| self.window_is_visible(w));
         if any_visible {
             for meta in self.window_meta.values_mut() {
                 if meta.sticky || meta.desktop == active {
+                    meta.hidden_by_show_desktop = !meta.minimized;
                     meta.minimized = true;
                 }
             }
@@ -3322,7 +3329,9 @@ impl VexelState {
             self.notify_shell("windows_changed");
         } else {
             for meta in self.window_meta.values_mut() {
-                if meta.sticky || meta.desktop == active {
+                if (meta.sticky || meta.desktop == active)
+                    && std::mem::take(&mut meta.hidden_by_show_desktop)
+                {
                     meta.minimized = false;
                 }
             }
@@ -3391,6 +3400,7 @@ impl VexelState {
                 pending_location: None,
                 last_acked_serial: None,
                 resize_anchor: None,
+                hidden_by_show_desktop: false,
                 foreign_handle: Some(foreign_handle),
                 last_foreign_title: init_title,
                 last_foreign_app_id: init_app_id,
@@ -3543,7 +3553,9 @@ impl VexelState {
             }
             if let Some(zone) = rule.snap {
                 if rule.floating != Some(true) {
-                    self.snap_window_on_output(window, target_out.as_ref(), zone);
+                    // Not a toggle: a program may have asked to be maximized itself.
+                    self.raise_window(window);
+                    self.apply_snap(window, target_out.as_ref(), zone, false);
                 }
             }
         }
@@ -5102,6 +5114,53 @@ pub(crate) mod tests {
         state.set_window_fullscreen(&window, None, true);
         state.set_window_fullscreen(&window, None, false);
         assert_eq!(destination(&state, &window), dragged_to);
+    }
+
+    #[test]
+    fn a_maximize_rule_does_not_restore_a_window_that_starts_maximized() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let rule = r#"{"app_id":"player","snap":"maximize"}"#;
+        state.config.window_rules = vec![serde_json::from_str(rule).unwrap()];
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        // xdg_toplevel.set_maximized before the program says what it is called.
+        client.send(wire_msg(toplevel, 9, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+        // xdg_toplevel.set_app_id("player")
+        client.send(wire_msg(toplevel, 3, &wire_str("player")));
+        client.send(wire_msg(toplevel - 2, 6, &[]));
+        pump(&mut display, &mut state);
+        assert!(meta_of(&state, &window).rules_applied);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+        assert!(is_maximized(&window));
+    }
+
+    #[test]
+    fn show_desktop_brings_back_only_what_it_hid() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, a) = client.toplevel(&mut display, &mut state);
+        let (_, b) = client.toplevel(&mut display, &mut state);
+        let hidden = |state: &VexelState| [&a, &b].map(|w| meta_of(state, w).minimized);
+        state.minimize_window(&a);
+        state.show_desktop_toggle();
+        assert_eq!(hidden(&state), [true, true]);
+        state.show_desktop_toggle();
+        assert_eq!(hidden(&state), [true, false]);
+
+        // Hidden together, then one of them opened and minimized by hand.
+        state.focus_window(&a, smithay::utils::SERIAL_COUNTER.next_serial());
+        state.show_desktop_toggle();
+        state.focus_window(&a, smithay::utils::SERIAL_COUNTER.next_serial());
+        state.minimize_window(&a);
+        state.show_desktop_toggle();
+        assert_eq!(hidden(&state), [true, false]);
+
+        // All minimized by hand: there is nothing to bring back.
+        state.minimize_window(&b);
+        state.show_desktop_toggle();
+        assert_eq!(hidden(&state), [true, true]);
     }
 
     #[test]
