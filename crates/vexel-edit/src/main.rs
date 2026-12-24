@@ -55,7 +55,7 @@ use crate::editor::{
     SaveConflict, SearchResult, VimMode,
 };
 use crate::settings::SettingsFile;
-use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
+use crate::ui::{DiskChoice, DiskKey, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
 
 /// Listed at once, on the way to opening the sidebar.
 const MAX_SIDEBAR_ENTRIES: usize = 2_000;
@@ -75,8 +75,8 @@ struct PendingSave {
     conflict: SaveConflict,
     path: Option<PathBuf>,
     then_close: bool,
-    /// The button Enter presses if the question is [`SaveConflict::Exists`].
-    focus: ModalFocus,
+    /// The button Enter presses.
+    focus: DiskChoice,
 }
 
 struct EditApp {
@@ -123,6 +123,8 @@ struct EditApp {
 
     cua_mode: bool,
     pending_close: Option<PendingClose>,
+    /// The button Enter presses while `pending_close` asks.
+    close_focus: ModalFocus,
     pending_save: Option<PendingSave>,
     selecting: bool,
     dragging_scrollbar: Option<f32>,
@@ -410,9 +412,7 @@ impl EditApp {
             return;
         }
         if !force && self.tabs[idx].has_unsaved_text() {
-            self.pending_close = Some(PendingClose::Tab(idx));
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask_to_discard(PendingClose::Tab(idx));
             return;
         }
         self.tabs.remove(idx);
@@ -426,12 +426,18 @@ impl EditApp {
 
     fn request_close_window(&mut self) {
         if self.tabs.iter().any(EditorBuffer::has_unsaved_text) {
-            self.pending_close = Some(PendingClose::Window);
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask_to_discard(PendingClose::Window);
         } else {
             self.exit = true;
         }
+    }
+
+    /// Closing `target` loses text for good, so the question starts on Cancel.
+    fn ask_to_discard(&mut self, target: PendingClose) {
+        self.pending_close = Some(target);
+        self.close_focus = ModalFocus::initial(true);
+        self.renderer.hovered_confirm = None;
+        self.dirty = true;
     }
 
     fn execute_pending_close(&mut self) {
@@ -459,9 +465,9 @@ impl EditApp {
                 conflict,
                 path,
                 then_close,
-                // The name was just confirmed with Enter: a second one must not
-                // overwrite a file for good.
-                focus: ModalFocus::initial(true),
+                // Often asked right after an Enter that confirmed the name or `:w`: a second
+                // one must not overwrite a file for good.
+                focus: DiskChoice::Cancel,
             });
             self.renderer.hovered_disk_choice = None;
             self.dirty = true;
@@ -670,37 +676,28 @@ impl EditApp {
 
         // 0. Unsaved Changes Confirmation Modal
         if self.pending_close.is_some() {
-            match sym {
-                Keysym::Escape => {
+            match self.close_focus.handle_keysym(sym.raw()) {
+                ModalKey::Confirm => self.execute_pending_close(),
+                ModalKey::Cancel => {
                     self.pending_close = None;
                     self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.execute_pending_close();
-                }
-                _ => {}
+                ModalKey::Moved => self.dirty = true,
+                ModalKey::Ignored => {}
             }
             return false;
         }
 
         // 0a. Question before saving over something
         if let Some(pending) = self.pending_save.as_mut() {
-            if pending.conflict == SaveConflict::Exists {
-                match pending.focus.handle_keysym(sym.raw()) {
-                    ModalKey::Confirm => self.resolve_pending_save(DiskChoice::Overwrite),
-                    ModalKey::Cancel => self.resolve_pending_save(DiskChoice::Cancel),
-                    ModalKey::Moved => self.dirty = true,
-                    ModalKey::Ignored => {}
+            let can_reload = pending.conflict == SaveConflict::Changed;
+            match pending.focus.handle_key(can_reload, sym) {
+                Some(DiskKey::Answer(choice)) => self.resolve_pending_save(choice),
+                Some(DiskKey::Focus(button)) => {
+                    pending.focus = button;
+                    self.dirty = true;
                 }
-                return false;
-            }
-            // The buffer's own file: Enter overwrites, like Ctrl+S meant.
-            match sym {
-                Keysym::Escape => self.resolve_pending_save(DiskChoice::Cancel),
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.resolve_pending_save(DiskChoice::Overwrite)
-                }
-                _ => {}
+                None => {}
             }
             return false;
         }
@@ -1378,7 +1375,7 @@ impl EditApp {
         };
 
         let save_question = self.pending_save.as_ref().map(|p| match p.conflict {
-            SaveConflict::Changed => SaveQuestion::Changed,
+            SaveConflict::Changed => SaveQuestion::Changed { focus: p.focus },
             SaveConflict::Exists => SaveQuestion::Exists {
                 path: p.path.as_deref().unwrap_or(std::path::Path::new("")),
                 focus: p.focus,
@@ -1401,7 +1398,7 @@ impl EditApp {
             &mut self.cmd_input,
             self.cua_mode,
             self.dragging_scrollbar.is_some(),
-            self.pending_close.is_some(),
+            self.pending_close.map(|_| self.close_focus),
             save_question,
             self.hovered,
             status_now,
@@ -2196,6 +2193,7 @@ fn main() {
         settings_file,
         settings_modal: SettingsModalState::new(),
         pending_close: None,
+        close_focus: ModalFocus::Cancel,
         pending_save: None,
         selecting: false,
         dragging_scrollbar: None,

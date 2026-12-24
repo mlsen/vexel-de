@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use smithay_client_toolkit::seat::keyboard::Keysym;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_choice_modal, draw_confirm_modal, Canvas, Color, ModalFocus, RasterizedGlyph,
-    ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextInputDrawResult,
-    TextStyle, UiRect,
+    draw_choice_modal, draw_confirm_modal, draw_focus_ring, Canvas, Color, ModalFocus,
+    RasterizedGlyph, ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine, TextInput,
+    TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::editor::{
@@ -47,13 +48,14 @@ pub enum EditHit {
     DismissDiskNotice,
 }
 
-/// Asked before a save overwrites something the user has not seen.
+/// Asked before a save overwrites something the user has not seen. Enter presses the button in
+/// `focus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveQuestion<'a> {
     /// Another program changed the file.
-    Changed,
-    /// The new name belongs to another file. Enter presses the button in `focus`.
-    Exists { path: &'a Path, focus: ModalFocus },
+    Changed { focus: DiskChoice },
+    /// The new name belongs to another file.
+    Exists { path: &'a Path, focus: DiskChoice },
 }
 
 /// The ways out of a [`SaveQuestion`].
@@ -62,6 +64,41 @@ pub enum DiskChoice {
     Overwrite,
     Reload,
     Cancel,
+}
+
+/// What a key does while a [`SaveQuestion`] is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskKey {
+    Answer(DiskChoice),
+    /// The ring goes to this button.
+    Focus(DiskChoice),
+}
+
+impl DiskChoice {
+    /// `sym` was pressed with the ring on this button; `can_reload` if the question has all
+    /// three. Enter and Space press it, Tab and the arrows move the ring, Escape cancels.
+    pub fn handle_key(self, can_reload: bool, sym: Keysym) -> Option<DiskKey> {
+        // From left to right.
+        let buttons: &[Self] = if can_reload {
+            &[Self::Cancel, Self::Reload, Self::Overwrite]
+        } else {
+            &[Self::Cancel, Self::Overwrite]
+        };
+        let at = buttons.iter().position(|b| *b == self).unwrap_or(0);
+        let last = buttons.len() - 1;
+        let next = match sym {
+            Keysym::Escape => return Some(DiskKey::Answer(Self::Cancel)),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                return Some(DiskKey::Answer(self))
+            }
+            Keysym::Tab => (at + 1) % buttons.len(),
+            Keysym::ISO_Left_Tab => (at + last) % buttons.len(),
+            Keysym::Left => at.saturating_sub(1),
+            Keysym::Right => (at + 1).min(last),
+            _ => return None,
+        };
+        Some(DiskKey::Focus(buttons[next]))
+    }
 }
 
 pub struct ProjectSearchOverlay<'a> {
@@ -332,7 +369,7 @@ impl EditRenderer {
         cmd_input: &mut TextInput,
         cua_mode: bool,
         dragging_scrollbar: bool,
-        confirm_discard: bool,
+        confirm_discard: Option<ModalFocus>,
         save_question: Option<SaveQuestion<'_>>,
         hovered: Option<EditHit>,
         status_msg: &str,
@@ -1514,7 +1551,7 @@ impl EditRenderer {
         }
 
         // 6. Unsaved Changes Confirmation Modal
-        if confirm_discard {
+        if let Some(focus) = confirm_discard {
             let title = vexel_i18n::t("ux.confirm_unsaved_title");
             let msg = vexel_i18n::t("ux.confirm_unsaved_msg");
             let ok_lbl = vexel_i18n::t("ux.btn_discard");
@@ -1534,6 +1571,7 @@ impl EditRenderer {
                 self.hovered_confirm == Some(true),
                 self.hovered_confirm == Some(false),
             );
+            focus.draw(canvas, rects.0, rects.1, s, theme);
             self.confirm_rects = Some(rects);
         }
 
@@ -1541,7 +1579,7 @@ impl EditRenderer {
         let overwrite_lbl = vexel_i18n::t("edit.disk_overwrite");
         let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
         match save_question {
-            Some(SaveQuestion::Changed) => {
+            Some(SaveQuestion::Changed { focus }) => {
                 let name = buf
                     .path
                     .as_ref()
@@ -1565,6 +1603,12 @@ impl EditRenderer {
                     self.hovered_disk_choice == Some(DiskChoice::Reload),
                     self.hovered_disk_choice == Some(DiskChoice::Cancel),
                 );
+                let focused = match focus {
+                    DiskChoice::Overwrite => overwrite,
+                    DiskChoice::Reload => reload,
+                    DiskChoice::Cancel => cancel,
+                };
+                draw_focus_ring(canvas, focused, s, theme);
                 self.disk_choice_rects = Some((overwrite, Some(reload), cancel));
             }
             Some(SaveQuestion::Exists { path, focus }) => {
@@ -1583,7 +1627,11 @@ impl EditRenderer {
                     self.hovered_disk_choice == Some(DiskChoice::Overwrite),
                     self.hovered_disk_choice == Some(DiskChoice::Cancel),
                 );
-                focus.draw(canvas, overwrite, cancel, s, theme);
+                let focused = match focus {
+                    DiskChoice::Overwrite => overwrite,
+                    _ => cancel,
+                };
+                draw_focus_ring(canvas, focused, s, theme);
                 self.disk_choice_rects = Some((overwrite, None, cancel));
             }
             None => {}
@@ -1623,7 +1671,7 @@ mod tests {
             &mut cmd_input,
             false,
             false,
-            false,
+            None,
             save_question,
             None,
             "",
@@ -1650,7 +1698,7 @@ mod tests {
             &mut TextInput::new(),
             false,
             false,
-            false,
+            None,
             None,
             None,
             "",
@@ -1728,7 +1776,8 @@ mod tests {
 
         // The question before saving: three buttons side by side, inside the window.
         assert_eq!(with_bar.disk_choice_at(450.0, 300.0), None);
-        let asked = render_with(&buf, Some(SaveQuestion::Changed));
+        let focus = DiskChoice::Cancel;
+        let asked = render_with(&buf, Some(SaveQuestion::Changed { focus }));
         let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
         let reload = reload.expect("there is a file to reload");
         assert!(cancel.x >= 0.0 && cancel.x + cancel.w <= reload.x);
@@ -1748,7 +1797,7 @@ mod tests {
             &buf,
             Some(SaveQuestion::Exists {
                 path: Path::new("/tmp/other.txt"),
-                focus: ModalFocus::initial(true),
+                focus,
             }),
         );
         let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
@@ -1760,6 +1809,41 @@ mod tests {
             let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             assert_eq!(asked.disk_choice_at(x, y), Some(choice));
         }
+    }
+
+    #[test]
+    fn enter_alone_never_overwrites_a_changed_file() {
+        use DiskChoice::{Cancel, Overwrite, Reload};
+        use DiskKey::{Answer, Focus};
+        let start = Cancel;
+        for can_reload in [true, false] {
+            for sym in [Keysym::Return, Keysym::KP_Enter, Keysym::space] {
+                assert_eq!(start.handle_key(can_reload, sym), Some(Answer(Cancel)));
+                assert_eq!(
+                    Overwrite.handle_key(can_reload, sym),
+                    Some(Answer(Overwrite))
+                );
+            }
+            let escape = Overwrite.handle_key(can_reload, Keysym::Escape);
+            assert_eq!(escape, Some(Answer(Cancel)));
+            assert_eq!(start.handle_key(can_reload, Keysym::s), None);
+            // Tab goes around, the arrows stop at the ends.
+            let around = Overwrite.handle_key(can_reload, Keysym::Tab);
+            assert_eq!(around, Some(Focus(Cancel)));
+            let back = Cancel.handle_key(can_reload, Keysym::ISO_Left_Tab);
+            assert_eq!(back, Some(Focus(Overwrite)));
+            let end = Overwrite.handle_key(can_reload, Keysym::Right);
+            assert_eq!(end, Some(Focus(Overwrite)));
+        }
+        assert_eq!(Cancel.handle_key(true, Keysym::Right), Some(Focus(Reload)));
+        assert_eq!(
+            Cancel.handle_key(false, Keysym::Tab),
+            Some(Focus(Overwrite))
+        );
+        assert_eq!(
+            Overwrite.handle_key(true, Keysym::Left),
+            Some(Focus(Reload))
+        );
     }
 
     #[test]
