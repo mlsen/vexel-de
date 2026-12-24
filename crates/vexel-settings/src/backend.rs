@@ -224,6 +224,10 @@ pub fn ipc_set_output_config(
     .map(|_| ())
 }
 
+pub fn ipc_reset_output_positions() -> Result<(), String> {
+    send_ipc(IpcMethod::ResetOutputPositions).map(|_| ())
+}
+
 pub fn ipc_reload() -> Result<(), String> {
     send_ipc(IpcMethod::Reload).map(|_| ())
 }

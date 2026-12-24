@@ -65,11 +65,12 @@ use wayland_client::{
 
 use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
-    ipc_list_outputs, ipc_night_light_method, ipc_reload, ipc_set_locale, ipc_set_output_config,
-    ipc_set_output_scale, ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config,
-    read_host_info, settings_socket_path, try_forward_to_running_instance, AudioNetStatus,
-    AudioWorker, BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent,
-    PowerWorker, SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
+    ipc_list_outputs, ipc_night_light_method, ipc_reload, ipc_reset_output_positions,
+    ipc_set_locale, ipc_set_output_config, ipc_set_output_scale, ipc_set_scale, ipc_set_theme,
+    ipc_spawn, load_active_config, read_host_info, settings_socket_path,
+    try_forward_to_running_instance, AudioNetStatus, AudioWorker, BluetoothWorker, BtEvent,
+    HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker, SysControlWorker, ThemeChoice,
+    TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
 use crate::design_b::DropdownId;
 use crate::pages_audio::AudioPageState;
@@ -923,6 +924,8 @@ impl SettingsApp {
                             ocfg.x = None;
                             ocfg.y = None;
                         }
+                        // The compositor also remembers positions that are not in the file.
+                        let _ = ipc_reset_output_positions();
                         self.save_and_apply();
                         self.refresh_wm_state();
                     } else if let Some(anchor) = self
