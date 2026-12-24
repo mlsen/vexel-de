@@ -9,6 +9,8 @@ use vexel_ui::{Color, IconLoader, IconPixmap};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
 
+use crate::notifications::claim_bus_name;
+
 pub type TrayIconPixmap = IconPixmap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -634,9 +636,11 @@ impl TrayWorker {
                 // NEVER freezes all SNI tray icons & context menus for 25–200 seconds!
                 let (conn, owns_watcher) = match zbus::blocking::connection::Builder::session()
                     .map(|b| b.method_timeout(Duration::from_millis(800)))
-                    .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
                     .and_then(|b| b.serve_at("/StatusNotifierWatcher", svc))
                     .and_then(|b| b.build())
+                    .and_then(|c| {
+                        claim_bus_name(&c, "org.kde.StatusNotifierWatcher").map(|()| c)
+                    })
                 {
                     Ok(c) => {
                         info!("registered D-Bus org.kde.StatusNotifierWatcher (SNI System Tray)");

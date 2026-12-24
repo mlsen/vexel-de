@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 
@@ -377,6 +378,23 @@ impl NotificationDaemonHandle {
     }
 }
 
+/// Claims a session bus name for good: neither taken from its owner nor given up to a shell
+/// started later (a nested session, which would leave nobody behind when it ends). A shell
+/// that was just replaced may take a moment to let go of it.
+pub(crate) fn claim_bus_name(conn: &zbus::blocking::Connection, name: &str) -> zbus::Result<()> {
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 1;
+    loop {
+        match conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
+            Err(zbus::Error::NameTaken) if attempt < ATTEMPTS => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            res => return res.map(|_| ()),
+        }
+    }
+}
+
 /// Spawns the `org.freedesktop.Notifications` D-Bus service on a dedicated lightweight thread.
 /// Gracefully stays quiet if another notification daemon (e.g. host Cinnamon in nested mode)
 /// already owns the bus name; local control-socket notifications still work in that case!
@@ -404,9 +422,9 @@ pub fn start_notification_daemon() -> NotificationDaemonHandle {
         .name("vexel-notify-dbus".into())
         .spawn(move || {
             match zbus::blocking::connection::Builder::session()
-                .and_then(|b| b.name("org.freedesktop.Notifications"))
                 .and_then(|b| b.serve_at(NOTIFY_PATH, svc))
                 .and_then(|b| b.build())
+                .and_then(|conn| claim_bus_name(&conn, "org.freedesktop.Notifications").map(|()| conn))
             {
                 Ok(conn) => {
                     info!("registered D-Bus org.freedesktop.Notifications daemon");
