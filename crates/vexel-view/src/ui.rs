@@ -42,6 +42,21 @@ pub enum ViewHit {
     SaveCopy,
 }
 
+/// Question shown over the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    /// Leave the edited image without saving?
+    Discard,
+    /// The file holds more than the image on screen: save a copy instead?
+    CopyInstead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Confirm,
+    Cancel,
+}
+
 pub type DamageBox = (i32, i32, i32, i32);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,8 +174,8 @@ impl Palette {
 pub struct ViewRenderer {
     pub hit_zones: Vec<(Rect, ViewHit)>,
     pub hovered: Option<ViewHit>,
-    pub hovered_confirm: Option<bool>,
-    pub confirm_rects: Option<(UiRect, UiRect)>,
+    pub hovered_answer: Option<Answer>,
+    pub answer_rects: Vec<(UiRect, Answer)>,
     pub render_scale: f32,
     pub viewport_phys: Rect,
 
@@ -183,8 +198,8 @@ impl ViewRenderer {
         Self {
             hit_zones: Vec::new(),
             hovered: None,
-            hovered_confirm: None,
-            confirm_rects: None,
+            hovered_answer: None,
+            answer_rects: Vec::new(),
             render_scale: 2.0,
             viewport_phys: Rect {
                 x: 0,
@@ -233,6 +248,14 @@ impl ViewRenderer {
         None
     }
 
+    /// Button of the open question under a point in buffer pixels.
+    pub fn answer_at(&self, px: f32, py: f32) -> Option<Answer> {
+        self.answer_rects
+            .iter()
+            .find(|(r, _)| r.contains(px, py))
+            .map(|(_, a)| *a)
+    }
+
     pub fn viewport_rect_for(w_phys: i32, h_phys: i32, buf_scale: f32) -> Rect {
         let tb_h = (TOOLBAR_H_LOGICAL as f32 * buf_scale).round() as i32;
         let sb_h = (STATUSBAR_H_LOGICAL as f32 * buf_scale).round() as i32;
@@ -266,12 +289,13 @@ impl ViewRenderer {
         show_info: bool,
         exif_tags: &[(String, String)],
         slideshow: bool,
-        confirm_discard: bool,
+        question: Option<Question>,
+        name: &str,
         status_msg: &str,
         buf_scale: f32,
     ) -> RenderDamage {
         self.hit_zones.clear();
-        self.confirm_rects = None;
+        self.answer_rects.clear();
         self.render_scale = buf_scale;
 
         let pal = Palette::from_theme(theme, buf_scale);
@@ -287,7 +311,7 @@ impl ViewRenderer {
         // =====================================================================
         // FAST INCREMENTAL CROP-MODE PIPELINE (pre-rendered bright + dimmed base)
         // =====================================================================
-        if crop_mode && !confirm_discard {
+        if crop_mode && question.is_none() {
             if let Some(img) = current_img {
                 let vp_key = ViewportCacheKey {
                     w: w_u32,
@@ -580,12 +604,22 @@ impl ViewRenderer {
             status_msg,
         );
 
-        if confirm_discard {
-            let title = vexel_i18n::t("ux.confirm_unsaved_title");
-            let msg = vexel_i18n::t("ux.confirm_unsaved_msg");
-            let ok_lbl = vexel_i18n::t("ux.btn_discard");
-            let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
-            let rects = draw_confirm_modal(
+        if let Some(question) = question {
+            let (title, msg, ok, destructive) = match question {
+                Question::Discard => (
+                    vexel_i18n::t("ux.confirm_unsaved_title"),
+                    vexel_i18n::t("ux.confirm_unsaved_msg"),
+                    vexel_i18n::t("ux.btn_discard"),
+                    true,
+                ),
+                Question::CopyInstead => (
+                    vexel_i18n::t("view.many_images_title"),
+                    vexel_i18n::tf("view.many_images_msg", &[("name", name)]),
+                    vexel_i18n::t("view.btn_save_as_copy"),
+                    false,
+                ),
+            };
+            let (confirm, cancel) = draw_confirm_modal(
                 canvas,
                 text,
                 w as f32,
@@ -594,13 +628,13 @@ impl ViewRenderer {
                 theme,
                 &title,
                 &msg,
-                &ok_lbl,
-                &cancel_lbl,
-                true,
-                self.hovered_confirm == Some(true),
-                self.hovered_confirm == Some(false),
+                &ok,
+                &vexel_i18n::t("ux.btn_cancel"),
+                destructive,
+                self.hovered_answer == Some(Answer::Confirm),
+                self.hovered_answer == Some(Answer::Cancel),
             );
-            self.confirm_rects = Some(rects);
+            self.answer_rects = vec![(confirm, Answer::Confirm), (cancel, Answer::Cancel)];
         }
 
         RenderDamage::Full
@@ -1518,8 +1552,6 @@ fn format_bytes(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn test_theme() -> Theme {
@@ -1531,14 +1563,7 @@ mod tests {
         for px in rgba.as_chunks_mut::<4>().0 {
             *px = [200, 120, 60, 255];
         }
-        DecodedImage {
-            path: PathBuf::from("photo.png"),
-            width: w,
-            height: h,
-            file_size: (w * h * 4) as u64,
-            format_label: "PNG".into(),
-            rgba,
-        }
+        crate::loader::test_image("photo.png", w, h, rgba)
     }
 
     #[test]
@@ -1571,7 +1596,8 @@ mod tests {
             false,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1598,7 +1624,8 @@ mod tests {
             false,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1667,7 +1694,8 @@ mod tests {
             false,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1707,7 +1735,8 @@ mod tests {
             true,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1734,7 +1763,8 @@ mod tests {
             true,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1762,7 +1792,8 @@ mod tests {
             true,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );
@@ -1789,7 +1820,8 @@ mod tests {
             false,
             &[],
             false,
-            false,
+            None,
+            "photo.png",
             "",
             2.0,
         );

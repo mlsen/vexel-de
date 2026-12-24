@@ -1,0 +1,506 @@
+//! Writing images back to disk: over the original, as a copy next to it, or as PNG for the
+//! clipboard. Everything the viewer does not show (EXIF data, colour profile, further
+//! frames or pages) is either carried over or the original is left alone.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use image::codecs::{bmp, gif, ico, jpeg, png, tiff, webp};
+use image::{AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageResult};
+
+use crate::loader::DecodedImage;
+
+/// Visually lossless; the image crate's own default (75) shows blocks after one save.
+const JPEG_QUALITY: u8 = 95;
+/// One JPEG segment holds 65 533 bytes, six of them are the `Exif\0\0` header.
+const MAX_JPEG_EXIF: usize = 65_527;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// The file is an animation or has several pages; writing the one image on screen over
+    /// it would delete the others.
+    ManyImages,
+    Failed(String),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(err: io::Error) -> Self {
+        SaveError::Failed(vexel_i18n::tf(
+            "view.err_save",
+            &[("error", &err.to_string())],
+        ))
+    }
+}
+
+impl From<image::ImageError> for SaveError {
+    fn from(err: image::ImageError) -> Self {
+        SaveError::Failed(vexel_i18n::tf(
+            "view.err_save",
+            &[("error", &err.to_string())],
+        ))
+    }
+}
+
+/// Replaces the file `img` was loaded from. Returns the new file size.
+pub fn overwrite(img: &DecodedImage) -> Result<u64, SaveError> {
+    // Through a symlink, so the link stays one and the file it points to is changed.
+    let dst = fs::canonicalize(&img.path).unwrap_or_else(|_| img.path.clone());
+    let format = img.source.format;
+    if has_many_images(&dst, format).unwrap_or(false) {
+        return Err(SaveError::ManyImages);
+    }
+    let tmp = TempFile::beside(&dst);
+    encode(img, &tmp.0, format)?;
+    if let Ok(meta) = fs::metadata(&dst) {
+        let _ = fs::set_permissions(&tmp.0, meta.permissions());
+    }
+    fs::rename(&tmp.0, &dst)?;
+    Ok(fs::metadata(&dst)?.len())
+}
+
+/// Saves `img` next to its original under a free name. Without edits the file itself is
+/// copied, with all its frames and in its full quality.
+pub fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
+    let format = match img.source.format {
+        // An icon file holds small sizes only.
+        ImageFormat::Ico if edited => ImageFormat::Png,
+        other => other,
+    };
+    let tmp = TempFile::beside(&img.path);
+    if edited {
+        encode(img, &tmp.0, format)?;
+    } else {
+        fs::copy(&img.path, &tmp.0)?;
+    }
+    loop {
+        let dst = edited_copy_path(&img.path, format != img.source.format);
+        // Claims the name, so the rename below can never replace a file of the user.
+        match File::options().write(true).create_new(true).open(&dst) {
+            Ok(_) => {
+                if let Err(err) = fs::rename(&tmp.0, &dst) {
+                    let _ = fs::remove_file(&dst);
+                    return Err(err.into());
+                }
+                return Ok(dst);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+pub fn write_png(img: &DecodedImage, dst: &Path) -> Result<(), SaveError> {
+    let tmp = TempFile::beside(dst);
+    encode(img, &tmp.0, ImageFormat::Png)?;
+    fs::rename(&tmp.0, dst)?;
+    Ok(())
+}
+
+/// Free name for an edited copy. `as_png` when the copy cannot have the original's type.
+fn edited_copy_path(original: &Path, as_png: bool) -> PathBuf {
+    let parent = original.parent().unwrap_or_else(|| Path::new("."));
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".into());
+    let ext = original
+        .extension()
+        .filter(|_| !as_png)
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_else(|| if as_png { ".png".into() } else { String::new() });
+    let mut path = parent.join(format!("{stem}_edited{ext}"));
+    let mut n = 2;
+    while path.symlink_metadata().is_ok() {
+        path = parent.join(format!("{stem}_edited_{n}{ext}"));
+        n += 1;
+    }
+    path
+}
+
+/// Scratch file in the directory of the destination; removed unless it was renamed away.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn beside(dst: &Path) -> Self {
+        Self(dst.with_file_name(format!(".vexel-view-{}.tmp", std::process::id())))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn encode(img: &DecodedImage, dst: &Path, format: ImageFormat) -> Result<(), SaveError> {
+    let mut out = BufWriter::new(File::create(dst)?);
+    encode_to(img, &mut out, format)?;
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    // On disk before the rename makes it the only copy.
+    file.sync_all()?;
+    Ok(())
+}
+
+fn encode_to<W: Write + Seek>(
+    img: &DecodedImage,
+    out: &mut W,
+    format: ImageFormat,
+) -> ImageResult<()> {
+    match format {
+        ImageFormat::Jpeg => {
+            // JPEG has no transparency.
+            let rgb: Vec<u8> = img
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            let enc = jpeg::JpegEncoder::new_with_quality(out, JPEG_QUALITY);
+            write_with_metadata(enc, img, format, &rgb, ExtendedColorType::Rgb8)
+        }
+        ImageFormat::WebP => write_rgba(webp::WebPEncoder::new_lossless(out), img, format),
+        ImageFormat::Tiff => write_rgba(tiff::TiffEncoder::new(out), img, format),
+        ImageFormat::Bmp => write_rgba(bmp::BmpEncoder::new(out), img, format),
+        ImageFormat::Ico => write_rgba(ico::IcoEncoder::new(out), img, format),
+        ImageFormat::Gif => {
+            let mut enc = gif::GifEncoder::new(out);
+            enc.encode(&img.rgba, img.width, img.height, ExtendedColorType::Rgba8)
+        }
+        _ => write_rgba(png::PngEncoder::new(out), img, format),
+    }
+}
+
+fn write_rgba(enc: impl ImageEncoder, img: &DecodedImage, format: ImageFormat) -> ImageResult<()> {
+    write_with_metadata(enc, img, format, &img.rgba, ExtendedColorType::Rgba8)
+}
+
+fn write_with_metadata(
+    mut enc: impl ImageEncoder,
+    img: &DecodedImage,
+    format: ImageFormat,
+    pixels: &[u8],
+    color: ExtendedColorType,
+) -> ImageResult<()> {
+    // Encoders without support for one of them say so; the image matters more.
+    if let Some(exif) = img.source.exif.as_deref().and_then(exif_for_edited) {
+        if format != ImageFormat::Jpeg || exif.len() <= MAX_JPEG_EXIF {
+            let _ = enc.set_exif_metadata(exif);
+        }
+    }
+    if let Some(icc) = &img.source.icc {
+        // A grey or CMYK profile does not fit the RGB pixels written here.
+        if icc.get(16..20) == Some(b"RGB ") {
+            let _ = enc.set_icc_profile(icc.clone());
+        }
+    }
+    enc.write_image(pixels, img.width, img.height, color)
+}
+
+/// The original's EXIF block adjusted to edited pixels: they are stored upright, so the
+/// orientation becomes "normal", and the embedded preview (which still shows the image
+/// before rotating or cropping) is erased. Everything else keeps its place.
+fn exif_for_edited(exif: &[u8]) -> Option<Vec<u8>> {
+    let mut out = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif).to_vec();
+    let le = match out.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let ifd0 = uint(&out, 4, 4, le)?;
+    let count = uint(&out, ifd0, 2, le)?;
+    for i in 0..count {
+        let entry = ifd0 + 2 + i * 12;
+        if uint(&out, entry, 2, le)? == 0x0112 {
+            let normal: [u8; 4] = if le { [1, 0, 0, 0] } else { [0, 1, 0, 0] };
+            out.get_mut(entry + 8..entry + 12)?.copy_from_slice(&normal);
+        }
+    }
+    let next = ifd0 + 2 + count * 12;
+    let preview_ifd = uint(&out, next, 4, le).unwrap_or(0);
+    if preview_ifd != 0 {
+        let field = |tag: usize| {
+            (0..uint(&out, preview_ifd, 2, le)?)
+                .map(|i| preview_ifd + 2 + i * 12)
+                .find(|&entry| uint(&out, entry, 2, le) == Some(tag))
+                .and_then(|entry| uint(&out, entry + 8, 4, le))
+        };
+        let (start, len) = (field(0x0201).unwrap_or(0), field(0x0202).unwrap_or(0));
+        if let Some(preview) = out.get_mut(start..start.saturating_add(len)) {
+            preview.fill(0);
+        }
+        out.get_mut(next..next + 4)?.fill(0);
+    }
+    Some(out)
+}
+
+/// Reads an unsigned number of `len` bytes.
+fn uint(data: &[u8], off: usize, len: usize, le: bool) -> Option<usize> {
+    let bytes = data.get(off..off.checked_add(len)?)?;
+    let fold = |acc: u64, b: &u8| (acc << 8) | u64::from(*b);
+    let val = if le {
+        bytes.iter().rev().fold(0, fold)
+    } else {
+        bytes.iter().fold(0, fold)
+    };
+    usize::try_from(val).ok()
+}
+
+/// Whether the file holds more than the one image the viewer shows: an animation, pages of
+/// a TIFF, or the sizes of an icon.
+fn has_many_images(path: &Path, format: ImageFormat) -> ImageResult<bool> {
+    let mut file = BufReader::new(File::open(path)?);
+    Ok(match format {
+        ImageFormat::Gif => {
+            gif::GifDecoder::new(file)?
+                .into_frames()
+                .take(2)
+                .filter(Result::is_ok)
+                .count()
+                > 1
+        }
+        ImageFormat::WebP => webp::WebPDecoder::new(file)?.has_animation(),
+        ImageFormat::Png => png::PngDecoder::new(file)?.is_apng()?,
+        ImageFormat::Ico => {
+            let mut head = [0u8; 6];
+            file.read_exact(&mut head)?;
+            uint(&head, 4, 2, true).is_some_and(|n| n > 1)
+        }
+        ImageFormat::Tiff => tiff_has_many_pages(&mut file)?,
+        _ => false,
+    })
+}
+
+/// Follows the first directory of a TIFF (or BigTIFF) to the offset of the next one.
+fn tiff_has_many_pages(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head)?;
+    let le = &head[..2] == b"II";
+    let big = uint(&head, 2, 2, le) == Some(43);
+    let (first_at, offset_len, count_len, entry_len) = if big {
+        (8, 8, 8, 20u64)
+    } else {
+        (4, 4, 2, 12u64)
+    };
+    let mut number_at = |pos: u64, len: usize| -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..len])?;
+        Ok(uint(&buf[..len], 0, len, le).unwrap_or(0) as u64)
+    };
+    let first = number_at(first_at, offset_len)?;
+    let entries = number_at(first, count_len)?;
+    let next = entries
+        .checked_mul(entry_len)
+        .and_then(|n| n.checked_add(first)?.checked_add(count_len as u64))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(number_at(next, offset_len)? != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::{decode_image_file, test_dir};
+    use image::{ImageDecoder, ImageReader};
+
+    /// EXIF block with maker "VEXEL", orientation 6 and an embedded preview "PREVIEW!".
+    fn exif() -> Vec<u8> {
+        let mut t = b"MM\0*\0\0\0\x08\0\x02".to_vec();
+        t.extend_from_slice(&[0x01, 0x0F, 0, 2, 0, 0, 0, 6, 0, 0, 0, 68]);
+        t.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0]);
+        t.extend_from_slice(&38u32.to_be_bytes());
+        assert_eq!(t.len(), 38);
+        t.extend_from_slice(&[0, 2]);
+        t.extend_from_slice(&[0x02, 0x01, 0, 4, 0, 0, 0, 1, 0, 0, 0, 74]);
+        t.extend_from_slice(&[0x02, 0x02, 0, 4, 0, 0, 0, 1, 0, 0, 0, 8]);
+        t.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(t.len(), 68);
+        t.extend_from_slice(b"VEXEL\0PREVIEW!");
+        t
+    }
+
+    fn icc() -> Vec<u8> {
+        let mut p = vec![7u8; 300];
+        p[16..20].copy_from_slice(b"RGB ");
+        p
+    }
+
+    fn write_photo(path: &Path) {
+        // Fine colour noise: the kind of content low JPEG quality ruins.
+        let rgb: Vec<u8> = (0..96 * 64 * 3u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 25) as u8 + 60)
+            .collect();
+        let mut enc = jpeg::JpegEncoder::new_with_quality(File::create(path).unwrap(), 98);
+        enc.set_exif_metadata(exif()).unwrap();
+        enc.set_icc_profile(icc()).unwrap();
+        enc.write_image(&rgb, 96, 64, ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+
+    fn mean_diff(a: &DecodedImage, b: &DecodedImage) -> f64 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let sum: u64 = a
+            .rgba
+            .iter()
+            .zip(b.rgba.iter())
+            .map(|(x, y)| u64::from(x.abs_diff(*y)))
+            .sum();
+        sum as f64 / a.rgba.len() as f64
+    }
+
+    #[test]
+    fn saved_photo_keeps_metadata_and_quality() {
+        let dir = test_dir("save-jpeg");
+        let path = dir.join("photo.jpg");
+        write_photo(&path);
+        let mut img = decode_image_file(&path).unwrap();
+        assert_eq!((img.width, img.height), (64, 96), "shown upright");
+        img.rotate_90_cw();
+        let size = overwrite(&img).unwrap();
+        assert_eq!(size, fs::metadata(&path).unwrap().len());
+
+        let again = decode_image_file(&path).unwrap();
+        let diff = mean_diff(&img, &again);
+        assert!(diff < 5.0, "average difference {diff}");
+        assert_eq!(again.source.icc.as_deref(), Some(icc().as_slice()));
+        let kept = again.source.exif.clone().unwrap();
+        assert_eq!(kept.len(), exif().len());
+        assert!(kept.windows(5).any(|w| w == b"VEXEL"));
+        assert_eq!(uint(&kept, 30, 2, false), Some(1), "orientation is normal");
+        assert!(
+            !kept.windows(8).any(|w| w == b"PREVIEW!"),
+            "preview of the image before the edit is gone"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_of_other_colour_space_is_left_out() {
+        let dir = test_dir("save-icc");
+        let path = dir.join("photo.jpg");
+        write_photo(&path);
+        let mut img = decode_image_file(&path).unwrap();
+        let mut cmyk = icc();
+        cmyk[16..20].copy_from_slice(b"CMYK");
+        std::sync::Arc::make_mut(&mut img.source).icc = Some(cmyk);
+        overwrite(&img).unwrap();
+        assert_eq!(decode_image_file(&path).unwrap().source.icc, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_exif_never_panics() {
+        assert_eq!(exif_for_edited(b""), None);
+        assert_eq!(exif_for_edited(b"garbage"), None);
+        let full = exif();
+        for n in 0..full.len() {
+            let _ = exif_for_edited(&full[..n]);
+        }
+        let mut wild = full.clone();
+        wild[4..8].fill(0xFF);
+        let _ = exif_for_edited(&wild);
+        let with_header = [b"Exif\0\0".as_slice(), &full].concat();
+        assert_eq!(exif_for_edited(&with_header), exif_for_edited(&full));
+    }
+
+    fn write_gif(path: &Path, frames: u32) {
+        let mut enc = gif::GifEncoder::new(File::create(path).unwrap());
+        for i in 0..frames {
+            let px = [40 * i as u8, 90, 10, 255].repeat(8 * 4);
+            enc.encode(&px, 8, 4, ExtendedColorType::Rgba8).unwrap();
+        }
+    }
+
+    #[test]
+    fn animation_is_never_overwritten_with_one_frame() {
+        let dir = test_dir("save-gif");
+        let path = dir.join("anim.gif");
+        write_gif(&path, 3);
+        let before = fs::read(&path).unwrap();
+        let mut img = decode_image_file(&path).unwrap();
+        img.flip_horizontal();
+        assert_eq!(overwrite(&img), Err(SaveError::ManyImages));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // The edited frame goes into a copy; without edits the copy is the whole animation.
+        let edited = save_copy(&img, true).unwrap();
+        assert_eq!(edited, dir.join("anim_edited.gif"));
+        assert!(!has_many_images(&edited, ImageFormat::Gif).unwrap());
+        let plain = save_copy(&img, false).unwrap();
+        assert_eq!(plain, dir.join("anim_edited_2.gif"));
+        assert_eq!(fs::read(&plain).unwrap(), before);
+
+        let single = dir.join("still.gif");
+        write_gif(&single, 1);
+        overwrite(&decode_image_file(&single).unwrap()).unwrap();
+        // Nothing but the images is left behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counts_tiff_pages_and_icon_sizes() {
+        let tiff = |second: u32, le: bool| {
+            let n16 = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let n32 = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let mut t = if le { b"II".to_vec() } else { b"MM".to_vec() };
+            t.extend_from_slice(&n16(42));
+            t.extend_from_slice(&n32(8));
+            t.extend_from_slice(&n16(1));
+            t.extend_from_slice(&[0; 12]);
+            t.extend_from_slice(&n32(second));
+            io::Cursor::new(t)
+        };
+        for le in [true, false] {
+            assert!(!tiff_has_many_pages(&mut tiff(0, le)).unwrap());
+            assert!(tiff_has_many_pages(&mut tiff(26, le)).unwrap());
+        }
+        let mut big = b"II\x2B\0\x08\0\0\0".to_vec();
+        big.extend_from_slice(&16u64.to_le_bytes());
+        big.extend_from_slice(&1u64.to_le_bytes());
+        big.extend_from_slice(&[0; 20]);
+        big.extend_from_slice(&99u64.to_le_bytes());
+        assert!(tiff_has_many_pages(&mut io::Cursor::new(big)).unwrap());
+
+        let dir = test_dir("save-ico");
+        let path = dir.join("app.ico");
+        let px = [9u8; 16 * 16 * 4];
+        let frame = || ico::IcoFrame::as_png(&px, 16, 16, ExtendedColorType::Rgba8).unwrap();
+        ico::IcoEncoder::new(File::create(&path).unwrap())
+            .encode_images(&[frame(), frame()])
+            .unwrap();
+        let img = decode_image_file(&path).unwrap();
+        assert_eq!(overwrite(&img), Err(SaveError::ManyImages));
+        assert_eq!(save_copy(&img, true).unwrap(), dir.join("app_edited.png"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_the_format_the_file_really_has() {
+        let dir = test_dir("save-format");
+        // A PNG with transparency, misnamed as so often.
+        let path = dir.join("logo.jpg");
+        image::RgbaImage::from_pixel(5, 5, image::Rgba([1, 2, 3, 40]))
+            .save_with_format(&path, ImageFormat::Png)
+            .unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let link = dir.join("link.jpg");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let mut img = decode_image_file(&link).unwrap();
+        img.rotate_90_cw();
+        overwrite(&img).unwrap();
+        let reader = ImageReader::open(&path)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap();
+        assert_eq!(reader.format(), Some(ImageFormat::Png));
+        assert!(reader.into_decoder().unwrap().color_type().has_alpha());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

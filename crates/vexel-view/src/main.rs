@@ -5,6 +5,7 @@ mod pdf_layout;
 mod pdf_text;
 mod pdf_ui;
 mod pdf_view;
+mod save;
 mod ui;
 mod waker;
 
@@ -54,12 +55,12 @@ use wayland_client::{
 };
 
 use crate::loader::{
-    decode_image_file, edited_copy_path, parse_basic_exif, scan_folder_images, DecodedImage,
-    ImagePrefetcher,
+    decode_image_file, parse_basic_exif, scan_folder_images, DecodedImage, ImagePrefetcher,
 };
 use crate::pdf_ui::PdfRenderer;
 use crate::pdf_view::PdfView;
-use crate::ui::{RenderDamage, ViewHit, ViewRenderer};
+use crate::save::SaveError;
+use crate::ui::{Answer, Question, RenderDamage, ViewHit, ViewRenderer};
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -68,6 +69,24 @@ enum PendingAction {
     Step(isize),
     Jump(usize),
     Close,
+}
+
+/// A question the user has to answer before anything else happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    /// Discard the edits and go on with the action?
+    Discard(PendingAction),
+    /// The original cannot be overwritten, see [`SaveError::ManyImages`].
+    CopyInstead,
+}
+
+impl Dialog {
+    fn question(self) -> Question {
+        match self {
+            Dialog::Discard(_) => Question::Discard,
+            Dialog::CopyInstead => Question::CopyInstead,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +143,7 @@ struct ViewApp {
     error_msg: Option<String>,
     modified: bool,
     undo_stack: Vec<Arc<DecodedImage>>,
-    pending_action: Option<PendingAction>,
+    dialog: Option<Dialog>,
     fullscreen: bool,
 
     // Viewport transform in physical buffer pixels relative to viewport origin!
@@ -314,9 +333,7 @@ impl ViewApp {
             return;
         }
         if self.modified {
-            self.pending_action = Some(PendingAction::Step(delta));
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask(Dialog::Discard(PendingAction::Step(delta)));
         } else {
             self.step_image(delta);
         }
@@ -327,9 +344,7 @@ impl ViewApp {
             return;
         }
         if self.modified {
-            self.pending_action = Some(PendingAction::Jump(target));
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask(Dialog::Discard(PendingAction::Jump(target)));
         } else {
             self.index = target;
             self.load_current(false);
@@ -338,26 +353,46 @@ impl ViewApp {
 
     fn request_close_window(&mut self) {
         if self.modified {
-            self.pending_action = Some(PendingAction::Close);
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask(Dialog::Discard(PendingAction::Close));
         } else {
             self.exit = true;
         }
     }
 
-    fn execute_pending_action(&mut self) {
-        let Some(act) = self.pending_action.take() else {
+    fn ask(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.renderer.hovered_answer = None;
+        self.held_nav = None;
+        self.dirty = true;
+    }
+
+    fn answer_dialog(&mut self, answer: Answer) {
+        let Some(dialog) = self.dialog.take() else {
             return;
         };
-        match act {
-            PendingAction::Step(d) => self.step_image(d),
-            PendingAction::Jump(idx) => {
+        self.dirty = true;
+        if answer == Answer::Cancel {
+            return;
+        }
+        match dialog {
+            Dialog::Discard(PendingAction::Step(d)) => self.step_image(d),
+            Dialog::Discard(PendingAction::Jump(idx)) => {
                 self.index = idx;
                 self.load_current(false);
             }
-            PendingAction::Close => self.exit = true,
+            Dialog::Discard(PendingAction::Close) => self.exit = true,
+            Dialog::CopyInstead => self.save_copy(),
         }
+    }
+
+    /// File name of the image at the current position (which may still be loading, or may
+    /// have failed to load).
+    fn current_name(&self) -> String {
+        self.images
+            .get(self.index)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -380,7 +415,7 @@ impl ViewApp {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let tmp = clip_dir.join("vexel-view-clipboard.png");
-        if img.save_to(&tmp).is_err() {
+        if save::write_png(img, &tmp).is_err() {
             self.set_status(vexel_i18n::t("ux.copy_failed"));
             return;
         }
@@ -820,11 +855,18 @@ impl ViewApp {
     }
 
     fn save_overwrite(&mut self) {
+        if !self.modified {
+            // Encoding the same pixels again would only cost quality.
+            if self.current_img.is_some() {
+                self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
+            }
+            return;
+        }
         let Some(ref mut img) = self.current_img else {
             return;
         };
         let path = img.path.clone();
-        match img.save_to(&path) {
+        match save::overwrite(img) {
             Ok(new_size) => {
                 // Drop the LRU's reference first so `make_mut` doesn't copy the pixels just
                 // to update the file size.
@@ -833,13 +875,11 @@ impl ViewApp {
                 self.prefetcher.update_cached(Arc::clone(img));
                 self.bump_img_gen();
                 self.modified = false;
-                let fname = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.set_status(vexel_i18n::tf("view.status_saved", &[("name", &fname)]));
+                let name = self.current_name();
+                self.set_status(vexel_i18n::tf("view.status_saved", &[("name", &name)]));
             }
-            Err(e) => self.set_status(e),
+            Err(SaveError::ManyImages) => self.ask(Dialog::CopyInstead),
+            Err(SaveError::Failed(msg)) => self.set_status(msg),
         }
     }
 
@@ -847,22 +887,23 @@ impl ViewApp {
         let Some(ref img) = self.current_img else {
             return;
         };
-        let dst = edited_copy_path(&img.path);
-        match img.save_to(&dst) {
-            Ok(_) => {
+        match save::save_copy(img, self.modified) {
+            Ok(dst) => {
                 // Insert new copy into folder list right after current image!
                 let insert_pos = (self.index + 1).min(self.images.len());
-                self.images.insert(insert_pos, dst.clone());
                 let fname = dst
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                self.images.insert(insert_pos, dst);
                 self.set_status(vexel_i18n::tf(
                     "view.status_copy_saved",
                     &[("name", &fname)],
                 ));
             }
-            Err(e) => self.set_status(e),
+            Err(SaveError::Failed(msg)) => self.set_status(msg),
+            // Only overwriting can fail that way.
+            Err(SaveError::ManyImages) => {}
         }
     }
 
@@ -998,6 +1039,7 @@ impl ViewApp {
         if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
+        let name = self.current_name();
         let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
         let scale = self.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
@@ -1070,7 +1112,8 @@ impl ViewApp {
                 self.show_info,
                 &self.exif_tags,
                 self.slideshow,
-                self.pending_action.is_some(),
+                self.dialog.map(Dialog::question),
+                &name,
                 &self.status_msg,
                 scale,
             );
@@ -1302,15 +1345,10 @@ impl KeyboardHandler for ViewApp {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
 
-        if self.pending_action.is_some() {
+        if self.dialog.is_some() {
             match event.keysym {
-                Keysym::Escape => {
-                    self.pending_action = None;
-                    self.dirty = true;
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.execute_pending_action();
-                }
+                Keysym::Escape => self.answer_dialog(Answer::Cancel),
+                Keysym::Return | Keysym::KP_Enter => self.answer_dialog(Answer::Confirm),
                 _ => {}
             }
             return;
@@ -1498,18 +1536,10 @@ impl PointerHandler for ViewApp {
                     self.pointer_pos = event.position;
                     let px_f = (event.position.0 * bs) as f32;
                     let py_f = (event.position.1 * bs) as f32;
-                    if self.pending_action.is_some() {
-                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
-                            if ok.contains(px_f, py_f) {
-                                Some(true)
-                            } else if cancel.contains(px_f, py_f) {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        });
-                        if next_hov != self.renderer.hovered_confirm {
-                            self.renderer.hovered_confirm = next_hov;
+                    if self.dialog.is_some() {
+                        let next = self.renderer.answer_at(px_f, py_f);
+                        if next != self.renderer.hovered_answer {
+                            self.renderer.hovered_answer = next;
                             self.dirty = true;
                         }
                         continue;
@@ -1613,9 +1643,9 @@ impl PointerHandler for ViewApp {
                         self.shm_full_dirty = true;
                         self.dirty = true;
                     }
-                    if self.renderer.hovered.is_some() || self.renderer.hovered_confirm.is_some() {
+                    if self.renderer.hovered.is_some() || self.renderer.hovered_answer.is_some() {
                         self.renderer.hovered = None;
-                        self.renderer.hovered_confirm = None;
+                        self.renderer.hovered_answer = None;
                         self.dirty = true;
                     }
                 }
@@ -1624,14 +1654,9 @@ impl PointerHandler for ViewApp {
                 } => {
                     let px_f = (event.position.0 * bs) as f32;
                     let py_f = (event.position.1 * bs) as f32;
-                    if self.pending_action.is_some() {
-                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
-                            if ok.contains(px_f, py_f) {
-                                self.execute_pending_action();
-                            } else if cancel.contains(px_f, py_f) {
-                                self.pending_action = None;
-                                self.dirty = true;
-                            }
+                    if self.dialog.is_some() {
+                        if let Some(answer) = self.renderer.answer_at(px_f, py_f) {
+                            self.answer_dialog(answer);
                         }
                         continue;
                     }
@@ -1937,7 +1962,7 @@ fn main() {
         error_msg: None,
         modified: false,
         undo_stack: Vec::new(),
-        pending_action: None,
+        dialog: None,
         fullscreen: false,
         zoom: 1.0,
         pan_x: 0.0,

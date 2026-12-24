@@ -5,7 +5,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
+
+/// What is known about the file besides its pixels; carried over when the image is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceInfo {
+    /// By content, not by file name.
+    pub format: ImageFormat,
+    pub exif: Option<Vec<u8>>,
+    pub icc: Option<Vec<u8>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -14,6 +23,7 @@ pub struct DecodedImage {
     pub height: u32,
     pub file_size: u64,
     pub format_label: String,
+    pub source: Arc<SourceInfo>,
     pub rgba: Vec<u8>,
 }
 
@@ -22,6 +32,7 @@ impl DecodedImage {
         path: PathBuf,
         file_size: u64,
         format_label: String,
+        source: SourceInfo,
         img: DynamicImage,
     ) -> Self {
         // `into_rgba8` reuses the buffer for RGBA sources and frees the source early otherwise.
@@ -33,6 +44,7 @@ impl DecodedImage {
             height,
             file_size,
             format_label,
+            source: Arc::new(source),
             rgba: rgba_img.into_raw(),
         }
     }
@@ -126,49 +138,6 @@ impl DecodedImage {
         self.rgba = out;
         true
     }
-
-    /// Atomically saves the edited RGBA image to `dst` in its matching format (PNG/JPEG/WebP/BMP/TIFF).
-    pub fn save_to(&self, dst: &Path) -> Result<u64, String> {
-        let rgba_img = RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
-            .ok_or_else(|| vexel_i18n::t("view.err_invalid_dims"))?;
-        let dyn_img = DynamicImage::ImageRgba8(rgba_img);
-
-        let fmt = ImageFormat::from_path(dst).unwrap_or(ImageFormat::Png);
-        let tmp_name = format!(
-            ".{}.vexel-tmp",
-            dst.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "image".into())
-        );
-        let tmp_path = dst.with_file_name(tmp_name);
-
-        let save_res = match fmt {
-            ImageFormat::Jpeg => {
-                // JPEG does not support alpha -> convert cleanly to RGB8
-                let rgb = dyn_img.to_rgb8();
-                rgb.save_with_format(&tmp_path, ImageFormat::Jpeg)
-            }
-            ImageFormat::Png
-            | ImageFormat::Bmp
-            | ImageFormat::Tiff
-            | ImageFormat::WebP
-            | ImageFormat::Gif => dyn_img.save_with_format(&tmp_path, fmt),
-            _ => dyn_img.save_with_format(&tmp_path, ImageFormat::Png),
-        };
-
-        if let Err(err) = save_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Speichern fehlgeschlagen: {err}"));
-        }
-
-        fs::rename(&tmp_path, dst).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("Umbenennen fehlgeschlagen: {e}")
-        })?;
-
-        let new_size = fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-        Ok(new_size)
-    }
 }
 
 pub fn is_supported_image_path(path: &Path) -> bool {
@@ -243,6 +212,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .unwrap_or_else(|| "IMG".into());
     const MAX_VIEW_DIM: u32 = 32_768;
     const MAX_VIEW_PIXELS: u64 = 200_000_000;
+    const MAX_DECODED_BYTES: u64 = 1024 * 1024 * 1024;
     let dim_reader = image::ImageReader::open(path)
         .map_err(|e| format!("Datei nicht lesbar: {e}"))?
         .with_guessed_format()
@@ -265,10 +235,21 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_VIEW_DIM);
     limits.max_image_height = Some(MAX_VIEW_DIM);
-    limits.max_alloc = Some(1024 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
     reader.limits(limits);
-    let img = reader
-        .decode()
+    let format = reader.format();
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        return Err(format!("Bild zu groß ({w}x{h})"));
+    }
+    let source = SourceInfo {
+        format: format.unwrap_or(ImageFormat::Png),
+        exif: decoder.exif_metadata().ok().flatten(),
+        icc: decoder.icc_profile().ok().flatten(),
+    };
+    let img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
     // Apply EXIF Orientation (tag 0x0112) so portrait smartphone JPEGs display upright!
     let orientation = parse_basic_exif(path)
@@ -276,7 +257,8 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .find(|(k, _)| k == "Ausrichtung")
         .and_then(|(_, v)| v.parse::<u16>().ok())
         .unwrap_or(1);
-    let mut decoded = DecodedImage::from_dynamic(path.to_path_buf(), file_size, fmt_lbl, img);
+    let mut decoded =
+        DecodedImage::from_dynamic(path.to_path_buf(), file_size, fmt_lbl, source, img);
     // Orientation fix-up on the final RGBA buffer: flips (and 180° = both flips) run in place,
     // only 90° rotations need a second buffer.
     match orientation {
@@ -408,29 +390,6 @@ pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
         pos += 2 + seg_len;
     }
     out
-}
-
-pub fn edited_copy_path(original: &Path) -> PathBuf {
-    let parent = original.parent().unwrap_or_else(|| Path::new("."));
-    let stem = original
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "image".into());
-    let ext = original
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_else(|| ".png".into());
-    let first = parent.join(format!("{stem}_edited{ext}"));
-    if !first.exists() {
-        return first;
-    }
-    for i in 2..1000 {
-        let next = parent.join(format!("{stem}_edited_{i}{ext}"));
-        if !next.exists() {
-            return next;
-        }
-    }
-    parent.join(format!("{stem}_copy{ext}"))
 }
 
 /// Work list of the decode thread. The main thread replaces `pending` wholesale on every
@@ -592,6 +551,33 @@ impl ImagePrefetcher {
     }
 }
 
+/// Empty scratch directory of one test.
+#[cfg(test)]
+pub fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vexel-view-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// An image that was never on disk.
+#[cfg(test)]
+pub fn test_image(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> DecodedImage {
+    DecodedImage {
+        path: PathBuf::from(path),
+        width,
+        height,
+        file_size: rgba.len() as u64,
+        format_label: "PNG".into(),
+        source: Arc::new(SourceInfo {
+            format: ImageFormat::Png,
+            exif: None,
+            icc: None,
+        }),
+        rgba,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,16 +611,9 @@ mod tests {
         assert!(pf.in_flight.is_empty());
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("vexel-view-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn folder_scan_always_lands_on_the_requested_file() {
-        let dir = temp_dir("scan");
+        let dir = test_dir("scan");
         for name in ["b.png", "A.JPG", "c.webp", "notes.txt", "scan"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
@@ -673,14 +652,7 @@ mod tests {
     #[test]
     fn rotates_and_flips_pixels_losslessly() {
         // 2x1 image: [Red, Blue]
-        let mut img = DecodedImage {
-            path: PathBuf::from("test.png"),
-            width: 2,
-            height: 1,
-            file_size: 8,
-            format_label: "PNG".into(),
-            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
-        };
+        let mut img = test_image("test.png", 2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
         img.flip_horizontal();
         assert_eq!(&img.rgba[0..4], &[0, 0, 255, 255]);
         assert_eq!(&img.rgba[4..8], &[255, 0, 0, 255]);
@@ -715,14 +687,7 @@ mod tests {
                 rgba.extend_from_slice(&[x * 50, y * 100, 12, 255]);
             }
         }
-        let mut img = DecodedImage {
-            path: PathBuf::from("a.png"),
-            width: 4,
-            height: 2,
-            file_size: 32,
-            format_label: "PNG".into(),
-            rgba,
-        };
+        let mut img = test_image("a.png", 4, 2, rgba);
         assert!(img.crop(1, 0, 2, 2));
         assert_eq!((img.width, img.height), (2, 2));
         // Top-left cropped pixel was (1, 0) -> R=50, G=0
