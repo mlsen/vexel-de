@@ -10,6 +10,9 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle};
 
 use crate::ui::Rect;
 
+/// Height of a list row in logical pixels.
+pub const LIST_ROW_PX: f64 = 30.0;
+
 /// What a click inside a dialog hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DlgHit {
@@ -205,7 +208,7 @@ fn row_height(row: &DlgRow<'_>, s: f32, inner_w: f32) -> f32 {
         DlgRow::Field(..) => 22.0 * s,
         DlgRow::Input { .. } => 54.0 * s,
         DlgRow::Toggle { .. } => 30.0 * s,
-        DlgRow::List { rows, .. } => (*rows as f32) * 30.0 * s + 4.0 * s,
+        DlgRow::List { rows, .. } => (*rows as f32) * LIST_ROW_PX as f32 * s + 4.0 * s,
         DlgRow::Progress(_) => 18.0 * s,
         DlgRow::Image(img, max_h) => {
             if img.width == 0 || img.height == 0 {
@@ -464,7 +467,7 @@ pub fn render_dialog(
             } => {
                 canvas.fill_rounded_rect(x0, cy, inner_w, rh, r_sm, pal.bg);
                 canvas.stroke_rounded_rect(x0, cy, inner_w, rh, r_sm, line_t, pal.border);
-                let item_h = 30.0 * s;
+                let item_h = LIST_ROW_PX as f32 * s;
                 let mut iy = cy + 2.0 * s;
                 for (idx, item) in items.iter().enumerate().skip(*scroll).take(*rows) {
                     let hit = DlgHit::Item(*id, idx);

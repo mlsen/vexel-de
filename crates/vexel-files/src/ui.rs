@@ -373,6 +373,8 @@ pub struct FilesRenderer {
     pub pane_scrollbars: [Option<ScrollbarMetrics>; 2],
     pub visible_rows_per_pane: [usize; 2],
     pub grid_cols_per_pane: [usize; 2],
+    /// Height of one row (of a list or of icons) in buffer pixels.
+    pub row_px_per_pane: [f32; 2],
     pub inline_input_draw: Option<TextInputDrawResult>,
     pub confirm_rects: Option<(UiRect, UiRect)>,
     /// Thumbnails needed for the currently visible viewport (+ 1 prefetch row).
@@ -397,6 +399,7 @@ impl FilesRenderer {
             pane_scrollbars: [None, None],
             visible_rows_per_pane: [18, 18],
             grid_cols_per_pane: [1, 1],
+            row_px_per_pane: [60.0, 60.0],
             inline_input_draw: None,
             confirm_rects: None,
             visible_thumb_requests: Vec::new(),
@@ -2704,6 +2707,7 @@ impl FilesRenderer {
                 let vis_rows = (list_h / row_h.max(1)).max(1) as usize;
                 self.grid_cols_per_pane[p_idx] = 1;
                 self.visible_rows_per_pane[p_idx] = vis_rows;
+                self.row_px_per_pane[p_idx] = row_h as f32;
 
                 let slot_w = (32.0 * s).round() as i32;
                 let slot_h = (22.0 * s).round() as i32;
@@ -3070,6 +3074,7 @@ impl FilesRenderer {
                 let vis_rows = ((list_h - pad_y + gap_y) / (tile_h + gap_y).max(1)).max(1) as usize;
                 self.grid_cols_per_pane[p_idx] = cols;
                 self.visible_rows_per_pane[p_idx] = vis_rows;
+                self.row_px_per_pane[p_idx] = (tile_h + gap_y) as f32;
 
                 // Distribute remaining horizontal slack gently across tiles or center grid cleanly
                 let grid_total_w = (cols as i32) * tile_w + ((cols as i32) - 1).max(0) * gap_x;

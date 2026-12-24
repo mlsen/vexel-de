@@ -75,8 +75,9 @@ use vexel_protocol::{
     app_config_display_path, FilesAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
-    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, InputKey, KeyRepeater, ScrollAccumulator,
+    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
+    TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -858,6 +859,19 @@ impl PaneState {
         }
     }
 
+    /// Scrolls by whole rows; false if the list already is at its end.
+    fn scroll_by(&mut self, rows: i32, vis_rows: usize, cols: usize) -> bool {
+        let max = self
+            .entries
+            .len()
+            .div_ceil(cols.max(1))
+            .saturating_sub(vis_rows);
+        let next = self.scroll.saturating_add_signed(rows as isize).min(max);
+        let moved = next != self.scroll;
+        self.scroll = next;
+        moved
+    }
+
     fn ensure_selected_visible(&mut self, vis_rows: usize, cols: usize) {
         let cols = cols.max(1);
         if vis_rows == 0 || self.entries.is_empty() {
@@ -1062,6 +1076,7 @@ struct FilesApp {
     modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     last_pointer_pos: (f64, f64),
+    scroll: ScrollAccumulator,
     last_click: Option<(Instant, usize, usize)>,
     /// Active mouse drag-and-drop source: `(source_pane_idx, source_paths, press_logical_pos)`
     drag_source: Option<(usize, Vec<PathBuf>, (f64, f64))>,
@@ -5865,30 +5880,25 @@ impl PointerHandler for FilesApp {
                         }
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
                     if self.dialog.is_some() {
-                        let steps = if vertical.discrete != 0 {
-                            vertical.discrete
-                        } else if vertical.absolute.abs() > 0.1 {
-                            vertical.absolute.signum() as i32
-                        } else {
-                            0
-                        };
-                        if steps != 0 {
-                            self.dialog_scroll(steps);
+                        let rows = self.scroll.rows(axis, dialogs::LIST_ROW_PX, 1.0);
+                        if rows != 0 {
+                            self.dialog_scroll(rows);
                         }
                         continue;
                     }
                     if self.net_dialog.is_some() {
+                        self.scroll.reset();
                         continue;
                     }
                     if self.settings_modal.open {
-                        let px_delta = if vertical.discrete != 0 {
-                            (vertical.discrete as f32) * 36.0 * self.renderer.render_scale
-                        } else {
-                            (vertical.absolute as f32) * 2.5 * self.renderer.render_scale
-                        };
-                        if self.settings_modal.scroll_by(px_delta) {
+                        let px = self.scroll.pixels(axis, 36.0) as f32 * self.renderer.render_scale;
+                        if self.settings_modal.scroll_by(px) {
                             self.dirty = true;
                         }
                         continue;
@@ -5901,56 +5911,28 @@ impl PointerHandler for FilesApp {
                         .pane_under(self.last_pointer_pos.0, self.last_pointer_pos.1)
                         .unwrap_or(self.tab().active_pane);
 
-                    // Ctrl + Mouse Wheel: smooth zoom (and seamless List <-> Icons switch!)
+                    // Ctrl + wheel: zoom (and a seamless List <-> Icons switch).
                     if self.modifiers.ctrl {
-                        let zoom_dir = if vertical.discrete != 0 {
-                            if vertical.discrete < 0 {
-                                1
-                            } else {
-                                -1
-                            }
-                        } else if vertical.absolute.abs() > 0.1 {
-                            if vertical.absolute < 0.0 {
-                                1
-                            } else {
-                                -1
-                            }
-                        } else {
-                            0
-                        };
-                        if zoom_dir != 0 {
-                            self.adjust_zoom(p_idx, zoom_dir);
+                        let steps = self.scroll.steps(axis);
+                        for _ in 0..steps.abs() {
+                            self.adjust_zoom(p_idx, -steps.signum());
                         }
                         continue;
                     }
 
                     let is_icons = self.tab().panes[p_idx].view_mode == ViewMode::Icons;
-                    let step_mag = if is_icons { 1 } else { 3 };
-                    let step = if vertical.discrete != 0 {
-                        vertical.discrete * step_mag
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            step_mag
-                        } else {
-                            -step_mag
-                        }
-                    } else {
-                        0
-                    };
-                    if step != 0 {
+                    let row_px =
+                        self.renderer.row_px_per_pane[p_idx] / self.renderer.render_scale.max(0.1);
+                    let per_notch = if is_icons { 1.0 } else { 3.0 };
+                    let rows = self.scroll.rows(axis, row_px as f64, per_notch);
+                    if rows != 0 {
                         let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
                         let cols = if is_icons {
                             self.renderer.grid_cols_per_pane[p_idx].max(1)
                         } else {
                             1
                         };
-                        let pane = &mut self.tab_mut().panes[p_idx];
-                        let total_rows = pane.entries.len().div_ceil(cols);
-                        let max_scroll = total_rows.saturating_sub(vis);
-                        let next =
-                            (pane.scroll as isize + step as isize).clamp(0, max_scroll as isize);
-                        if next as usize != pane.scroll {
-                            pane.scroll = next as usize;
+                        if self.tab_mut().panes[p_idx].scroll_by(rows, vis, cols) {
                             self.dirty = true;
                         }
                     }
@@ -6298,6 +6280,7 @@ fn main() {
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
         last_pointer_pos: (0.0, 0.0),
+        scroll: ScrollAccumulator::default(),
         last_click: None,
         drag_source: None,
         dragging_scrollbar: None,
@@ -6605,6 +6588,25 @@ mod tests {
 
     fn selected(p: &PaneState) -> Vec<String> {
         p.selected_entries().into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends() {
+        let names: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (dir, mut p) = pane_with("scroll", &names);
+        assert!(p.scroll_by(3, 8, 1));
+        assert_eq!(p.scroll, 3);
+        assert!(p.scroll_by(100, 8, 1));
+        assert_eq!(p.scroll, 12);
+        assert!(!p.scroll_by(1, 8, 1));
+        assert!(p.scroll_by(-100, 8, 1));
+        assert_eq!(p.scroll, 0);
+        assert!(!p.scroll_by(-1, 8, 1));
+        // Icons: four in a row make five rows.
+        assert!(p.scroll_by(9, 2, 4));
+        assert_eq!(p.scroll, 3);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
