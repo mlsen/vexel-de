@@ -44,10 +44,9 @@ pub struct EventCoverage {
 }
 
 impl EventCoverage {
-    pub fn all(&self) -> bool {
-        self.net.load(Ordering::Relaxed)
-            && self.bluetooth.load(Ordering::Relaxed)
-            && self.media.load(Ordering::Relaxed)
+    /// Whether everything but network and Bluetooth reports its changes.
+    pub fn quick(&self) -> bool {
+        self.media.load(Ordering::Relaxed)
             && self.audio.load(Ordering::Relaxed)
             && self.power.load(Ordering::Relaxed)
     }

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
@@ -99,47 +99,97 @@ pub struct BtUpdate {
     pub message: Option<(bool, String)>,
 }
 
+/// Commands for the quick worker: nothing here takes longer than a moment.
+#[derive(Debug, PartialEq, Eq)]
 enum SysCmd {
     Refresh,
-    /// Periodic safety-net tick (battery/backlight via sysfs + polling of uncovered sources).
-    IdleTick,
     /// A D-Bus / `pactl subscribe` change notification.
     Event(SysEvent),
     SetVolume(u8),
     ToggleMute,
     ToggleMicMute,
     MediaControl(&'static str),
-    ToggleWifi(bool),
     SetBrightness(u8),
-    ToggleBluetooth(bool),
-    RefreshNetwork {
+    RefreshAudio,
+    SetDefaultSink(String),
+    SetDefaultSource(String),
+    SetPowerProfile(PowerProfile),
+    /// The user switched Wi-Fi or Bluetooth on or off; shown until the result is in.
+    WifiSwitched(bool),
+    BluetoothSwitched(bool),
+    /// What the network and Bluetooth workers read.
+    Network(NetStatus),
+    Bluetooth(BluetoothStatus),
+}
+
+/// `nmcli` commands: connecting can take many seconds.
+#[derive(Debug, PartialEq, Eq)]
+enum NetCmd {
+    Status,
+    Toggle(bool),
+    Refresh {
         rescan: bool,
     },
     ConnectWifi {
         ssid: String,
         password: Option<String>,
     },
-    DisconnectNetDevice(String),
+    DisconnectDevice(String),
     ToggleVpn {
         uuid: String,
         active: bool,
     },
-    RefreshBluetooth {
-        scan: bool,
-    },
-    ConnectBt(String),
-    DisconnectBt(String),
-    PairBt(String),
-    RefreshAudio,
-    SetDefaultSink(String),
-    SetDefaultSource(String),
-    SetPowerProfile(PowerProfile),
 }
 
-/// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
+/// `bluetoothctl` commands: searching and pairing can take many seconds.
+#[derive(Debug, PartialEq, Eq)]
+enum BtCmd {
+    Status,
+    Toggle(bool),
+    Refresh { scan: bool },
+    Connect(String),
+    Disconnect(String),
+    Pair(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetStatus {
+    kind: NetKind,
+    label: String,
+    wifi_enabled: bool,
+}
+
+/// The command queues, one per worker.
+#[derive(Clone)]
+struct Queues {
+    sys: Sender<SysCmd>,
+    net: Sender<NetCmd>,
+    bt: Sender<BtCmd>,
+}
+
+impl Queues {
+    fn event(&self, ev: SysEvent) {
+        match ev {
+            SysEvent::Net => {
+                let _ = self.net.send(NetCmd::Status);
+            }
+            SysEvent::Bluetooth => {
+                let _ = self.bt.send(BtCmd::Status);
+            }
+            _ => {
+                let _ = self.sys.send(SysCmd::Event(ev));
+            }
+        }
+    }
+}
+
+/// Non-blocking background workers so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
 /// the Wayland shell UI thread (keeps slider drag and taskbar clicks silky smooth!).
+///
+/// Network and Bluetooth have a thread each: joining a Wi-Fi or searching for devices takes
+/// seconds, and volume, brightness and media keys must not wait for that.
 pub struct SystemWorker {
-    cmd_tx: Sender<SysCmd>,
+    queues: Queues,
     status_rx: Receiver<SystemStatus>,
     net_rx: Receiver<NetUpdate>,
     bt_rx: Receiver<BtUpdate>,
@@ -148,349 +198,48 @@ pub struct SystemWorker {
 
 impl SystemWorker {
     pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
-        let event_tx = cmd_tx.clone();
+        let (sys_tx, sys_cmds) = mpsc::channel::<SysCmd>();
+        let (net_cmd_tx, net_cmds) = mpsc::channel::<NetCmd>();
+        let (bt_cmd_tx, bt_cmds) = mpsc::channel::<BtCmd>();
         let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
         let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
         let (bt_tx, bt_rx) = mpsc::channel::<BtUpdate>();
         let (audio_tx, audio_rx) = mpsc::channel::<AudioSnapshot>();
+        let queues = Queues {
+            sys: sys_tx,
+            net: net_cmd_tx,
+            bt: bt_cmd_tx,
+        };
+
+        // Change notifications replace periodic nmcli/wpctl/playerctl/bluetoothctl/
+        // powerprofilesctl spawns; sources that cannot be subscribed keep being polled.
+        let coverage: Arc<EventCoverage> = {
+            let queues = queues.clone();
+            sys_events::spawn_watchers(move |ev| queues.event(ev))
+        };
 
         let _ = thread::Builder::new()
             .name("vexel-sys-worker".into())
-            .spawn(move || {
-                // Change notifications replace periodic nmcli/wpctl/playerctl/bluetoothctl/
-                // powerprofilesctl spawns; sources that cannot be subscribed keep being polled.
-                let coverage: Arc<EventCoverage> = {
-                    let tx = event_tx.clone();
-                    sys_events::spawn_watchers(move |ev| {
-                        let _ = tx.send(SysCmd::Event(ev));
-                    })
-                };
-
-                // Initial async status fetch
-                let mut last_bt = read_bluetooth_status();
-                let mut last_status = query_system_status_with_bt(last_bt.clone());
-                let mut idle_tick: u32 = 0;
-                let _ = status_tx.send(last_status.clone());
-                crate::wake::notify();
-
-                loop {
-                    // Explicit user commands and change events still wake immediately (0ms).
-                    let idle_interval = if coverage.all() {
-                        Duration::from_secs(60)
-                    } else {
-                        Duration::from_secs(10)
-                    };
-                    let first = match cmd_rx.recv_timeout(idle_interval) {
-                        Ok(cmd) => Some(cmd),
-                        Err(mpsc::RecvTimeoutError::Timeout) => Some(SysCmd::IdleTick),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    // Signals tend to arrive in bursts (NM state machine, track change):
-                    // give them a moment to coalesce into one refresh.
-                    if matches!(first, Some(SysCmd::Event(_))) {
-                        thread::sleep(Duration::from_millis(150));
-                    }
-
-                    // Coalesce bursts (e.g. rapid volume/brightness slider dragging!)
-                    let mut pending_vol: Option<u8> = None;
-                    let mut pending_bright: Option<u8> = None;
-                    let mut toggle_mute = false;
-                    let mut toggle_mic = false;
-                    let mut media_ctrl: Option<&'static str> = None;
-                    let mut toggle_wifi_arg: Option<bool> = None;
-                    let mut toggle_bt_arg: Option<bool> = None;
-                    let mut want_full_refresh = false;
-                    let mut want_audio_refresh = false;
-                    let mut want_bright_refresh = false;
-                    let mut want_media_refresh = false;
-                    let mut want_net_refresh: Option<bool> = None;
-                    let mut net_connect: Option<(String, Option<String>)> = None;
-                    let mut net_disconnect: Option<String> = None;
-                    let mut vpn_toggle: Option<(String, bool)> = None;
-                    let mut want_bt_refresh: Option<bool> = None;
-                    let mut bt_connect: Option<String> = None;
-                    let mut bt_disconnect: Option<String> = None;
-                    let mut bt_pair: Option<String> = None;
-                    let mut want_audio_snap = false;
-                    let mut set_sink: Option<String> = None;
-                    let mut set_source: Option<String> = None;
-                    let mut set_power_prof: Option<PowerProfile> = None;
-                    let mut idle_tick_req = false;
-                    let mut ev_net = false;
-                    let mut ev_bt = false;
-                    let mut ev_media = false;
-                    let mut ev_audio = false;
-                    let mut ev_power = false;
-
-                    let mut handle = |c: SysCmd| match c {
-                        SysCmd::Refresh => want_full_refresh = true,
-                        SysCmd::IdleTick => idle_tick_req = true,
-                        SysCmd::Event(ev) => match ev {
-                            SysEvent::Net => ev_net = true,
-                            SysEvent::Bluetooth => ev_bt = true,
-                            SysEvent::Media => ev_media = true,
-                            SysEvent::Audio => ev_audio = true,
-                            SysEvent::Power => ev_power = true,
-                            SysEvent::Time => {
-                                crate::time::mark_time_changed();
-                                crate::wake::notify();
-                            }
-                        },
-                        SysCmd::SetVolume(v) => pending_vol = Some(v),
-                        SysCmd::ToggleMute => toggle_mute = !toggle_mute,
-                        SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
-                        SysCmd::MediaControl(act) => media_ctrl = Some(act),
-                        SysCmd::ToggleWifi(cur) => toggle_wifi_arg = Some(cur),
-                        SysCmd::SetBrightness(b) => pending_bright = Some(b),
-                        SysCmd::ToggleBluetooth(cur) => toggle_bt_arg = Some(cur),
-                        SysCmd::RefreshNetwork { rescan } => {
-                            want_net_refresh = Some(want_net_refresh.unwrap_or(false) || rescan);
-                        }
-                        SysCmd::ConnectWifi { ssid, password } => {
-                            net_connect = Some((ssid, password));
-                        }
-                        SysCmd::DisconnectNetDevice(dev) => {
-                            net_disconnect = Some(dev);
-                        }
-                        SysCmd::ToggleVpn { uuid, active } => {
-                            vpn_toggle = Some((uuid, active));
-                        }
-                        SysCmd::RefreshBluetooth { scan } => {
-                            want_bt_refresh = Some(want_bt_refresh.unwrap_or(false) || scan);
-                        }
-                        SysCmd::ConnectBt(mac) => bt_connect = Some(mac),
-                        SysCmd::DisconnectBt(mac) => bt_disconnect = Some(mac),
-                        SysCmd::PairBt(mac) => bt_pair = Some(mac),
-                        SysCmd::RefreshAudio => want_audio_snap = true,
-                        SysCmd::SetDefaultSink(name) => set_sink = Some(name),
-                        SysCmd::SetDefaultSource(name) => set_source = Some(name),
-                        SysCmd::SetPowerProfile(p) => set_power_prof = Some(p),
-                    };
-
-                    if let Some(c) = first {
-                        handle(c);
-                    }
-                    while let Ok(c) = cmd_rx.try_recv() {
-                        handle(c);
-                    }
-
-                    if let Some(pct) = pending_vol {
-                        set_audio_volume_blocking(pct);
-                        want_audio_refresh = true;
-                    }
-                    if let Some(pct) = pending_bright {
-                        set_brightness_blocking(pct);
-                        want_bright_refresh = true;
-                    }
-                    if toggle_mute {
-                        toggle_audio_mute_blocking();
-                        want_audio_refresh = true;
-                    }
-                    if toggle_mic {
-                        toggle_mic_mute_blocking();
-                    }
-                    if let Some(act) = media_ctrl {
-                        let _ =
-                            run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
-                        thread::sleep(Duration::from_millis(120));
-                        want_media_refresh = true;
-                    }
-                    if let Some(cur) = toggle_wifi_arg {
-                        toggle_wifi_blocking(cur);
-                        thread::sleep(Duration::from_millis(350));
-                        want_full_refresh = true;
-                    }
-                    if let Some(cur) = toggle_bt_arg {
-                        toggle_bluetooth_blocking(cur);
-                        // Intel AX/AC Wi-Fi/BT combos (e.g. ThinkPad T590 AC-9560) need ~650ms to power up
-                        thread::sleep(Duration::from_millis(650));
-                        want_full_refresh = true;
-                    }
-
-                    let mut net_msg: Option<(bool, String)> = None;
-                    if let Some((ssid, password)) = net_connect {
-                        match network::connect_wifi(&ssid, password.as_deref()) {
-                            Ok(m) => net_msg = Some((true, m)),
-                            Err(e) => net_msg = Some((false, e)),
-                        }
-                        want_net_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some(dev) = net_disconnect {
-                        match network::disconnect_device(&dev) {
-                            Ok(m) => net_msg = Some((true, m)),
-                            Err(e) => net_msg = Some((false, e)),
-                        }
-                        want_net_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some((uuid, active)) = vpn_toggle {
-                        let res = if active {
-                            network::deactivate_connection(&uuid)
-                        } else {
-                            network::activate_connection(&uuid)
-                        };
-                        match res {
-                            Ok(m) => net_msg = Some((true, m)),
-                            Err(e) => net_msg = Some((false, e)),
-                        }
-                        want_net_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some(rescan) = want_net_refresh {
-                        let snapshot = network::query_network_snapshot(rescan);
-                        let _ = net_tx.send(NetUpdate {
-                            snapshot,
-                            message: net_msg.take(),
-                        });
-                        crate::wake::notify();
-                    }
-
-                    let mut bt_msg: Option<(bool, String)> = None;
-                    if let Some(mac) = bt_connect {
-                        match bluetooth::connect_device(&mac) {
-                            Ok(m) => bt_msg = Some((true, m)),
-                            Err(e) => bt_msg = Some((false, e)),
-                        }
-                        want_bt_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some(mac) = bt_disconnect {
-                        match bluetooth::disconnect_device(&mac) {
-                            Ok(m) => bt_msg = Some((true, m)),
-                            Err(e) => bt_msg = Some((false, e)),
-                        }
-                        want_bt_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some(mac) = bt_pair {
-                        match bluetooth::pair_and_connect(&mac) {
-                            Ok(m) => bt_msg = Some((true, m)),
-                            Err(e) => bt_msg = Some((false, e)),
-                        }
-                        want_bt_refresh = Some(false);
-                        want_full_refresh = true;
-                    }
-                    if let Some(scan) = want_bt_refresh {
-                        let snapshot = if scan {
-                            bluetooth::scan_for_devices(4)
-                        } else {
-                            bluetooth::query_bluetooth_snapshot()
-                        };
-                        let _ = bt_tx.send(BtUpdate {
-                            snapshot,
-                            message: bt_msg.take(),
-                        });
-                        crate::wake::notify();
-                    }
-
-                    if let Some(sink) = set_sink {
-                        let _ = audio::set_default_sink(&sink);
-                        want_audio_snap = true;
-                        want_audio_refresh = true;
-                    }
-                    if let Some(src) = set_source {
-                        let _ = audio::set_default_source(&src);
-                        want_audio_snap = true;
-                    }
-                    if want_audio_snap {
-                        let _ = audio_tx.send(audio::query_audio_snapshot());
-                        crate::wake::notify();
-                    }
-                    if let Some(p) = set_power_prof {
-                        let _ = power::set_power_profile(p);
-                        want_full_refresh = true;
-                    }
-
-                    if want_full_refresh {
-                        last_bt = read_bluetooth_status();
-                        last_status = query_system_status_with_bt(last_bt.clone());
-                        if status_tx.send(last_status.clone()).is_err() {
-                            break;
-                        }
-                        crate::wake::notify();
-                        continue;
-                    }
-
-                    if idle_tick_req || ev_net || ev_bt || ev_media || ev_audio || ev_power {
-                        let before = last_status.clone();
-                        if idle_tick_req {
-                            idle_tick = idle_tick.wrapping_add(1);
-                            // Cheap sysfs reads only.
-                            last_status.battery = read_battery_status();
-                            last_status.brightness_pct = read_backlight_pct();
-                            // Poll (with subprocesses) only what has no live event source.
-                            ev_net |= !coverage.net.load(Ordering::Relaxed);
-                            ev_media |= !coverage.media.load(Ordering::Relaxed);
-                            ev_audio |= !coverage.audio.load(Ordering::Relaxed);
-                            ev_power |= !coverage.power.load(Ordering::Relaxed);
-                            // BT polling stays at every 3rd tick (~30s) when unsubscribed.
-                            ev_bt |= !coverage.bluetooth.load(Ordering::Relaxed)
-                                && idle_tick.is_multiple_of(3);
-                        }
-                        if ev_audio {
-                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl)
-                            {
-                                last_status.volume_pct = vol;
-                                last_status.muted = muted;
-                                last_status.audio_available = true;
-                            }
-                        }
-                        if ev_net {
-                            if let Some((kind, label, wifi_on)) =
-                                read_network_nmcli().or_else(read_network_sysfs)
-                            {
-                                last_status.net_kind = kind;
-                                last_status.net_label = label;
-                                last_status.wifi_enabled = wifi_on;
-                            }
-                        }
-                        if ev_bt {
-                            last_bt = read_bluetooth_status();
-                            last_status.bluetooth = last_bt.clone();
-                        }
-                        if ev_media {
-                            last_status.media = read_mpris_media();
-                        }
-                        if ev_power {
-                            last_status.power_profile = read_power_profile();
-                        }
-                        // Only wake the UI when something visible actually changed.
-                        if last_status != before {
-                            if status_tx.send(last_status.clone()).is_err() {
-                                break;
-                            }
-                            crate::wake::notify();
-                        }
-                    }
-
-                    if want_audio_refresh || want_bright_refresh || want_media_refresh {
-                        // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness/media interactions!
-                        if want_audio_refresh {
-                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl)
-                            {
-                                last_status.volume_pct = vol;
-                                last_status.muted = muted;
-                                last_status.audio_available = true;
-                            }
-                        }
-                        if want_bright_refresh {
-                            last_status.brightness_pct = read_backlight_pct();
-                        }
-                        if want_media_refresh {
-                            last_status.media = read_mpris_media();
-                        }
-                        if status_tx.send(last_status.clone()).is_err() {
-                            break;
-                        }
-                        crate::wake::notify();
-                    }
-                }
+            .spawn({
+                let coverage = Arc::clone(&coverage);
+                move || run_sys_worker(sys_cmds, &coverage, &status_tx, &audio_tx)
+            });
+        let _ = thread::Builder::new()
+            .name("vexel-net-worker".into())
+            .spawn({
+                let coverage = Arc::clone(&coverage);
+                let sys = queues.sys.clone();
+                move || run_net_worker(net_cmds, &coverage, &sys, &net_tx)
+            });
+        let _ = thread::Builder::new()
+            .name("vexel-bt-worker".into())
+            .spawn({
+                let sys = queues.sys.clone();
+                move || run_bt_worker(bt_cmds, &coverage, &sys, &bt_tx)
             });
 
         Self {
-            cmd_tx,
+            queues,
             status_rx,
             net_rx,
             bt_rx,
@@ -499,86 +248,99 @@ impl SystemWorker {
     }
 
     pub fn request_refresh(&self) {
-        let _ = self.cmd_tx.send(SysCmd::Refresh);
+        let _ = self.queues.sys.send(SysCmd::Refresh);
+        let _ = self.queues.net.send(NetCmd::Status);
+        let _ = self.queues.bt.send(BtCmd::Status);
     }
 
     pub fn set_volume(&self, pct: u8) {
-        let _ = self.cmd_tx.send(SysCmd::SetVolume(pct.min(100)));
+        let _ = self.queues.sys.send(SysCmd::SetVolume(pct.min(100)));
     }
 
     pub fn toggle_mute(&self) {
-        let _ = self.cmd_tx.send(SysCmd::ToggleMute);
+        let _ = self.queues.sys.send(SysCmd::ToggleMute);
     }
 
     pub fn toggle_mic_mute(&self) {
-        let _ = self.cmd_tx.send(SysCmd::ToggleMicMute);
+        let _ = self.queues.sys.send(SysCmd::ToggleMicMute);
     }
 
     pub fn media_control(&self, action: &'static str) {
-        let _ = self.cmd_tx.send(SysCmd::MediaControl(action));
+        let _ = self.queues.sys.send(SysCmd::MediaControl(action));
     }
 
     pub fn toggle_wifi(&self, currently_enabled: bool) {
-        let _ = self.cmd_tx.send(SysCmd::ToggleWifi(currently_enabled));
+        let _ = self
+            .queues
+            .sys
+            .send(SysCmd::WifiSwitched(!currently_enabled));
+        let _ = self.queues.net.send(NetCmd::Toggle(currently_enabled));
     }
 
     pub fn set_brightness(&self, pct: u8) {
-        let _ = self.cmd_tx.send(SysCmd::SetBrightness(pct.clamp(2, 100)));
+        let _ = self
+            .queues
+            .sys
+            .send(SysCmd::SetBrightness(pct.clamp(2, 100)));
     }
 
     pub fn toggle_bluetooth(&self, currently_powered: bool) {
-        let _ = self.cmd_tx.send(SysCmd::ToggleBluetooth(currently_powered));
+        let _ = self
+            .queues
+            .sys
+            .send(SysCmd::BluetoothSwitched(!currently_powered));
+        let _ = self.queues.bt.send(BtCmd::Toggle(currently_powered));
     }
 
     pub fn refresh_network(&self, rescan: bool) {
-        let _ = self.cmd_tx.send(SysCmd::RefreshNetwork { rescan });
+        let _ = self.queues.net.send(NetCmd::Refresh { rescan });
     }
 
     pub fn connect_wifi(&self, ssid: String, password: Option<String>) {
-        let _ = self.cmd_tx.send(SysCmd::ConnectWifi { ssid, password });
+        let _ = self.queues.net.send(NetCmd::ConnectWifi { ssid, password });
     }
 
     pub fn disconnect_net_device(&self, device: String) {
-        let _ = self.cmd_tx.send(SysCmd::DisconnectNetDevice(device));
+        let _ = self.queues.net.send(NetCmd::DisconnectDevice(device));
     }
 
     pub fn toggle_vpn(&self, uuid: String, currently_active: bool) {
-        let _ = self.cmd_tx.send(SysCmd::ToggleVpn {
+        let _ = self.queues.net.send(NetCmd::ToggleVpn {
             uuid,
             active: currently_active,
         });
     }
 
     pub fn refresh_bluetooth(&self, scan: bool) {
-        let _ = self.cmd_tx.send(SysCmd::RefreshBluetooth { scan });
+        let _ = self.queues.bt.send(BtCmd::Refresh { scan });
     }
 
     pub fn connect_bt(&self, mac: String) {
-        let _ = self.cmd_tx.send(SysCmd::ConnectBt(mac));
+        let _ = self.queues.bt.send(BtCmd::Connect(mac));
     }
 
     pub fn disconnect_bt(&self, mac: String) {
-        let _ = self.cmd_tx.send(SysCmd::DisconnectBt(mac));
+        let _ = self.queues.bt.send(BtCmd::Disconnect(mac));
     }
 
     pub fn pair_bt(&self, mac: String) {
-        let _ = self.cmd_tx.send(SysCmd::PairBt(mac));
+        let _ = self.queues.bt.send(BtCmd::Pair(mac));
     }
 
     pub fn refresh_audio_devices(&self) {
-        let _ = self.cmd_tx.send(SysCmd::RefreshAudio);
+        let _ = self.queues.sys.send(SysCmd::RefreshAudio);
     }
 
     pub fn set_default_sink(&self, name: String) {
-        let _ = self.cmd_tx.send(SysCmd::SetDefaultSink(name));
+        let _ = self.queues.sys.send(SysCmd::SetDefaultSink(name));
     }
 
     pub fn set_default_source(&self, name: String) {
-        let _ = self.cmd_tx.send(SysCmd::SetDefaultSource(name));
+        let _ = self.queues.sys.send(SysCmd::SetDefaultSource(name));
     }
 
     pub fn set_power_profile(&self, profile: PowerProfile) {
-        let _ = self.cmd_tx.send(SysCmd::SetPowerProfile(profile));
+        let _ = self.queues.sys.send(SysCmd::SetPowerProfile(profile));
     }
 
     pub fn poll_latest(&self) -> Option<SystemStatus> {
@@ -614,27 +376,391 @@ impl SystemWorker {
     }
 }
 
-fn query_system_status_with_bt(bluetooth: BluetoothStatus) -> SystemStatus {
-    let mut st = SystemStatus::default();
+/// Waits for the next command, at most `wait` (then the batch is empty). What else is queued
+/// comes along, so that a burst (slider dragging) ends in one action. `None`: shell is gone.
+fn next_batch<T>(commands: &Receiver<T>, wait: Duration) -> Option<Vec<T>> {
+    let mut batch = match commands.recv_timeout(wait) {
+        Ok(cmd) => vec![cmd],
+        Err(mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+    };
+    batch.extend(commands.try_iter());
+    Some(batch)
+}
 
-    if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
-        st.volume_pct = vol;
-        st.muted = muted;
-        st.audio_available = true;
+/// How often a source without change notifications is asked.
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Safety-net interval while change notifications are live.
+const IDLE_INTERVAL: Duration = Duration::from_secs(60);
+
+fn poll_interval(covered: bool) -> Duration {
+    if covered {
+        IDLE_INTERVAL
+    } else {
+        POLL_INTERVAL
     }
+}
 
-    if let Some((kind, label, wifi_on)) = read_network_nmcli().or_else(read_network_sysfs) {
-        st.net_kind = kind;
-        st.net_label = label;
-        st.wifi_enabled = wifi_on;
+fn read_network() -> Option<NetStatus> {
+    let (kind, label, wifi_enabled) = read_network_nmcli().or_else(read_network_sysfs)?;
+    Some(NetStatus {
+        kind,
+        label,
+        wifi_enabled,
+    })
+}
+
+/// What the quick worker reads again.
+#[derive(Default, Clone, Copy)]
+struct Reads {
+    audio: bool,
+    brightness: bool,
+    battery: bool,
+    media: bool,
+    power: bool,
+}
+
+impl Reads {
+    const ALL: Self = Self {
+        audio: true,
+        brightness: true,
+        battery: true,
+        media: true,
+        power: true,
+    };
+
+    fn update(self, status: &mut SystemStatus) {
+        if self.audio {
+            if let Some((volume, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
+                status.volume_pct = volume;
+                status.muted = muted;
+                status.audio_available = true;
+            }
+        }
+        if self.brightness {
+            status.brightness_pct = read_backlight_pct();
+        }
+        if self.battery {
+            status.battery = read_battery_status();
+        }
+        if self.media {
+            status.media = read_mpris_media();
+        }
+        if self.power {
+            status.power_profile = read_power_profile();
+        }
     }
+}
 
-    st.brightness_pct = read_backlight_pct();
-    st.battery = read_battery_status();
-    st.bluetooth = bluetooth;
-    st.media = read_mpris_media();
-    st.power_profile = read_power_profile();
-    st
+/// Volume, brightness, media, power profile and battery, plus putting together what the
+/// other workers report.
+fn run_sys_worker(
+    commands: Receiver<SysCmd>,
+    coverage: &EventCoverage,
+    status_tx: &Sender<SystemStatus>,
+    audio_tx: &Sender<AudioSnapshot>,
+) {
+    let mut status = SystemStatus::default();
+    Reads::ALL.update(&mut status);
+    if status_tx.send(status.clone()).is_err() {
+        return;
+    }
+    crate::wake::notify();
+    let mut last_tick = Instant::now();
+
+    loop {
+        let interval = poll_interval(coverage.quick());
+        let wait = interval.saturating_sub(last_tick.elapsed());
+        let Some(mut batch) = next_batch(&commands, wait) else {
+            return;
+        };
+        // Signals tend to arrive in bursts (track change): give them a moment to coalesce
+        // into one refresh.
+        if matches!(batch.first(), Some(SysCmd::Event(_))) {
+            thread::sleep(Duration::from_millis(150));
+            batch.extend(commands.try_iter());
+        }
+
+        let before = status.clone();
+        let mut reads = Reads::default();
+        // The panel shows the user's choice already: answer with what is really so, even if
+        // that is what it was before.
+        let mut answer = false;
+        let mut volume: Option<u8> = None;
+        let mut bright: Option<u8> = None;
+        let mut toggle_mute = false;
+        let mut toggle_mic = false;
+        let mut media_ctrl: Option<&'static str> = None;
+        let mut audio_devices = false;
+        let mut sink: Option<String> = None;
+        let mut source: Option<String> = None;
+        let mut profile: Option<PowerProfile> = None;
+
+        for cmd in batch {
+            match cmd {
+                SysCmd::Refresh => {
+                    reads = Reads::ALL;
+                    answer = true;
+                }
+                SysCmd::Event(ev) => match ev {
+                    SysEvent::Media => reads.media = true,
+                    SysEvent::Audio => reads.audio = true,
+                    SysEvent::Power => reads.power = true,
+                    SysEvent::Time => {
+                        crate::time::mark_time_changed();
+                        crate::wake::notify();
+                    }
+                    // Go to their own workers.
+                    SysEvent::Net | SysEvent::Bluetooth => {}
+                },
+                SysCmd::SetVolume(v) => volume = Some(v),
+                SysCmd::ToggleMute => toggle_mute = !toggle_mute,
+                SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
+                SysCmd::MediaControl(act) => media_ctrl = Some(act),
+                SysCmd::SetBrightness(b) => bright = Some(b),
+                SysCmd::RefreshAudio => audio_devices = true,
+                SysCmd::SetDefaultSink(name) => sink = Some(name),
+                SysCmd::SetDefaultSource(name) => source = Some(name),
+                SysCmd::SetPowerProfile(p) => profile = Some(p),
+                SysCmd::WifiSwitched(on) => status.wifi_enabled = on,
+                SysCmd::BluetoothSwitched(on) => {
+                    status.bluetooth.powered = on;
+                    status.bluetooth.connected_name = None;
+                }
+                SysCmd::Network(net) => {
+                    status.net_kind = net.kind;
+                    status.net_label = net.label;
+                    status.wifi_enabled = net.wifi_enabled;
+                }
+                SysCmd::Bluetooth(bt) => status.bluetooth = bt,
+            }
+        }
+
+        if let Some(pct) = volume {
+            set_audio_volume_blocking(pct);
+            reads.audio = true;
+            answer = true;
+        }
+        if let Some(pct) = bright {
+            set_brightness_blocking(pct);
+            reads.brightness = true;
+            answer = true;
+        }
+        if toggle_mute {
+            toggle_audio_mute_blocking();
+            reads.audio = true;
+            answer = true;
+        }
+        if toggle_mic {
+            toggle_mic_mute_blocking();
+        }
+        if let Some(act) = media_ctrl {
+            let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+            thread::sleep(Duration::from_millis(120));
+            reads.media = true;
+            answer = true;
+        }
+        if let Some(name) = sink {
+            let _ = audio::set_default_sink(&name);
+            audio_devices = true;
+            reads.audio = true;
+            answer = true;
+        }
+        if let Some(name) = source {
+            let _ = audio::set_default_source(&name);
+            audio_devices = true;
+        }
+        if audio_devices {
+            let _ = audio_tx.send(audio::query_audio_snapshot());
+            crate::wake::notify();
+        }
+        if let Some(p) = profile {
+            let _ = power::set_power_profile(p);
+            reads.power = true;
+            answer = true;
+        }
+
+        if last_tick.elapsed() >= interval {
+            last_tick = Instant::now();
+            // Cheap sysfs reads only.
+            reads.battery = true;
+            reads.brightness = true;
+            // Poll (with subprocesses) only what has no live event source.
+            reads.media |= !coverage.media.load(Ordering::Relaxed);
+            reads.audio |= !coverage.audio.load(Ordering::Relaxed);
+            reads.power |= !coverage.power.load(Ordering::Relaxed);
+        }
+        reads.update(&mut status);
+        // Only wake the UI when something visible actually changed.
+        if answer || status != before {
+            if status_tx.send(status.clone()).is_err() {
+                return;
+            }
+            crate::wake::notify();
+        }
+    }
+}
+
+fn outcome(result: Result<String, String>) -> Option<(bool, String)> {
+    Some(match result {
+        Ok(message) => (true, message),
+        Err(message) => (false, message),
+    })
+}
+
+/// Everything that talks to NetworkManager.
+fn run_net_worker(
+    commands: Receiver<NetCmd>,
+    coverage: &EventCoverage,
+    sys: &Sender<SysCmd>,
+    updates: &Sender<NetUpdate>,
+) {
+    let report = || match read_network() {
+        Some(net) => sys.send(SysCmd::Network(net)).is_ok(),
+        None => true,
+    };
+    if !report() {
+        return;
+    }
+    loop {
+        let covered = coverage.net.load(Ordering::Relaxed);
+        let Some(mut batch) = next_batch(&commands, poll_interval(covered)) else {
+            return;
+        };
+        let mut status = batch.is_empty() && !covered;
+        if batch == [NetCmd::Status] {
+            // NetworkManager goes through several states in a row.
+            thread::sleep(Duration::from_millis(150));
+            batch.extend(commands.try_iter());
+        }
+
+        let mut toggle: Option<bool> = None;
+        let mut refresh: Option<bool> = None;
+        let mut connect: Option<(String, Option<String>)> = None;
+        let mut disconnect: Option<String> = None;
+        let mut vpn: Option<(String, bool)> = None;
+        for cmd in batch {
+            match cmd {
+                NetCmd::Status => status = true,
+                NetCmd::Toggle(cur) => toggle = Some(cur),
+                NetCmd::Refresh { rescan } => refresh = Some(refresh.unwrap_or(false) || rescan),
+                NetCmd::ConnectWifi { ssid, password } => connect = Some((ssid, password)),
+                NetCmd::DisconnectDevice(dev) => disconnect = Some(dev),
+                NetCmd::ToggleVpn { uuid, active } => vpn = Some((uuid, active)),
+            }
+        }
+
+        if let Some(cur) = toggle {
+            toggle_wifi_blocking(cur);
+            thread::sleep(Duration::from_millis(350));
+            status = true;
+        }
+        let mut message = None;
+        if let Some((ssid, password)) = connect {
+            message = outcome(network::connect_wifi(&ssid, password.as_deref()));
+        }
+        if let Some(dev) = disconnect {
+            message = outcome(network::disconnect_device(&dev));
+        }
+        if let Some((uuid, active)) = vpn {
+            message = outcome(if active {
+                network::deactivate_connection(&uuid)
+            } else {
+                network::activate_connection(&uuid)
+            });
+        }
+        if message.is_some() {
+            refresh = refresh.or(Some(false));
+            status = true;
+        }
+        if let Some(rescan) = refresh {
+            let snapshot = network::query_network_snapshot(rescan);
+            let _ = updates.send(NetUpdate { snapshot, message });
+            crate::wake::notify();
+        }
+        if status && !report() {
+            return;
+        }
+    }
+}
+
+/// Everything that talks to BlueZ.
+fn run_bt_worker(
+    commands: Receiver<BtCmd>,
+    coverage: &EventCoverage,
+    sys: &Sender<SysCmd>,
+    updates: &Sender<BtUpdate>,
+) {
+    let report = || sys.send(SysCmd::Bluetooth(read_bluetooth_status())).is_ok();
+    if !report() {
+        return;
+    }
+    loop {
+        let covered = coverage.bluetooth.load(Ordering::Relaxed);
+        // Three times rarer than the others.
+        let wait = if covered {
+            IDLE_INTERVAL
+        } else {
+            POLL_INTERVAL * 3
+        };
+        let Some(mut batch) = next_batch(&commands, wait) else {
+            return;
+        };
+        let mut status = batch.is_empty() && !covered;
+        if batch == [BtCmd::Status] {
+            thread::sleep(Duration::from_millis(150));
+            batch.extend(commands.try_iter());
+        }
+
+        let mut toggle: Option<bool> = None;
+        let mut refresh: Option<bool> = None;
+        let mut connect: Option<String> = None;
+        let mut disconnect: Option<String> = None;
+        let mut pair: Option<String> = None;
+        for cmd in batch {
+            match cmd {
+                BtCmd::Status => status = true,
+                BtCmd::Toggle(cur) => toggle = Some(cur),
+                BtCmd::Refresh { scan } => refresh = Some(refresh.unwrap_or(false) || scan),
+                BtCmd::Connect(mac) => connect = Some(mac),
+                BtCmd::Disconnect(mac) => disconnect = Some(mac),
+                BtCmd::Pair(mac) => pair = Some(mac),
+            }
+        }
+
+        if let Some(cur) = toggle {
+            toggle_bluetooth_blocking(cur);
+            // Intel AX/AC Wi-Fi/BT combos (e.g. ThinkPad T590 AC-9560) need ~650ms to power up
+            thread::sleep(Duration::from_millis(650));
+            status = true;
+        }
+        let mut message = None;
+        if let Some(mac) = connect {
+            message = outcome(bluetooth::connect_device(&mac));
+        }
+        if let Some(mac) = disconnect {
+            message = outcome(bluetooth::disconnect_device(&mac));
+        }
+        if let Some(mac) = pair {
+            message = outcome(bluetooth::pair_and_connect(&mac));
+        }
+        if message.is_some() {
+            refresh = refresh.or(Some(false));
+            status = true;
+        }
+        if let Some(scan) = refresh {
+            let snapshot = if scan {
+                bluetooth::scan_for_devices(4)
+            } else {
+                bluetooth::query_bluetooth_snapshot()
+            };
+            let _ = updates.send(BtUpdate { snapshot, message });
+            crate::wake::notify();
+        }
+        if status && !report() {
+            return;
+        }
+    }
 }
 
 fn read_power_profile() -> Option<PowerProfile> {
@@ -689,11 +815,6 @@ fn read_mpris_media() -> Option<MediaStatus> {
     }
     let s = String::from_utf8_lossy(&out.stdout);
     parse_playerctl_metadata(&s)
-}
-
-#[allow(dead_code)]
-pub fn query_system_status() -> SystemStatus {
-    query_system_status_with_bt(read_bluetooth_status())
 }
 
 fn read_audio_wpctl() -> Option<(u8, bool)> {
@@ -1170,6 +1291,60 @@ fn toggle_bluetooth_blocking(currently_powered: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_actions_never_stand_in_front_of_volume_and_brightness() {
+        let (sys, sys_cmds) = mpsc::channel();
+        let (net, net_cmds) = mpsc::channel();
+        let (bt, bt_cmds) = mpsc::channel();
+        let worker = SystemWorker {
+            queues: Queues { sys, net, bt },
+            status_rx: mpsc::channel().1,
+            net_rx: mpsc::channel().1,
+            bt_rx: mpsc::channel().1,
+            audio_rx: mpsc::channel().1,
+        };
+        worker.connect_wifi("home".into(), None);
+        worker.toggle_vpn("u".into(), false);
+        worker.disconnect_net_device("wlan0".into());
+        worker.refresh_network(true);
+        worker.refresh_bluetooth(true);
+        worker.pair_bt("AA".into());
+        worker.connect_bt("AA".into());
+        worker.disconnect_bt("AA".into());
+        worker.queues.event(SysEvent::Net);
+        worker.queues.event(SysEvent::Bluetooth);
+        worker.set_volume(30);
+        worker.set_brightness(40);
+        assert_eq!(
+            sys_cmds.try_iter().collect::<Vec<_>>(),
+            [SysCmd::SetVolume(30), SysCmd::SetBrightness(40)]
+        );
+        assert_eq!(net_cmds.try_iter().count(), 5);
+        assert_eq!(bt_cmds.try_iter().count(), 5);
+
+        // The switch shows the new state while the other worker is still at it.
+        worker.toggle_wifi(true);
+        worker.toggle_bluetooth(false);
+        assert_eq!(
+            sys_cmds.try_iter().collect::<Vec<_>>(),
+            [SysCmd::WifiSwitched(false), SysCmd::BluetoothSwitched(true)]
+        );
+        assert_eq!(net_cmds.try_recv(), Ok(NetCmd::Toggle(true)));
+        assert_eq!(bt_cmds.try_recv(), Ok(BtCmd::Toggle(false)));
+    }
+
+    #[test]
+    fn a_burst_of_commands_is_one_batch() {
+        let (tx, rx) = mpsc::channel();
+        for pct in 1..=20 {
+            tx.send(SysCmd::SetVolume(pct)).unwrap();
+        }
+        assert_eq!(next_batch(&rx, Duration::ZERO).unwrap().len(), 20);
+        assert_eq!(next_batch(&rx, Duration::ZERO), Some(Vec::new()));
+        drop(tx);
+        assert_eq!(next_batch(&rx, Duration::ZERO), None);
+    }
 
     #[test]
     fn parses_wpctl_and_pactl_volumes() {
