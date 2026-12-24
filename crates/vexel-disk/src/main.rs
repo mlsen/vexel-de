@@ -1,4 +1,5 @@
 mod scanner;
+mod trash;
 mod ui;
 mod viz;
 

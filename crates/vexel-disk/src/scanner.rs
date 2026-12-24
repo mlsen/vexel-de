@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+use crate::trash::{Leftovers, Places};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeInfo {
@@ -406,11 +408,13 @@ fn run_op(cmd: WorkerCmd, evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStr
             send(WorkerEvent::SnapshotsLoaded(list_home_snapshots()));
         }
         WorkerCmd::RemovePath { path, permanent } => {
-            let result = if permanent {
-                delete_permanently(&path)
-            } else {
-                move_to_trash(&path)
-            };
+            let result = Places::detect().and_then(|places| {
+                if permanent {
+                    places.delete(&path)
+                } else {
+                    places.trash(&path)
+                }
+            });
             send(WorkerEvent::PathRemoved {
                 path,
                 permanent,
@@ -1061,118 +1065,6 @@ pub fn is_protected_path(path: &Path) -> bool {
     false
 }
 
-fn trash_percent_encode(path: &Path) -> String {
-    let mut out = String::new();
-    for &b in path.as_os_str().as_bytes() {
-        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
-        if safe {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn format_trash_deletion_date() -> String {
-    let mut now: libc::time_t = 0;
-    unsafe { libc::time(&mut now) };
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
-    if ok {
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
-    } else {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("{ts}")
-    }
-}
-
-fn user_trash_root() -> Result<PathBuf, String> {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed).join("Trash"));
-        }
-    }
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    Ok(PathBuf::from(home).join(".local/share/Trash"))
-}
-
-/// Moves a file or directory to the user's Freedesktop Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`).
-pub fn move_to_trash(path: &Path) -> Result<(), String> {
-    if is_protected_path(path) {
-        return Err(vexel_i18n::t("disk.err.protected_path"));
-    }
-    let trash_root = user_trash_root()?;
-    let files_dir = trash_root.join("files");
-    let info_dir = trash_root.join("info");
-    fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
-
-    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-    let mut candidate = base_name.to_string();
-    let mut suffix = 1u32;
-    while fs::symlink_metadata(files_dir.join(&candidate)).is_ok()
-        || fs::symlink_metadata(info_dir.join(format!("{candidate}.trashinfo"))).is_ok()
-    {
-        candidate = format!("{base_name}.{suffix}");
-        suffix += 1;
-    }
-
-    let dst = files_dir.join(&candidate);
-    let info_path = info_dir.join(format!("{candidate}.trashinfo"));
-    let trashinfo = format!(
-        "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        trash_percent_encode(path),
-        format_trash_deletion_date()
-    );
-    fs::write(&info_path, trashinfo).map_err(|e| e.to_string())?;
-
-    if let Err(err) = fs::rename(path, &dst) {
-        // Cross-device rename fails with EXDEV; fall back to `mv`
-        let ok = Command::new("mv")
-            .arg("--")
-            .arg(path)
-            .arg(&dst)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = fs::remove_file(&info_path);
-            return Err(err.to_string());
-        }
-    }
-    Ok(())
-}
-
-/// Permanently removes a file or directory (guarded against critical system paths).
-pub fn delete_permanently(path: &Path) -> Result<(), String> {
-    if is_protected_path(path) {
-        return Err(vexel_i18n::t("disk.err.protected_path"));
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(path).map_err(|e| e.to_string())
-    } else {
-        fs::remove_file(path).map_err(|e| e.to_string())
-    }
-}
-
 pub fn open_in_files(path: &Path) {
     let dir = if path.is_dir() {
         path
@@ -1201,7 +1093,8 @@ pub fn open_in_terminal(path: &Path) {
         .spawn();
 }
 
-fn dir_size_fast(path: &Path) -> u64 {
+/// Bytes the files below `path` take on its file system.
+pub fn dir_size(path: &Path) -> u64 {
     let Ok(meta) = fs::metadata(path) else {
         return 0;
     };
@@ -1269,8 +1162,22 @@ fn du_bytes_quick(path: &Path) -> u64 {
             }
         }
     }
-    dir_size_fast(path)
+    dir_size(path)
 }
+
+const BROWSER_CACHES: &[&str] = &[
+    ".cache/mozilla",
+    ".cache/chromium",
+    ".cache/google-chrome",
+    ".cache/BraveSoftware",
+    ".cache/zen",
+];
+
+const CARGO_CACHES: &[&str] = &[
+    ".cargo/registry/cache",
+    ".cargo/registry/src",
+    ".cargo/git/checkouts",
+];
 
 pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
     let home = user_home();
@@ -1278,22 +1185,27 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
 
     for &kind in CleanupKind::ALL {
         let entry = match kind {
-            CleanupKind::Trash => {
-                let sz = home
-                    .as_ref()
-                    .map(|h| dir_size_fast(&h.join(".local/share/Trash/files")))
-                    .unwrap_or(0);
-                CleanupEntry {
-                    kind,
-                    size_bytes: sz,
-                    detail: "~/.local/share/Trash".into(),
-                    available: home.is_some(),
+            CleanupKind::Trash => match Places::detect() {
+                Ok(places) => {
+                    let (size_bytes, detail) = places.measure();
+                    CleanupEntry {
+                        kind,
+                        size_bytes,
+                        detail,
+                        available: true,
+                    }
                 }
-            }
+                Err(_) => CleanupEntry {
+                    kind,
+                    size_bytes: 0,
+                    detail: String::new(),
+                    available: false,
+                },
+            },
             CleanupKind::UserCache => {
                 let sz = home
                     .as_ref()
-                    .map(|h| dir_size_fast(&h.join(".cache")))
+                    .map(|h| dir_size(&h.join(".cache")))
                     .unwrap_or(0);
                 CleanupEntry {
                     kind,
@@ -1305,7 +1217,7 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
             CleanupKind::Thumbnails => {
                 let sz = home
                     .as_ref()
-                    .map(|h| dir_size_fast(&h.join(".cache/thumbnails")))
+                    .map(|h| dir_size(&h.join(".cache/thumbnails")))
                     .unwrap_or(0);
                 CleanupEntry {
                     kind,
@@ -1315,16 +1227,9 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
                 }
             }
             CleanupKind::BrowserCaches => {
-                let dirs = [
-                    ".cache/mozilla",
-                    ".cache/chromium",
-                    ".cache/google-chrome",
-                    ".cache/BraveSoftware",
-                    ".cache/zen",
-                ];
                 let sz: u64 = home
                     .as_ref()
-                    .map(|h| dirs.iter().map(|d| dir_size_fast(&h.join(d))).sum())
+                    .map(|h| BROWSER_CACHES.iter().map(|d| dir_size(&h.join(d))).sum())
                     .unwrap_or(0);
                 CleanupEntry {
                     kind,
@@ -1334,13 +1239,9 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
                 }
             }
             CleanupKind::CargoCache => {
-                let sz = home
+                let sz: u64 = home
                     .as_ref()
-                    .map(|h| {
-                        dir_size_fast(&h.join(".cargo/registry/cache"))
-                            + dir_size_fast(&h.join(".cargo/registry/src"))
-                            + dir_size_fast(&h.join(".cargo/git/checkouts"))
-                    })
+                    .map(|h| CARGO_CACHES.iter().map(|d| dir_size(&h.join(d))).sum())
                     .unwrap_or(0);
                 CleanupEntry {
                     kind,
@@ -1387,33 +1288,6 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
     entries
 }
 
-fn clear_dir_contents(dir: &Path, skip_names: &[&str]) -> Result<(), String> {
-    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return Ok(());
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return Ok(());
-    }
-    let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if skip_names.iter().any(|s| *s == name_str) {
-            continue;
-        }
-        let p = entry.path();
-        // Use non-following file_type so symlinks to directories are unlinked safely
-        // instead of failing or traversing outside the target cache directory.
-        let is_real_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        if is_real_dir {
-            let _ = fs::remove_dir_all(&p);
-        } else {
-            let _ = fs::remove_file(&p);
-        }
-    }
-    Ok(())
-}
-
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     std::env::split_paths(&path_var)
@@ -1435,63 +1309,40 @@ fn run_privileged_command(
         .map_err(|e| e.to_string())
 }
 
-fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
-    let home = user_home();
-    match kind {
-        CleanupKind::Trash => {
-            let Some(h) = home else {
-                return Err("HOME not set".into());
-            };
-            let trash_root = user_trash_root().unwrap_or_else(|_| h.join(".local/share/Trash"));
-            clear_dir_contents(&trash_root.join("files"), &[])?;
-            clear_dir_contents(&trash_root.join("info"), &[])?;
-            Ok(vexel_i18n::t("disk.clean.done_ok"))
-        }
-        CleanupKind::UserCache => {
-            let Some(h) = home else {
-                return Err("HOME not set".into());
-            };
-            clear_dir_contents(
-                &h.join(".cache"),
+/// Empties the trashes, or the cache folders of `kind` in the home folder. Everything that
+/// can go goes; the error says what is left.
+fn clear_user_files(kind: CleanupKind) -> Result<String, String> {
+    let places = Places::detect()?;
+    let mut left = Leftovers::default();
+    if kind == CleanupKind::Trash {
+        places.empty(&mut left);
+    } else {
+        let home = user_home().ok_or("HOME not set")?;
+        let (dirs, skip): (&[&str], &[&str]) = match kind {
+            CleanupKind::UserCache => (
+                &[".cache"],
                 &["vexel-de", "vexel-os", "fontconfig", "vexel-fontconfig"],
-            )?;
-            Ok(vexel_i18n::t("disk.clean.done_ok"))
+            ),
+            CleanupKind::Thumbnails => (&[".cache/thumbnails"], &[]),
+            CleanupKind::BrowserCaches => (BROWSER_CACHES, &[]),
+            CleanupKind::CargoCache => (CARGO_CACHES, &[]),
+            CleanupKind::Trash | CleanupKind::NixStore | CleanupKind::JournalLogs => (&[], &[]),
+        };
+        for dir in dirs {
+            places.clear_folder(&home.join(dir), skip, &mut left);
         }
-        CleanupKind::Thumbnails => {
-            let Some(h) = home else {
-                return Err("HOME not set".into());
-            };
-            clear_dir_contents(&h.join(".cache/thumbnails"), &[])?;
-            Ok(vexel_i18n::t("disk.clean.done_ok"))
-        }
-        CleanupKind::BrowserCaches => {
-            let Some(h) = home else {
-                return Err("HOME not set".into());
-            };
-            for sub in [
-                ".cache/mozilla",
-                ".cache/chromium",
-                ".cache/google-chrome",
-                ".cache/BraveSoftware",
-                ".cache/zen",
-            ] {
-                clear_dir_contents(&h.join(sub), &[])?;
-            }
-            Ok(vexel_i18n::t("disk.clean.done_ok"))
-        }
-        CleanupKind::CargoCache => {
-            let Some(h) = home else {
-                return Err("HOME not set".into());
-            };
-            for sub in [
-                ".cargo/registry/cache",
-                ".cargo/registry/src",
-                ".cargo/git/checkouts",
-            ] {
-                clear_dir_contents(&h.join(sub), &[])?;
-            }
-            Ok(vexel_i18n::t("disk.clean.done_ok"))
-        }
+    }
+    left.into_result()?;
+    Ok(vexel_i18n::t("disk.clean.done_ok"))
+}
+
+fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
+    match kind {
+        CleanupKind::Trash
+        | CleanupKind::UserCache
+        | CleanupKind::Thumbnails
+        | CleanupKind::BrowserCaches
+        | CleanupKind::CargoCache => clear_user_files(kind),
         CleanupKind::NixStore => {
             // Prefer `nh clean all` if available, else `nix-collect-garbage --delete-older-than 7d`
             let status = if find_in_path("nh").is_some() {
@@ -1824,42 +1675,17 @@ mod tests {
     }
 
     #[test]
-    fn trash_encoding_and_symlink_safe_cleanup_work() {
-        assert_eq!(
-            trash_percent_encode(Path::new("/home/ml/My File #1%.txt")),
-            "/home/ml/My%20File%20%231%25.txt"
-        );
-        let date = format_trash_deletion_date();
-        assert_eq!(date.len(), 19, "expected YYYY-MM-DDThh:mm:ss, got {date}");
-        assert_eq!(&date[10..11], "T");
-
-        let base = std::env::temp_dir().join(format!("vexel-disk-clean-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let cache = base.join("cache");
-        let outside = base.join("outside");
-        fs::create_dir_all(&cache).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("keep.txt"), b"important").unwrap();
-        fs::write(cache.join("junk.bin"), b"1234").unwrap();
-        std::os::unix::fs::symlink(&outside, cache.join("link_to_outside")).unwrap();
-
-        clear_dir_contents(&cache, &[]).unwrap();
-        assert!(!cache.join("junk.bin").exists());
-        assert!(!cache.join("link_to_outside").exists());
-        assert!(
-            outside.join("keep.txt").exists(),
-            "symlink target must never be deleted by clear_dir_contents"
-        );
-
-        // Also verify item_count accuracy on scan + remove_node
+    fn removing_the_last_file_leaves_an_empty_folder() {
+        let dir = std::env::temp_dir().join(format!("vexel-disk-last-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("only.txt"), b"x").unwrap();
         let (tx, _rx) = mpsc::channel();
-        let cancel = ScanToken::never();
-        let mut tree = scan_directory_tree(&outside, &cancel, &tx, &None);
+        let mut tree = scan_directory_tree(&dir, &ScanToken::never(), &tx, &None);
         assert_eq!(tree.nodes[0].item_count, 1);
         let child = tree.nodes[0].children[0];
         assert!(tree.remove_node(child));
         assert_eq!(tree.nodes[0].item_count, 0);
-
-        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
