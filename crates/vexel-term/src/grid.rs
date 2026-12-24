@@ -602,12 +602,12 @@ impl TerminalGrid {
         pushed
     }
 
+    /// What erasing leaves behind: the current background, but not the text colour. A program
+    /// that prints in green must not turn empty cells into content (see [`reflow_rows`]).
     fn blank_cell(&self) -> Cell {
         Cell {
-            ch: ' ',
-            fg: self.fg,
             bg: self.bg,
-            flags: CellFlags::default(),
+            ..Cell::default()
         }
     }
 
@@ -2112,6 +2112,26 @@ mod tests {
         assert!(grid.cells.iter().all(|r| !r.wrapped));
         grid.resize(20, 6);
         assert_eq!((&grid.scrollback, &grid.cells), (&original.0, &original.1));
+    }
+
+    #[test]
+    fn resize_adds_no_blank_lines_after_coloured_output() {
+        for colour in ["", "\x1b[32m", "\x1b[1;38;2;1;2;3m"] {
+            let mut grid = TerminalGrid::new(80, 5);
+            for i in 0..12 {
+                // The colour stays on while the lines scroll.
+                feed(&mut grid, format!("{colour}line {i}\x1b[K\r\n").as_bytes());
+            }
+            assert_eq!(grid.scrollback.len(), 8);
+            let before = logical_lines(&grid);
+            grid.resize(40, 5);
+            assert_eq!(grid.scrollback.len(), 8, "{colour:?}");
+            assert_eq!(logical_lines(&grid), before);
+        }
+        // A background colour is visible and stays.
+        let mut grid = TerminalGrid::new(80, 5);
+        feed(&mut grid, b"\x1b[41m\x1b[K");
+        assert_eq!(grid.cells[0][79].bg, TermColor::Indexed(1));
     }
 
     #[test]
