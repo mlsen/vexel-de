@@ -2159,6 +2159,7 @@ err_target = "Gib einen Ordner wie /run/media/ich/Platte an oder einen Server wi
 err_config = "{path} ist nicht lesbar: {error}"
 err_missing = "{target} ist nicht erreichbar oder enthält keine Sicherung."
 err_wrong_password = "Dort liegt schon eine Sicherung mit einem anderen Passwort."
+err_no_space = "Auf {target} ist kein Platz mehr frei."
 err_no_restic = "Das Programm restic ist nicht installiert."
 err_ssh_key = "Der Server lässt die Anmeldung nicht zu. Dein SSH-Schlüssel muss dort hinterlegt sein (ssh-copy-id)."
 notice_missing = "Seit Tagen keine Sicherung"

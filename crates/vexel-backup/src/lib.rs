@@ -23,6 +23,8 @@ use restic::{Failure, Restic};
 const DAY: u64 = 24 * 60 * 60;
 /// How long the target may be missing before the user hears about it.
 const MISSING_DAYS: u64 = 7;
+/// How long to wait after a backup that failed halfway: the next one costs as much again.
+const RETRY: u64 = 60 * 60;
 /// How often old data is thrown away and the backup is checked.
 const TIDY_DAYS: u64 = 7;
 
@@ -39,6 +41,8 @@ pub struct State {
     pub incomplete: bool,
     /// Why the last attempt failed, in the user's language. Empty after a success.
     pub error: String,
+    /// When an attempt last failed for another reason than a missing target.
+    pub last_failure: Option<u64>,
     /// The target was not there at the last attempt.
     pub missing: bool,
     pub set_up: Option<u64>,
@@ -88,6 +92,12 @@ impl State {
         // The timer does not hit the minute: without the slack, a daily backup would move on
         // by a quarter of an hour every day.
         const SLACK: u64 = 10 * 60;
+        if self
+            .last_failure
+            .is_some_and(|last| last <= now && now - last < RETRY)
+        {
+            return false;
+        }
         match self.last_success {
             // A clock that was set back must not stop the backups.
             Some(last) if last <= now => now - last + SLACK >= interval.seconds(),
@@ -211,6 +221,7 @@ pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
         Ok(()) => {
             state.error.clear();
             state.missing = false;
+            state.last_failure = None;
             state.last_notice = None;
             Ok(Outcome::Done)
         }
@@ -224,8 +235,13 @@ pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
             Ok(Outcome::Missing)
         }
         Err(failure) => {
+            if failure == Failure::NoSpace {
+                // What this attempt has written is of no use and only takes up space.
+                let _ = restic.prune_full_target();
+            }
             state.error = failure.message(&target);
             state.missing = false;
+            state.last_failure = Some(now);
             if if_due && state.notice_allowed(now) {
                 state.last_notice = Some(now);
                 notify("backup.notice_failed", &state.error);
@@ -261,8 +277,9 @@ fn back_up(
     let tidy = state
         .last_tidy
         .is_none_or(|last| last > now || now - last >= TIDY_DAYS * DAY);
-    restic.forget_old(tidy)?;
+    restic.forget_old()?;
     if tidy {
+        restic.prune()?;
         restic.check()?;
         state.last_tidy = Some(now);
     }

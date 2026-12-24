@@ -68,6 +68,13 @@ fn a_backup_is_due_after_the_chosen_time() {
     assert!(!at(Some(now - DAY / 2)).due(Interval::Daily, now));
     assert!(at(Some(now - DAY + 60)).due(Interval::Daily, now));
     assert!(at(Some(now - DAY / 2)).due(Interval::Hourly, now));
+    // Not again and again with a target that is full.
+    let failed = |ago| State {
+        last_failure: Some(now - ago),
+        ..at(None)
+    };
+    assert!(!failed(20 * 60).due(Interval::Hourly, now));
+    assert!(failed(RETRY).due(Interval::Hourly, now));
     // The clock was wrong then.
     assert!(at(Some(now + 30 * DAY)).due(Interval::Weekly, now));
 }
@@ -179,6 +186,42 @@ fn files_come_back_from_a_backup() {
         "Moin"
     );
     assert!(!home.join(".cache").exists());
+
+    // What is not in any backup any more takes up no space once it is tidied up.
+    let size = || {
+        let out = std::process::Command::new("du")
+            .arg("-sk")
+            .arg(&repo)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let noise: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    fs::write(paths.home.join("gross"), noise).unwrap();
+    let all = Restic::new(paths, &target, &paths.key);
+    let before = size();
+    all.backup(&Config::default(), |_| {}).ok().unwrap();
+    assert!(size() > before);
+    let out = restic(&[
+        "--repo",
+        repo.to_str().unwrap(),
+        "--password-file",
+        paths.key.to_str().unwrap(),
+        "forget",
+        "latest",
+    ]);
+    assert!(out.unwrap().status.success());
+    let unused = size();
+    all.prune().unwrap();
+    assert!(size() < unused);
+    fs::remove_file(paths.home.join("gross")).unwrap();
 
     // The drive is unplugged: its folder is empty, and it stays that way.
     let away = sandbox.root.join("away");

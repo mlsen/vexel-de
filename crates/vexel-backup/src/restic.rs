@@ -16,6 +16,8 @@ pub enum Failure {
     /// Drive not plugged in, server out of reach.
     Missing,
     WrongPassword,
+    /// The target is full.
+    NoSpace,
     /// restic is not installed.
     NoRestic,
     Other(String),
@@ -27,6 +29,7 @@ impl Failure {
         match self {
             Self::Missing => vexel_i18n::tf("backup.err_missing", &[("target", &target)]),
             Self::WrongPassword => vexel_i18n::t("backup.err_wrong_password"),
+            Self::NoSpace => vexel_i18n::tf("backup.err_no_space", &[("target", &target)]),
             Self::NoRestic => vexel_i18n::t("backup.err_no_restic"),
             Self::Other(text) => text.clone(),
         }
@@ -186,10 +189,10 @@ impl<'a> Restic<'a> {
         }
     }
 
-    /// Throws old backups away: all of the last day, then one per day, week and month. With
-    /// `prune` the space is freed as well, which reads much of the backup.
-    pub fn forget_old(&self, prune: bool) -> Result<(), Failure> {
-        let mut args = vec![
+    /// Throws old backups away: all of the last day stay, then one per day, week and month.
+    /// The space is only freed by [`Self::prune`].
+    pub fn forget_old(&self) -> Result<(), Failure> {
+        self.run(&[
             "forget",
             "--tag",
             TAG,
@@ -201,11 +204,18 @@ impl<'a> Restic<'a> {
             "8",
             "--keep-monthly",
             "12",
-        ];
-        if prune {
-            args.push("--prune");
-        }
-        self.run(&args)
+        ])
+    }
+
+    /// Frees the space nothing uses any more. (`forget --prune` does so only if it throws
+    /// something away itself.)
+    pub fn prune(&self) -> Result<(), Failure> {
+        self.run(&["prune"])
+    }
+
+    /// Like [`Self::prune`], but does not need free space: only deletes.
+    pub fn prune_full_target(&self) -> Result<(), Failure> {
+        self.run(&["prune", "--max-repack-size", "0"])
     }
 
     pub fn check(&self) -> Result<(), Failure> {
@@ -317,6 +327,9 @@ fn classify(code: Option<i32>, stderr: &str) -> Failure {
     if unreachable.iter().any(|t| lower.contains(t)) {
         return Failure::Missing;
     }
+    if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
+        return Failure::NoSpace;
+    }
     if lower.contains("permission denied (") {
         return Failure::Other(vexel_i18n::t("backup.err_ssh_key"));
     }
@@ -327,6 +340,11 @@ fn classify(code: Option<i32>, stderr: &str) -> Failure {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("restic");
+    // With `--json` it is wrapped.
+    let unwrapped = serde_json::from_str::<Value>(last)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_string));
+    let last = unwrapped.as_deref().unwrap_or(last);
     Failure::Other(last.trim_start_matches("Fatal: ").to_string())
 }
 
@@ -376,10 +394,14 @@ mod tests {
         assert_eq!(classify(Some(12), ""), Failure::WrongPassword);
         let ssh = "subprocess ssh: ssh: connect to host nas port 22: No route to host\nFatal: unable to open repository";
         assert_eq!(classify(Some(1), ssh), Failure::Missing);
-        let full = "Fatal: unable to save snapshot: write: no space left on device\n\n";
-        assert_eq!(
-            classify(Some(1), full),
-            Failure::Other("unable to save snapshot: write: no space left on device".into())
-        );
+        let full = r#"{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot: write /x: no space left on device"}"#;
+        assert_eq!(classify(Some(1), full), Failure::NoSpace);
+        let other = r#"{"message_type":"exit_error","code":1,"message":"Fatal: ungewöhnlich"}"#;
+        for text in [other, "vorher\nFatal: ungewöhnlich\n\n"] {
+            assert_eq!(
+                classify(Some(1), text),
+                Failure::Other("ungewöhnlich".into())
+            );
+        }
     }
 }

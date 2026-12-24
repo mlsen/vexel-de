@@ -15,7 +15,7 @@ use crate::fields::{PageInput, TextField};
 use crate::pages_disks::Pal;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackupSnapshot {
     /// An error if the file cannot be read: it must not be replaced by a new one then.
     pub config: Result<Config, String>,
@@ -126,6 +126,8 @@ impl BackupPageState {
 }
 
 enum BackupCmd {
+    /// Reports only what has changed.
+    Look,
     Refresh,
     SetUp(Target, String),
     Schedule(bool, Interval),
@@ -158,20 +160,25 @@ impl BackupWorker {
                     return;
                 };
                 let mut run_started = false;
-                let mut running = false;
+                let mut shown: Option<BackupSnapshot> = None;
                 loop {
-                    // Follows a running backup, also one the timer has started.
-                    let cmd = if running {
-                        match cmds.recv_timeout(Duration::from_secs(1)) {
-                            Err(RecvTimeoutError::Timeout) => Ok(BackupCmd::Refresh),
-                            other => other.map_err(|_| ()),
+                    // Nothing to do before the page is opened. Then it follows the backup, also
+                    // one the timer has started.
+                    let cmd = match &shown {
+                        None => cmds.recv().map_err(|_| ()),
+                        Some(snap) => {
+                            let running = snap.progress.is_some();
+                            let wait = Duration::from_secs(if running { 1 } else { 5 });
+                            match cmds.recv_timeout(wait) {
+                                Err(RecvTimeoutError::Timeout) => Ok(BackupCmd::Look),
+                                other => other.map_err(|_| ()),
+                            }
                         }
-                    } else {
-                        cmds.recv().map_err(|_| ())
                     };
                     let Ok(cmd) = cmd else { return };
+                    let looked = matches!(cmd, BackupCmd::Look);
                     let failed = match cmd {
-                        BackupCmd::Refresh => None,
+                        BackupCmd::Look | BackupCmd::Refresh => None,
                         BackupCmd::SetUp(target, password) => {
                             let result = vexel_backup::set_up(&paths, target, &password);
                             // The page shows the new target right after the form.
@@ -222,7 +229,10 @@ impl BackupWorker {
                     if run_started {
                         snap.progress.get_or_insert_default();
                     }
-                    running = snap.progress.is_some();
+                    if looked && shown.as_ref() == Some(&snap) {
+                        continue;
+                    }
+                    shown = Some(snap.clone());
                     if events.send(BackupEvent::Snapshot(Box::new(snap))).is_err() {
                         return;
                     }

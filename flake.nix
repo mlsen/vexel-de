@@ -216,6 +216,11 @@ HELP
           clientRuntimeLibs = mkClientRuntimeLibs pkgs;
           fontsConf = mkFontsConf pkgs;
           devReload = mkDevReloadScript pkgs;
+          # restic asks for `fusermount`, NixOS only has `fusermount3`.
+          fusermount = pkgs.runCommandLocal "fusermount" { } ''
+            mkdir -p $out/bin
+            ln -s /run/wrappers/bin/fusermount3 $out/bin/fusermount
+          '';
           archiveTools = with pkgs; [
             libarchive
             _7zz
@@ -450,6 +455,9 @@ HELP
               if [ "$bin" = "vexel-view" ]; then
                 # PDF mode: pdfinfo / pdftoppm / pdftotext.
                 extra_args+=(--suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.poppler-utils ]}")
+              fi
+              if [ "$bin" = "vexel-backup" ]; then
+                extra_args+=(--suffix PATH : "${fusermount}/bin")
               fi
               if [ "$bin" = "vexel-wm" ]; then
                 extra_args+=(--set-default XKB_CONFIG_ROOT "${pkgs.xkeyboard_config}/share/X11/xkb")

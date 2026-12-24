@@ -172,7 +172,7 @@ struct Layout {
 fn layout(monitors: usize, total: usize) -> Layout {
     let mut cards = Vec::with_capacity(total);
     let mut sections = Vec::new();
-    let mut y = 0.0;
+    let mut y = 8.0;
     for (count, is_monitors) in [(monitors, true), (total - monitors, false)] {
         if count == 0 {
             continue;
@@ -287,8 +287,8 @@ impl PickApp {
         self.dirty = true;
         let card = self.layout.cards[index];
         // The heading stays in view with the first row.
-        if card.y - SECTION_H < self.scroll {
-            self.scroll_to(card.y - SECTION_H);
+        if card.y - SECTION_H - 8.0 < self.scroll {
+            self.scroll_to(card.y - SECTION_H - 8.0);
         } else if card.y + card.h + GAP > self.scroll + self.view_h() {
             self.scroll_to(card.y + card.h + GAP - self.view_h());
         }
@@ -610,10 +610,8 @@ fn load_icons(sources: &Sources, theme: &Theme) -> Vec<Option<IconPixmap>> {
         .all
         .iter()
         .map(|source| {
-            let name = match &source.app_id {
-                Some(app_id) => vexel_ui::app_icon_name(app_id)?,
-                None => "video-display".to_string(),
-            };
+            // A monitor does well without, it says so in the heading.
+            let name = vexel_ui::app_icon_name(source.app_id.as_ref()?)?;
             loader.load(&name, None, dark, false, 96, ink).or_else(|| {
                 let fallback = "application-x-executable";
                 loader.load(fallback, None, dark, false, 96, ink)
