@@ -53,13 +53,7 @@ impl VexelState {
         }
     }
 
-    fn spawn_shell_process(&mut self, override_bin: Option<&str>) -> Result<String, String> {
-        // Terminate any previously tracked shell process before launching the replacement
-        if let Some(mut old) = self.shell_child.take() {
-            let _ = old.kill();
-            let _ = old.wait();
-        }
-
+    pub(super) fn start_shell(&mut self, override_bin: Option<&str>) -> Result<String, String> {
         let bin = match override_bin {
             Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
             _ => self.resolve_first_party_bin("vexel-shell"),
@@ -71,7 +65,7 @@ impl VexelState {
             Ok(child) => {
                 let resolved = bin.display().to_string();
                 info!(path = %resolved, pid = child.id(), "spawned vexel-shell");
-                self.shell_child = Some(child);
+                self.shell.started(child);
                 Ok(resolved)
             }
             Err(err) => {
@@ -94,7 +88,7 @@ impl VexelState {
         if !self.auto_spawn_shell {
             return;
         }
-        if let Err(err) = self.spawn_shell_process(None) {
+        if let Err(err) = self.start_shell(None) {
             info!(error = %err, "vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
         }
     }
@@ -155,7 +149,9 @@ impl VexelState {
     }
 
     pub fn restart_shell(&mut self, override_bin: Option<&str>) -> Result<String, String> {
-        self.spawn_shell_process(override_bin)
+        // Terminate the tracked shell process before launching the replacement.
+        self.shell.stop();
+        self.start_shell(override_bin)
     }
 
     fn pick_free_x11_display() -> String {
@@ -181,11 +177,7 @@ impl VexelState {
         // 1. Auto-start xwayland-satellite first and briefly wait for its X11 socket
         let x_disp = Self::pick_free_x11_display();
         let x_num = x_disp.trim_start_matches(':');
-        if let Ok(child) = Command::new("xwayland-satellite")
-            .arg(&x_disp)
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .spawn()
-        {
+        if self.start_xwayland(&x_disp) {
             let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{x_num}"));
             for _ in 0..20 {
                 if x_sock.exists() {
@@ -195,7 +187,6 @@ impl VexelState {
             }
             std::env::set_var("DISPLAY", &x_disp);
             self.xwayland_display = Some(x_disp.clone());
-            self.xwayland_child = Some(child);
             info!(display = %x_disp, "auto-started xwayland-satellite bridge");
         }
 
@@ -249,6 +240,30 @@ impl VexelState {
             .spawn();
 
         // 3. Auto-start native PolicyKit agent (dev_bin_dir -> sibling -> PATH)
+        self.start_polkit_agent();
+
+        // 4. Run XDG autostart (.desktop) and vexel.kdl `autostart { spawn "..."; }` once per login session
+        self.run_session_autostart();
+    }
+
+    pub(super) fn start_xwayland(&mut self, display: &str) -> bool {
+        let spawned = Command::new("xwayland-satellite")
+            .arg(display)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .spawn();
+        match spawned {
+            Ok(child) => {
+                self.xwayland.started(child);
+                true
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to start xwayland-satellite");
+                false
+            }
+        }
+    }
+
+    pub(super) fn start_polkit_agent(&mut self) -> bool {
         let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
         let mut polkit_cmd = Command::new(&polkit_bin);
         self.apply_session_env(&mut polkit_cmd);
@@ -269,13 +284,17 @@ impl VexelState {
                 Ok(())
             });
         }
-        if let Ok(child) = polkit_cmd.spawn() {
-            self.polkit_child = Some(child);
-            info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
+        match polkit_cmd.spawn() {
+            Ok(child) => {
+                info!(bin = %polkit_bin.display(), "started vexel-polkit authentication agent");
+                self.polkit_agent.started(child);
+                true
+            }
+            Err(err) => {
+                warn!(bin = %polkit_bin.display(), error = %err, "failed to start vexel-polkit");
+                false
+            }
         }
-
-        // 4. Run XDG autostart (.desktop) and vexel.kdl `autostart { spawn "..."; }` once per login session
-        self.run_session_autostart();
     }
 
     fn run_session_autostart(&self) {

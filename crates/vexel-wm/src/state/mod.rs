@@ -1,3 +1,4 @@
+mod daemons;
 mod ipc;
 mod outputs;
 pub(crate) mod placement;
@@ -493,12 +494,12 @@ pub struct VexelState {
     pub pending_vt_switch: Option<i32>,
     /// Active XWayland DISPLAY (e.g. `:0`) managed by `xwayland-satellite` on DRM sessions.
     pub xwayland_display: Option<String>,
-    /// Handle to the auto-spawned `vexel-shell` child process so `restart_shell` can hot-swap it.
-    pub shell_child: Option<Child>,
-    /// Handle to auto-spawned `xwayland-satellite` so WM exit/restart leaves zero duplicate daemons.
-    pub xwayland_child: Option<Child>,
-    /// Handle to auto-spawned `vexel-polkit` so WM exit/restart leaves zero duplicate daemons.
-    pub polkit_child: Option<Child>,
+    /// The auto-spawned `vexel-shell` process, so `restart_shell` can hot-swap it.
+    pub shell: daemons::Daemon,
+    /// The auto-spawned `xwayland-satellite` so WM exit/restart leaves zero duplicate daemons.
+    pub xwayland: daemons::Daemon,
+    /// The auto-spawned `vexel-polkit` so WM exit/restart leaves zero duplicate daemons.
+    pub polkit_agent: daemons::Daemon,
     /// Optional dev binary directory (from `VEXEL_BIN_DIR` or `vexel-ctl dev-bin`) checked first for `vexel-*` apps.
     pub dev_bin_dir: Option<PathBuf>,
     /// Background-sampled PSS (KiB) so `GetStats` never stalls the compositor thread on `/proc/self/smaps_rollup`.
@@ -783,9 +784,9 @@ impl VexelState {
             pending_window_thumb: None,
             pending_vt_switch: None,
             xwayland_display: None,
-            shell_child: None,
-            xwayland_child: None,
-            polkit_child: None,
+            shell: Default::default(),
+            xwayland: Default::default(),
+            polkit_agent: Default::default(),
             dev_bin_dir: std::env::var_os("VEXEL_BIN_DIR")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir()),
@@ -3646,15 +3647,8 @@ impl Drop for VexelState {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
-        for slot in [
-            &mut self.shell_child,
-            &mut self.xwayland_child,
-            &mut self.polkit_child,
-        ] {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        for daemon in [&mut self.shell, &mut self.xwayland, &mut self.polkit_agent] {
+            daemon.stop();
         }
         // Ends graphical-session.target, so portals bound to this display stop too.
         if self.greeter_cmd.is_none() && Self::owns_graphical_session() {

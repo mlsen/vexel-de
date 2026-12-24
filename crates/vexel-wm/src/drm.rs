@@ -1710,6 +1710,7 @@ pub fn run_drm_backend(
         }
 
         state.reap_children();
+        state.check_session_daemons();
         state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();

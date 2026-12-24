@@ -157,7 +157,7 @@ impl VexelState {
             focused_window_id,
             window_mru: self.window_mru.clone(),
             dev_bin_dir: self.dev_bin_dir.as_ref().map(|p| p.display().to_string()),
-            shell_pid: self.shell_child.as_ref().map(|c| c.id()),
+            shell_pid: self.shell.pid(),
             stats,
             desktops: self.desktop_state_info(),
             locale,
