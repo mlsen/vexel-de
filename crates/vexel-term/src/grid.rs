@@ -330,8 +330,53 @@ pub struct SearchMatch {
     /// Absolute line index across `scrollback` (0..scrollback.len()) + `cells` (scrollback.len()..)
     pub abs_line: usize,
     pub col_start: usize,
-    pub col_end: usize, // exclusive
+    /// Line of the last character: a match can go over the right margin into the next row.
+    pub end_line: usize,
+    pub col_end: usize, // exclusive, in `end_line`
 }
+
+impl SearchMatch {
+    /// The matched columns of row `abs_line`.
+    pub fn cols_in(&self, abs_line: usize) -> Option<std::ops::Range<usize>> {
+        if !(self.abs_line..=self.end_line).contains(&abs_line) {
+            return None;
+        }
+        let start = if abs_line == self.abs_line {
+            self.col_start
+        } else {
+            0
+        };
+        let end = if abs_line == self.end_line {
+            self.col_end
+        } else {
+            usize::MAX
+        };
+        Some(start..end)
+    }
+}
+
+/// `c` for comparing without regard to case, umlauts included.
+fn fold_case(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    // One character for one: 'İ' would become two.
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The characters of `row` with their columns: no right halves of wide characters, and no
+/// padding at the end of a wrapped row.
+fn row_chars(row: &Row) -> impl Iterator<Item = (usize, char)> + '_ {
+    let len = row.len() - usize::from(row.wrapped && row.wrap_pad);
+    row[..len]
+        .iter()
+        .map(|c| c.ch)
+        .enumerate()
+        .filter(|&(_, ch)| ch != WIDE_SPACER)
+}
+
+/// Rows looked at in each direction to put a wrapped URL together.
+const MAX_URL_ROWS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GridPos {
@@ -774,48 +819,50 @@ impl TerminalGrid {
         start + vis_row
     }
 
-    /// Searches scrollback + active screen case-insensitively and returns all matches.
+    /// Searches scrollback + active screen case-insensitively and returns all matches. Rows the
+    /// terminal wrapped are searched as the one line they are.
     pub fn search(&self, query: &str) -> Vec<SearchMatch> {
-        let q = query.trim();
-        if q.is_empty() {
+        let query: Vec<char> = query.trim().chars().map(fold_case).collect();
+        if query.is_empty() {
             return Vec::new();
         }
-        let q_chars: Vec<char> = q.to_ascii_lowercase().chars().collect();
-        let q_len = q_chars.len();
         let mut results = Vec::new();
+        // The characters of one line and where they are.
+        let mut line: Vec<char> = Vec::new();
+        let mut at: Vec<(u32, u32)> = Vec::new();
 
-        let search_line = |abs_line: usize, row: &[Cell], out: &mut Vec<SearchMatch>| {
-            if row.len() < q_len {
-                return;
+        let scrollback = (!self.is_alt_screen()).then_some(&self.scrollback);
+        let rows = scrollback.into_iter().flatten().chain(&self.cells);
+        for (abs_line, row) in rows.enumerate() {
+            for (col, ch) in row_chars(row) {
+                line.push(fold_case(ch));
+                at.push((abs_line as u32, col as u32));
             }
-            let lower: Vec<char> = row.iter().map(|c| c.ch.to_ascii_lowercase()).collect();
-            let mut col = 0;
-            while col + q_len <= lower.len() {
-                if lower[col..col + q_len] == q_chars[..] {
-                    out.push(SearchMatch {
-                        abs_line,
-                        col_start: col,
-                        col_end: col + q_len,
-                    });
-                    col += q_len;
-                } else {
-                    col += 1;
+            if row.wrapped {
+                continue;
+            }
+            let mut i = 0;
+            while i + query.len() <= line.len() {
+                if line[i] != query[0] || line[i..i + query.len()] != query[..] {
+                    i += 1;
+                    continue;
                 }
+                let (start, end) = (at[i], at[i + query.len() - 1]);
+                let (end_line, last_col) = (end.0 as usize, end.1 as usize);
+                let wide = self
+                    .row_at_abs(end_line)
+                    .and_then(|r| r.get(last_col + 1))
+                    .is_some_and(|c| c.ch == WIDE_SPACER);
+                results.push(SearchMatch {
+                    abs_line: start.0 as usize,
+                    col_start: start.1 as usize,
+                    end_line,
+                    col_end: last_col + 1 + usize::from(wide),
+                });
+                i += query.len();
             }
-        };
-
-        if self.is_alt_screen() {
-            for (r, row) in self.cells.iter().enumerate() {
-                search_line(r, row, &mut results);
-            }
-        } else {
-            let sb_len = self.scrollback.len();
-            for (r, row) in self.scrollback.iter().enumerate() {
-                search_line(r, row, &mut results);
-            }
-            for (r, row) in self.cells.iter().enumerate() {
-                search_line(sb_len + r, row, &mut results);
-            }
+            line.clear();
+            at.clear();
         }
         results
     }
@@ -832,25 +879,44 @@ impl TerminalGrid {
         self.scroll_offset = offset.min(sb_len);
     }
 
-    /// Extracts an `http://`, `https://`, or `file://` URL under `(vis_row, col)`, if any.
+    /// Extracts an `http://`, `https://`, or `file://` URL under `(vis_row, col)`, if any. It
+    /// may go over the right margin into the next rows.
     pub fn extract_url_at(&self, vis_row: usize, col: usize) -> Option<String> {
-        let line = self.visible_row(vis_row)?;
-        if col >= line.len() {
+        let clicked = self.abs_line_for_visible_row(vis_row);
+        if col >= self.row_at_abs(clicked)?.len() {
             return None;
         }
-        let text: String = line.iter().map(|c| c.ch).collect();
-        let chars: Vec<char> = text.chars().collect();
-        if chars.get(col).map(|c| c.is_whitespace()).unwrap_or(true) {
+        let goes_on = |line: usize| self.row_at_abs(line).is_some_and(|r| r.wrapped);
+        let mut first = clicked;
+        while first > 0 && clicked - first < MAX_URL_ROWS && goes_on(first - 1) {
+            first -= 1;
+        }
+        let mut chars: Vec<char> = Vec::new();
+        let mut at = None;
+        for line in first..=clicked + MAX_URL_ROWS {
+            let row = self.row_at_abs(line)?;
+            for (c, ch) in row_chars(row) {
+                if line == clicked && c <= col {
+                    at = Some(chars.len());
+                }
+                chars.push(ch);
+            }
+            if !row.wrapped {
+                break;
+            }
+        }
+        let at = at?;
+        if chars[at].is_whitespace() {
             return None;
         }
-        let mut start = col;
+        let mut start = at;
         while start > 0
             && !chars[start - 1].is_whitespace()
             && !matches!(chars[start - 1], '<' | '"' | '\'' | '(' | '[')
         {
             start -= 1;
         }
-        let mut end = col + 1;
+        let mut end = at + 1;
         while end < chars.len()
             && !chars[end].is_whitespace()
             && !matches!(chars[end], '>' | '"' | '\'' | ')')
@@ -2581,6 +2647,100 @@ mod tests {
             grid.encode_mouse_event(0, 4, 2, false, 0).unwrap(),
             b"\x1b[M#%#"
         );
+    }
+
+    /// The text a match covers.
+    fn match_text(grid: &TerminalGrid, m: SearchMatch) -> String {
+        (m.abs_line..=m.end_line)
+            .flat_map(|line| {
+                let cols = m.cols_in(line).unwrap();
+                row_chars(grid.row_at_abs(line).unwrap())
+                    .filter(move |(col, _)| cols.contains(col))
+                    .map(|(_, ch)| ch)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_knows_umlauts_wide_characters_and_wrapped_lines() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(
+            &mut grid,
+            "Übung macht\r\nein 日本語 Text\r\n0123456789 the quick brown fox\r\nend".as_bytes(),
+        );
+        let found = |grid: &TerminalGrid, q: &str| -> Vec<String> {
+            let matches = grid.search(q);
+            matches.iter().map(|&m| match_text(grid, m)).collect()
+        };
+        assert_eq!(found(&grid, "übung"), ["Übung"]);
+        assert_eq!(found(&grid, "ÜBUNG"), ["Übung"]);
+        assert_eq!(found(&grid, "日本"), ["日本"]);
+        assert_eq!(found(&grid, "語 t"), ["語 T"]);
+        // Across the margin, also when it has scrolled away.
+        assert!(grid.cells.iter().any(|r| r.wrapped));
+        assert_eq!(found(&grid, "quick brown"), ["quick brown"]);
+        let m = grid.search("quick brown")[0];
+        assert_eq!(m.end_line, m.abs_line + 1);
+        feed(&mut grid, b"\r\na\r\nb\r\nc\r\nd");
+        assert_eq!(found(&grid, "quick brown"), ["quick brown"]);
+        // A wide character that did not fit leaves no gap; its right half belongs to it.
+        let mut grid = TerminalGrid::new(12, 4);
+        feed(&mut grid, "abcdefghi日本語".as_bytes());
+        assert!(grid.cells[0].wrap_pad);
+        assert_eq!(found(&grid, "日本"), ["日本"]);
+        assert_eq!(grid.search("語")[0].col_end, 4);
+        // Lines the program ended stay apart.
+        let mut grid = TerminalGrid::new(10, 4);
+        feed(&mut grid, b"0123456789\r\nabc");
+        assert!(grid.search("9a").is_empty());
+    }
+
+    #[test]
+    fn a_wrapped_url_opens_whole() {
+        let url = "https://example.org/a/long/path?with=a&query=that&goes=on";
+        let mut grid = TerminalGrid::new(20, 8);
+        feed(&mut grid, format!("see {url}, or\r\nnext").as_bytes());
+        for (row, col) in [(0, 4), (0, 19), (1, 0), (1, 10), (3, 0)] {
+            assert_eq!(
+                grid.extract_url_at(row, col).as_deref(),
+                Some(url),
+                "{row}/{col}"
+            );
+        }
+        assert_eq!(grid.extract_url_at(0, 1), None);
+        assert_eq!(grid.extract_url_at(4, 1), None);
+        assert_eq!(grid.extract_url_at(7, 19), None);
+        // From the scrollback into the screen.
+        feed(&mut grid, b"\r\n1\r\n2\r\n3\r\n4\r\n5");
+        assert!(!grid.scrollback.is_empty());
+        assert_eq!(grid.extract_url_at(0, 0).as_deref(), Some(url));
+        // Not beyond a line the program ended.
+        let mut grid = TerminalGrid::new(19, 4);
+        feed(&mut grid, b"https://example.org\r\nnext");
+        assert_eq!(
+            grid.extract_url_at(0, 3).as_deref(),
+            Some("https://example.org")
+        );
+    }
+
+    /// Time to search a full scrollback; run with
+    /// `cargo test -p vexel-term --release -- --ignored --nocapture search_timing`.
+    #[test]
+    #[ignore]
+    fn search_timing() {
+        let mut grid = TerminalGrid::new(160, 50);
+        grid.set_max_scrollback(50_000);
+        for i in 0..50_000 {
+            feed(
+                &mut grid,
+                format!("{i} {}\r\n", "lorem ipsum ".repeat(8)).as_bytes(),
+            );
+        }
+        for q in ["ipsum", "nowhere", "übung"] {
+            let t = std::time::Instant::now();
+            let n = grid.search(q).len();
+            println!("{q}: {n} matches in {:?}", t.elapsed());
+        }
     }
 
     #[test]

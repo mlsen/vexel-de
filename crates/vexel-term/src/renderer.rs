@@ -2048,14 +2048,17 @@ fn draw_row(
     let slot_right = geom.rect.right();
     let cell_y = geom.oy + (row as i32) * ch;
 
-    // Pre-index search matches for this row (O(matches) once instead of O(cols*matches))
+    // Pre-index search matches for this row (once instead of for every column)
     let mut row_matches: Vec<(usize, usize, bool)> = Vec::new();
     if let Some((matches, active_idx)) = st.matches {
         let abs_line = grid.abs_line_for_visible_row(row);
-        for (mi, m) in matches.iter().enumerate() {
-            if m.abs_line == abs_line {
-                row_matches.push((m.col_start, m.col_end, mi == active_idx));
-            }
+        // They are in the order of the text, and there may be very many.
+        let first = matches.partition_point(|m| m.end_line < abs_line);
+        for (mi, m) in matches.iter().enumerate().skip(first) {
+            let Some(cols) = m.cols_in(abs_line) else {
+                break;
+            };
+            row_matches.push((cols.start, cols.end, mi == active_idx));
         }
     }
 
