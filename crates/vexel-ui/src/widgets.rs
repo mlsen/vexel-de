@@ -234,11 +234,15 @@ impl TextInput {
         self.text.get(s..e)
     }
 
+    /// Deletes the selected text. Every edit goes through here first, and the anchor is
+    /// gone afterwards even if nothing was selected (Shift+Right at the end of the text):
+    /// it would point into text the edit is about to change.
     fn delete_selection_if_any(&mut self) -> bool {
-        if let Some((start, end)) = self.selected_range() {
+        let selected = self.selected_range();
+        self.anchor = None;
+        if let Some((start, end)) = selected {
             self.text.replace_range(start..end, "");
             self.cursor = start;
-            self.anchor = None;
             self.touch();
             true
         } else {
@@ -1640,6 +1644,44 @@ mod tests {
         inp.handle_key(InputKey::End, None, false, false, false);
         inp.handle_key(InputKey::Char('u'), None, true, false, false);
         assert!(inp.is_empty());
+    }
+
+    #[test]
+    fn an_empty_selection_never_outlives_an_edit() {
+        // Shift+Right / Shift+End at the end of the text start a selection of nothing.
+        for key in [InputKey::Right, InputKey::End] {
+            let mut inp = TextInput::with_text("abc");
+            inp.handle_key(key, None, false, true, false);
+            assert_eq!(inp.selected_range(), None);
+            for ch in ["x", "y", "z"] {
+                inp.handle_key(InputKey::Other, Some(ch), false, false, false);
+            }
+            assert_eq!(inp.text(), "abcxyz");
+
+            let mut inp = TextInput::with_text("abc");
+            inp.handle_key(key, None, false, true, false);
+            inp.handle_key(InputKey::BackSpace, None, false, false, false);
+            inp.handle_key(InputKey::BackSpace, None, false, false, false);
+            assert_eq!(inp.text(), "a");
+        }
+        // Selecting a character and giving it back leaves nothing selected either.
+        let mut inp = TextInput::new_password();
+        inp.set_text("abä");
+        inp.handle_key(InputKey::Left, None, false, true, false);
+        inp.handle_key(InputKey::Right, None, false, true, false);
+        inp.handle_key(InputKey::BackSpace, None, true, false, false);
+        inp.handle_key(InputKey::Other, Some("q"), false, false, false);
+        inp.handle_key(InputKey::Other, Some("r"), false, false, false);
+        assert_eq!(inp.text(), "qr");
+        // Same at the start with the forward deletes.
+        let mut inp = TextInput::with_text("äbc def");
+        inp.handle_key(InputKey::Home, None, false, false, false);
+        inp.handle_key(InputKey::Left, None, false, true, false);
+        inp.handle_key(InputKey::Delete, None, false, false, false);
+        inp.handle_key(InputKey::Delete, None, true, false, false);
+        assert_eq!(inp.text(), " def");
+        inp.handle_key(InputKey::Right, None, false, true, false);
+        assert_eq!(inp.selected_text(), Some(" "));
     }
 
     /// Renders `inp` frameless into a 200 px wide field on black with pure-colour tokens: returns
