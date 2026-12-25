@@ -1626,6 +1626,7 @@ impl StoreRenderer {
         y: i32,
         w: i32,
         max_h: i32,
+        short: bool,
         s: f32,
         rad: f32,
         colors: [Color; 11],
@@ -1639,9 +1640,10 @@ impl StoreRenderer {
         let px = |v: f32| (v * s).round() as i32;
         let busy = view.busy_label.is_some();
         let updates = view.firmware.updates();
-        let panel_pad = px(10.0);
-        let hdr_h = px(26.0);
-        let row_h = px(44.0);
+        let narrow = w < px(520.);
+        let panel_pad = px(if short { 5. } else { 10. });
+        let hdr_h = px(if short { 24. } else { 26. });
+        let row_h = px(if short { 40. } else { 44. });
         let more_line_h = px(20.0);
         // At least one row, more as the window's height allows; the header already says how
         // many there are, so the "+N more" line only shows when there's room for it.
@@ -1691,8 +1693,12 @@ impl StoreRenderer {
         };
 
         // Header: title, status, refresh button
-        let title = vexel_i18n::t("store.fw.section");
-        let title_w = px(150.0).min(iw / 3);
+        let title = vexel_i18n::t(if narrow {
+            "store.fw.section_short"
+        } else {
+            "store.fw.section"
+        });
+        let title_w = px(if narrow { 72. } else { 150. }).min(iw / 3);
         text.draw_text(
             canvas,
             &title,
@@ -1704,7 +1710,7 @@ impl StoreRenderer {
         );
 
         let can_refresh = !busy && !matches!(view.firmware, FirmwareStatus::Unavailable);
-        let btn_w = px(170.0);
+        let btn_w = px(if narrow { 108. } else { 170. });
         let btn_h = px(24.0);
         let ref_rect = HitRect {
             x: ix + iw - btn_w,
@@ -1733,7 +1739,11 @@ impl StoreRenderer {
             );
             text.draw_text(
                 canvas,
-                &vexel_i18n::t("store.fw.btn_refresh"),
+                &vexel_i18n::t(if narrow {
+                    "store.fw.refresh_short"
+                } else {
+                    "store.fw.btn_refresh"
+                }),
                 ref_rect.x,
                 ref_rect.y,
                 ref_rect.w,
@@ -1778,7 +1788,7 @@ impl StoreRenderer {
         let mut ry = hy + hdr_h;
         for (idx, upd) in updates.iter().take(shown).enumerate() {
             canvas.fill_rect_fast(ix, ry, iw, 1, border);
-            let inst_w = px(110.0);
+            let inst_w = px(if narrow { 90. } else { 110. });
             let inst_h = px(26.0);
             let inst_rect = HitRect {
                 x: ix + iw - inst_w,
@@ -1822,7 +1832,7 @@ impl StoreRenderer {
 
             let mut text_right = inst_rect.x - px(10.0);
             if upd.needs_reboot {
-                let badge_w = px(120.0);
+                let badge_w = px(if narrow { 92. } else { 120. });
                 text.draw_text_ellipsized(
                     canvas,
                     &vexel_i18n::t("store.fw.needs_reboot"),
@@ -1909,57 +1919,67 @@ impl StoreRenderer {
         sub_sz: f32,
         tiny_sz: f32,
     ) {
+        let px = |value: f32| (value * s).round() as i32;
+        // Reserve room for a firmware update and the log even at 680 × 440.
+        let short = h < px(490.);
+        let pad = if short { px(8.) } else { pad };
+        let section_gap = px(if short { 5. } else { 10. });
         let mut y = y0 + pad;
         let inner_w = (w - pad * 2).max(240);
-        let gap = (8.0 * s).round() as i32;
+        let narrow = inner_w < px(535.);
+        let gap = px(8.);
 
-        // Title + Nix version badge on the right
-        let hdr = vexel_i18n::t("store.sys.title");
-        let title_h = (26.0 * s).round() as i32;
-        let nix_meta_w = (inner_w / 2).max(160);
-        text.draw_text(
-            canvas,
-            &hdr,
-            x0 + pad,
-            y,
-            (inner_w - nix_meta_w - gap).max(120),
-            title_h,
-            TextStyle {
-                font_family: Some(ui_font),
-                monospace: false,
-                size: title_sz,
-                bold: true,
-                color: text_pri,
-                align: TextAlign::Left,
-            },
-        );
-        if !view.sys_info.nix_version.is_empty() {
+        // At minimum height the selected tab and the sidebar already show this.
+        if h >= px(355.) {
+            // Title + Nix version badge on the right
+            let hdr = vexel_i18n::t("store.sys.title");
+            let title_h = (26.0 * s).round() as i32;
+            let nix_meta_w = (inner_w / 2).max(160);
             text.draw_text(
                 canvas,
-                &view.sys_info.nix_version,
-                x0 + pad + inner_w - nix_meta_w,
+                &hdr,
+                x0 + pad,
                 y,
-                nix_meta_w,
+                (inner_w - nix_meta_w - gap).max(120),
                 title_h,
                 TextStyle {
-                    font_family: Some(mono_font),
-                    monospace: true,
-                    size: tiny_sz,
-                    bold: false,
-                    color: if view.sys_info.nix_available {
-                        ok_col
-                    } else {
-                        text_mut
-                    },
-                    align: TextAlign::Right,
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: title_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
                 },
             );
+            if !view.sys_info.nix_version.is_empty() {
+                text.draw_text(
+                    canvas,
+                    &view.sys_info.nix_version,
+                    x0 + pad + inner_w - nix_meta_w,
+                    y,
+                    nix_meta_w,
+                    title_h,
+                    TextStyle {
+                        font_family: Some(mono_font),
+                        monospace: true,
+                        size: tiny_sz,
+                        bold: false,
+                        color: if view.sys_info.nix_available {
+                            ok_col
+                        } else {
+                            text_mut
+                        },
+                        align: TextAlign::Right,
+                    },
+                );
+            }
+            y += title_h + (8.0 * s).round() as i32;
         }
-        y += title_h + (8.0 * s).round() as i32;
 
         // 4 Compact Stat Cards (single 4-column row)
         let card4_w = (inner_w - gap * 3) / 4;
-        let card_h = (54.0 * s).round() as i32;
+        let card_h = px(if short { 38. } else { 54. });
+        let card_pad = px(if narrow { 6. } else { 10. });
         let gen_val = if view.sys_info.generation_count > 0 {
             format!(
                 "{} ({})",
@@ -1979,7 +1999,11 @@ impl StoreRenderer {
         };
         let cards: [(String, String, Color); 4] = [
             (
-                vexel_i18n::t("store.sys.card_system"),
+                vexel_i18n::t(if narrow {
+                    "store.sys.card_system_short"
+                } else {
+                    "store.sys.card_system"
+                }),
                 os_val,
                 if view.sys_info.is_nixos {
                     ok_col
@@ -1988,17 +2012,29 @@ impl StoreRenderer {
                 },
             ),
             (
-                vexel_i18n::t("store.sys.card_generations"),
+                vexel_i18n::t(if narrow {
+                    "store.sys.card_generations_short"
+                } else {
+                    "store.sys.card_generations"
+                }),
                 gen_val,
                 text_pri,
             ),
             (
-                vexel_i18n::t("store.sys.card_profile"),
+                vexel_i18n::t(if narrow {
+                    "store.sys.card_profile_short"
+                } else {
+                    "store.sys.card_profile"
+                }),
                 view.sys_info.profile_pkg_count.to_string(),
                 accent,
             ),
             (
-                vexel_i18n::t("store.sys.card_store_paths"),
+                vexel_i18n::t(if narrow {
+                    "store.sys.card_store_paths_short"
+                } else {
+                    "store.sys.card_store_paths"
+                }),
                 view.sys_info.store_path_count.to_string(),
                 text_pri,
             ),
@@ -2024,9 +2060,9 @@ impl StoreRenderer {
             text.draw_text(
                 canvas,
                 &k,
-                cx + (10.0 * s).round() as i32,
-                y + (7.0 * s).round() as i32,
-                cw - (20.0 * s).round() as i32,
+                cx + card_pad,
+                y + px(if short { 2. } else { 7. }),
+                cw - card_pad * 2,
                 (16.0 * s).round() as i32,
                 TextStyle {
                     font_family: Some(ui_font),
@@ -2040,10 +2076,10 @@ impl StoreRenderer {
             text.draw_text_ellipsized(
                 canvas,
                 &v,
-                cx + (10.0 * s).round() as i32,
-                y + (24.0 * s).round() as i32,
-                cw - (20.0 * s).round() as i32,
-                (24.0 * s).round() as i32,
+                cx + card_pad,
+                y + px(if short { 17. } else { 24. }),
+                cw - card_pad * 2,
+                px(if short { 20. } else { 24. }),
                 TextStyle {
                     font_family: Some(mono_font),
                     monospace: true,
@@ -2054,11 +2090,11 @@ impl StoreRenderer {
                 },
             );
         }
-        y += card_h + (10.0 * s).round() as i32;
+        y += card_h + section_gap;
 
         // Live Update Status Strip + "Check for Updates" button
         let busy = view.busy_label.is_some();
-        let strip_h = (40.0 * s).round() as i32;
+        let strip_h = px(if short { 34. } else { 40. });
         let strip_rect = HitRect {
             x: x0 + pad,
             y,
@@ -2180,16 +2216,17 @@ impl StoreRenderer {
             },
         );
 
-        y += strip_h + (10.0 * s).round() as i32;
+        y += strip_h + section_gap;
 
         // NixOS System Updates Panel (Flake / Channels / Live-ISO guard)
         let can_sys_update = !busy && view.sys_info.config_mode.can_update_system();
         let can_rollback = !busy && view.sys_info.can_rollback;
 
-        let upd_panel_pad = (12.0 * s).round() as i32;
-        let btn_h = (34.0 * s).round() as i32;
-        let upd_panel_h =
-            upd_panel_pad * 2 + (22.0 * s).round() as i32 + (8.0 * s).round() as i32 + btn_h;
+        let upd_panel_pad = px(if short { 5. } else { 12. });
+        let btn_h = px(if short { 28. } else { 34. });
+        let row1_h = px(if short { 18. } else { 22. });
+        let button_gap = px(if short { 4. } else { 8. });
+        let upd_panel_h = upd_panel_pad * 2 + row1_h + button_gap + btn_h;
         canvas.fill_rounded_rect(
             (x0 + pad) as f32,
             y as f32,
@@ -2211,7 +2248,6 @@ impl StoreRenderer {
         let panel_x = x0 + pad + upd_panel_pad;
         let panel_inner_w = (inner_w - upd_panel_pad * 2).max(160);
         let row1_y = y + upd_panel_pad;
-        let row1_h = (22.0 * s).round() as i32;
 
         let sys_upd_title = vexel_i18n::t("store.sys.nixos_section");
         let title_w = (panel_inner_w * 38 / 100).max(150);
@@ -2250,7 +2286,7 @@ impl StoreRenderer {
             }
             NixOsConfigMode::NotNixOs => (vexel_i18n::t("store.sys.mode_not_nixos"), text_mut),
         };
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &mode_badge,
             panel_x + title_w + gap,
@@ -2267,7 +2303,7 @@ impl StoreRenderer {
             },
         );
 
-        let sys_btn_y = row1_y + row1_h + (8.0 * s).round() as i32;
+        let sys_btn_y = row1_y + row1_h + button_gap;
         let btn3_w = (panel_inner_w - gap * 2) / 3;
         let sw_rect = HitRect {
             x: panel_x,
@@ -2316,7 +2352,11 @@ impl StoreRenderer {
                 border,
             );
         }
-        let sw_lbl = vexel_i18n::t("store.sys.btn_sys_switch");
+        let sw_lbl = vexel_i18n::t(if narrow {
+            "store.sys.btn_sys_switch_short"
+        } else {
+            "store.sys.btn_sys_switch"
+        });
         text.draw_text(
             canvas,
             &sw_lbl,
@@ -2356,7 +2396,11 @@ impl StoreRenderer {
             1.0,
             if boot_hov { accent } else { border },
         );
-        let boot_lbl = vexel_i18n::t("store.sys.btn_sys_boot");
+        let boot_lbl = vexel_i18n::t(if narrow {
+            "store.sys.btn_sys_boot_short"
+        } else {
+            "store.sys.btn_sys_boot"
+        });
         text.draw_text(
             canvas,
             &boot_lbl,
@@ -2429,7 +2473,7 @@ impl StoreRenderer {
             self.hit_zones.push((rb_rect, StoreHit::SystemRollback));
         }
 
-        y += upd_panel_h + (10.0 * s).round() as i32;
+        y += upd_panel_h + section_gap;
 
         // Profile & Store Maintenance Actions
         let card_w = (inner_w - gap) / 2;
@@ -2523,12 +2567,17 @@ impl StoreRenderer {
         if !busy {
             self.hit_zones.push((gc_rect, StoreHit::GarbageCollect));
         }
-        y += btn_h + (12.0 * s).round() as i32;
+        let panel_gap = px(if short { 5. } else { 12. });
+        y += btn_h + panel_gap;
 
         // Firmware updates (fwupd)
-        // Leave the output log room for a few lines below the panel (the footer covers the
-        // bottom of this area).
-        let fw_max_h = y0 + h - pad - y - (190.0 * s).round() as i32;
+        // Keep output readable without reserving most of the panel for an empty log.
+        let log_reserve = px(if short || view.logs.len() < 4 {
+            75.
+        } else {
+            110.
+        });
+        let fw_max_h = y0 + h - pad - y - panel_gap - log_reserve;
         y += self.render_firmware_panel(
             canvas,
             text,
@@ -2537,6 +2586,7 @@ impl StoreRenderer {
             y,
             inner_w,
             fw_max_h,
+            short,
             s,
             rad,
             [
@@ -2547,28 +2597,31 @@ impl StoreRenderer {
             sub_sz,
             tiny_sz,
         );
-        y += (12.0 * s).round() as i32;
+        y += panel_gap;
 
         // Nix Output Log Panel (scrollable + copyable)
         let hdr_h = (22.0 * s).round() as i32;
         let copy_w = (64.0 * s).round() as i32;
-        let log_hdr = vexel_i18n::t("store.detail.log_title");
-        text.draw_text(
-            canvas,
-            &log_hdr,
-            x0 + pad,
-            y,
-            (inner_w - copy_w - (8.0 * s).round() as i32).max(60),
-            hdr_h,
-            TextStyle {
-                font_family: Some(ui_font),
-                monospace: false,
-                size: tiny_sz,
-                bold: true,
-                color: text_mut,
-                align: TextAlign::Left,
-            },
-        );
+        let inline = y0 + h - pad - y < px(70.);
+        if !inline {
+            let log_hdr = vexel_i18n::t("store.detail.log_title");
+            text.draw_text(
+                canvas,
+                &log_hdr,
+                x0 + pad,
+                y,
+                (inner_w - copy_w - (8.0 * s).round() as i32).max(60),
+                hdr_h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: tiny_sz,
+                    bold: true,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+        }
         if !view.logs.is_empty() {
             let copy_rect = HitRect {
                 x: x0 + pad + inner_w - copy_w,
@@ -2613,9 +2666,15 @@ impl StoreRenderer {
             );
             self.hit_zones.push((copy_rect, StoreHit::CopyLogs));
         }
-        y += hdr_h + (4.0 * s).round() as i32;
-
-        let log_h = (y0 + h - pad - y).max(60);
+        if !inline {
+            y += hdr_h + px(4.);
+        }
+        let inner_w = if inline && !view.logs.is_empty() {
+            inner_w - copy_w - gap
+        } else {
+            inner_w
+        };
+        let log_h = (y0 + h - pad - y).max(1);
         let log_box = HitRect {
             x: x0 + pad,
             y,
@@ -2647,9 +2706,9 @@ impl StoreRenderer {
                 canvas,
                 &tip,
                 x0 + pad + (12.0 * s).round() as i32,
-                y + (10.0 * s).round() as i32,
-                inner_w - (24.0 * s).round() as i32,
-                (22.0 * s).round() as i32,
+                y + px(10.).min((log_h - px(22.)).max(0) / 2),
+                inner_w - px(24.),
+                px(22.),
                 TextStyle {
                     font_family: Some(mono_font),
                     monospace: true,
@@ -2814,6 +2873,90 @@ mod tests {
                         f64::from(r.y + r.h / 2) / f64::from(scale)
                     ),
                     Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_system_page_keeps_firmware_and_log_actions_visible() {
+        vexel_i18n::init();
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("load test theme");
+        let sys_info = NixSystemInfo {
+            is_nixos: true,
+            config_mode: NixOsConfigMode::Flake,
+            can_rollback: true,
+            ..Default::default()
+        };
+        let firmware = FirmwareStatus::Ready(vec![
+            FirmwareUpdate {
+                device_id: "ssd".into(),
+                name: "SSD".into(),
+                vendor: String::new(),
+                current_version: "1".into(),
+                new_version: "2".into(),
+                summary: String::new(),
+                needs_reboot: true,
+            };
+            4
+        ]);
+        let logs = vec!["a log line".to_string(); 120];
+        let view = RenderView {
+            logs: &logs,
+            ..test_view(&theme, &sys_info, &firmware)
+        };
+        let mut text = TextEngine::new();
+        let mut search = TextInput::new();
+        let mut renderer = StoreRenderer::new();
+        for (height, scale) in [
+            (440, 1.),
+            (440, 1.25),
+            (440, 2.),
+            (480, 1.),
+            (560, 1.),
+            (580, 1.),
+            (670, 1.),
+        ] {
+            let mut canvas =
+                Canvas::new((680. * scale) as u32, (height as f32 * scale) as u32).unwrap();
+            renderer.render(&mut canvas, &mut text, &mut search, &view, scale);
+            let px = |value: f32| (value * vexel_ui::ui_layout_scale(scale)).round() as i32;
+            let footer = if (canvas.height() as i32) < px(500.) {
+                px(28.)
+            } else {
+                px(32.)
+            };
+            let bottom = canvas.height() as i32 - footer;
+            let system = renderer.system_buttons();
+            for expected in [
+                StoreHit::FirmwareRefresh,
+                StoreHit::FirmwareInstall(0),
+                StoreHit::CopyLogs,
+            ] {
+                assert!(system.contains(&expected));
+            }
+            let log = renderer.log_box_rect.unwrap();
+            assert!(
+                log.h >= px(25.) && log.y + log.h <= bottom,
+                "{height} {scale} {log:?}"
+            );
+            for (r, hit) in renderer
+                .hit_zones
+                .iter()
+                .filter(|(_, hit)| hit.is_system_button())
+            {
+                assert!(r.y + r.h <= bottom, "{height} {scale} {hit:?} {r:?}");
+                assert!(
+                    r.y + r.h <= log.y || r.x >= log.x + log.w,
+                    "{hit:?} {r:?} {log:?}"
+                );
+                assert_eq!(
+                    renderer.hit_test(
+                        f64::from(r.x + r.w / 2) / f64::from(scale),
+                        f64::from(r.y + r.h / 2) / f64::from(scale)
+                    ),
+                    Some(hit.clone())
                 );
             }
         }
