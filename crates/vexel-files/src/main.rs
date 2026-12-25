@@ -1494,7 +1494,7 @@ impl FilesApp {
 
     /// Copies text to the clipboard and says so in the status bar.
     pub(crate) fn copy_text(&mut self, text: &str) {
-        if set_wm_clipboard_text(text) {
+        if vexel_ui::write_clipboard_text(text) {
             self.set_status(vexel_i18n::t("files.props.copied"));
         } else {
             self.set_status(vexel_i18n::tf(
@@ -3483,7 +3483,7 @@ impl FilesApp {
             ContextAction::CopyPath => {
                 let p = target.unwrap_or_else(|| self.tab().active().dir.clone());
                 let path_str = p.to_string_lossy().into_owned();
-                if set_wm_clipboard_text(&path_str) {
+                if vexel_ui::write_clipboard_text(&path_str) {
                     self.set_status(vexel_i18n::tf(
                         "files.status.path_copied",
                         &[("path", &path_str)],
@@ -6092,31 +6092,6 @@ pub(crate) fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
             }
         }
     }
-}
-
-fn set_wm_clipboard_text(text: &str) -> bool {
-    let socket = default_socket_path();
-    let Ok(mut stream) = UnixStream::connect(socket) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let req = IpcRequest::new(
-        1,
-        IpcMethod::SetClipboard {
-            text: Some(text.to_string()),
-            png_path: None,
-        },
-    );
-    let Ok(payload) = serde_json::to_string(&req) else {
-        return false;
-    };
-    if writeln!(stream, "{payload}").is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut line = String::new();
-    let _ = BufReader::new(stream).read_line(&mut line);
-    true
 }
 
 fn fetch_theme_from_wm() -> Option<Theme> {
