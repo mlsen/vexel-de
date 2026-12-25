@@ -201,11 +201,10 @@ impl Encoding {
         }
     }
 
-    /// `None` if the text has a character this encoding does not know.
-    fn encode(self, text: &str) -> Option<Vec<u8>> {
-        match self {
-            Self::Utf8 => Some(text.as_bytes().to_vec()),
-            Self::Windows1252 => text
+    /// Fall back to the original UTF-8 bytes for characters outside Windows-1252.
+    fn encode(self, text: String) -> (Vec<u8>, Self) {
+        if self == Self::Windows1252 {
+            let bytes: Option<Vec<_>> = text
                 .chars()
                 .map(|ch| match u32::from(ch) {
                     code @ (0..=0x7f | 0xa0..=0xff) => u8::try_from(code).ok(),
@@ -214,8 +213,12 @@ impl Encoding {
                         .position(|&c| c == ch)
                         .map(|i| 0x80 + i as u8),
                 })
-                .collect(),
+                .collect();
+            if let Some(bytes) = bytes {
+                return (bytes, self);
+            }
         }
+        (text.into_bytes(), Self::Utf8)
     }
 }
 
@@ -619,12 +622,7 @@ impl EditorBuffer {
         let Some(path) = new_path.or_else(|| self.path.clone()) else {
             return Err(vexel_i18n::t("edit.err_no_filename"));
         };
-        let content = self.file_content();
-        // A character the old encoding does not know must not get lost: UTF-8 has them all.
-        let (bytes, encoding) = match self.format.encoding.encode(&content) {
-            Some(bytes) => (bytes, self.format.encoding),
-            None => (content.into_bytes(), Encoding::Utf8),
-        };
+        let (bytes, encoding) = self.format.encoding.encode(self.file_content());
         write_file(&path, &bytes)?;
         // Not before: after a failed save the buffer is what it was.
         let converted = encoding != self.format.encoding;
@@ -2393,6 +2391,17 @@ mod tests {
             assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o640);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_saves_reuse_the_text_buffer() {
+        for encoding in [Encoding::Utf8, Encoding::Windows1252] {
+            let text = "Größe →".repeat(8192);
+            let ptr = text.as_ptr();
+            let (bytes, written) = encoding.encode(text);
+            assert_eq!(written, Encoding::Utf8);
+            assert_eq!(bytes.as_ptr(), ptr);
+        }
     }
 
     #[test]
