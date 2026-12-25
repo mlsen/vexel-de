@@ -38,19 +38,26 @@ pub fn next_seq() -> u64 {
 /// Reads `dir` the way a pane shows it: the home trash merges every volume trash, and
 /// trash entries get their original location / deletion date.
 pub fn scan_listing(dir: &Path) -> Result<Vec<FileEntry>, String> {
-    let mut all = scan_directory(dir)?;
-    if dir == crate::trash::home_trash().files {
+    let Some(trash) = crate::trash::trash_for_files(dir) else {
+        return scan_directory(dir);
+    };
+    let trashes = if trash.topdir.is_none() {
+        if let Some(base) = dir.parent() {
+            vexel_protocol::sys::trash::check_layout(base, None).map_err(|e| e.to_string())?;
+        }
         // The trash place shows every trash (USB sticks and other drives keep their
         // own .Trash-UID), as the count and "Empty" do.
-        for t in crate::trash::all_trash_dirs().into_iter().skip(1) {
-            if let Ok(more) = scan_directory(&t.files) {
-                all.extend(more);
-            }
+        crate::trash::all_trash_dirs()
+    } else {
+        vec![trash]
+    };
+    let mut all = scan_directory(dir)?;
+    for t in trashes.iter().skip(1) {
+        if let Ok(more) = scan_directory(&t.files) {
+            all.extend(more);
         }
     }
-    if crate::trash::is_trash_files_dir(dir) {
-        crate::trash::annotate(&mut all);
-    }
+    crate::trash::annotate(&mut all, &trashes);
     Ok(all)
 }
 

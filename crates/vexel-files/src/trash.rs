@@ -136,22 +136,45 @@ pub fn all_trash_dirs() -> Vec<TrashDir> {
     out
 }
 
-/// Whether `dir` is the `files` directory of a trash.
+/// The UI offers permanent deletion here. A backup or a similarly named folder
+/// inside a project must never activate the trash actions.
 pub fn is_trash_files_dir(dir: &Path) -> bool {
-    dir == home_trash().files
-        || (dir.file_name().is_some_and(|n| n == "files")
-            && dir.parent().is_some_and(|p| {
-                p.file_name().is_some_and(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with(".Trash-") || p.parent().is_some_and(|pp| pp.ends_with(".Trash"))
-                })
-            }))
+    trash_for_files(dir).is_some()
+}
+
+pub fn trash_for_files(dir: &Path) -> Option<TrashDir> {
+    if dir.file_name()? != "files" {
+        return None;
+    }
+    let home = home_trash();
+    if dir == home.files {
+        return Some(home);
+    }
+    let base = dir.parent()?;
+    let parent = base.parent()?;
+    let uid = uid();
+    let top = if base.ends_with(format!(".Trash-{uid}")) {
+        parent
+    } else if parent.ends_with(".Trash") && base.ends_with(uid.to_string()) {
+        parent.parent()?
+    } else {
+        return None;
+    };
+    if !mount_points().iter().any(|m| m == top) {
+        return None;
+    }
+    check_layout(base, Some(top)).ok()?;
+    Some(TrashDir::at(base.to_owned(), Some(top.to_owned())))
 }
 
 /// The trash a top-level trashed item belongs to.
 pub fn trash_of_item(item: &Path) -> Option<TrashDir> {
     let parent = item.parent()?;
-    all_trash_dirs().into_iter().find(|t| t.files == parent)
+    let trash = trash_for_files(parent)?;
+    if trash.topdir.is_none() {
+        check_layout(parent.parent()?, None).ok()?;
+    }
+    Some(trash)
 }
 
 fn percent_decode(s: &str) -> PathBuf {
@@ -243,9 +266,8 @@ fn deletion_secs(d: &str) -> Option<i64> {
 
 /// Shows where trashed items came from and when they were deleted (the date
 /// replaces the modification time, so "sort by date" sorts by deletion).
-pub fn annotate(entries: &mut [FileEntry]) {
+pub fn annotate(entries: &mut [FileEntry], trashes: &[TrashDir]) {
     // Entries may come from several trashes (the trash view merges them all).
-    let mut trashes: Vec<TrashDir> = Vec::new();
     for e in entries.iter_mut() {
         let Some(name) = e.path.file_name() else {
             continue;
@@ -253,15 +275,8 @@ pub fn annotate(entries: &mut [FileEntry]) {
         let Some(parent) = e.path.parent() else {
             continue;
         };
-        let t = match trashes.iter().find(|t| t.files == parent) {
-            Some(t) => t.clone(),
-            None => match trash_of_item(&e.path) {
-                Some(t) => {
-                    trashes.push(t.clone());
-                    t
-                }
-                None => continue,
-            },
+        let Some(t) = trashes.iter().find(|t| t.files == parent) else {
+            continue;
         };
         let Ok(content) = fs::read_to_string(t.info_file(&name.to_string_lossy())) else {
             continue;
@@ -598,6 +613,20 @@ mod tests {
 
         assert!(parse_trashinfo("[Other]\nPath=/x\n", None).is_none());
         assert_eq!(percent_encode(Path::new("/a b/ü")), "/a%20b/%C3%BC");
+    }
+
+    #[test]
+    fn a_copy_of_a_trash_is_an_ordinary_folder() {
+        let base = Path::new("/backups/images");
+        for dir in [
+            base.join(".Trash-photos/files"),
+            base.join(".Trash/others/files"),
+            base.join(format!(".Trash-{}/files", uid())),
+            base.join(format!(".Trash/{}/files", uid())),
+        ] {
+            assert!(!is_trash_files_dir(&dir));
+            assert!(trash_of_item(&dir.join("note")).is_none());
+        }
     }
 
     #[test]
