@@ -120,25 +120,39 @@ impl FileChooser {
     ) -> PickerResult {
         let _guard = self.activity.begin();
         let (close_tx, close_rx) = async_channel::bounded(1);
-        if let Err(e) = server.at(handle, Request { close: close_tx }).await {
-            warn!(handle = %handle.as_str(), error = %e, "cannot export Request object");
+        match server.at(handle, Request { close: close_tx }).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // This path belongs to a different picker. In particular, its Request
+                // object must stay registered so the caller can still close it.
+                warn!(handle = %handle.as_str(), "duplicate picker request");
+                return PickerResult::Failed;
+            }
+            Err(e) => {
+                warn!(handle = %handle.as_str(), error = %e, "cannot export Request object");
+                return PickerResult::Failed;
+            }
         }
         let pid = AtomicU32::new(0);
-        let result = future::or(run_picker(argv, &pid), async {
-            let _ = close_rx.recv().await;
-            info!(handle = %handle.as_str(), "request closed by caller");
-            // The picker runs in its own process group: take its helpers down with it.
-            // Dropping the losing future then reaps the picker itself (kill_on_drop).
-            let pid = pid.load(Ordering::SeqCst);
-            if pid != 0 {
-                // SAFETY: plain kill(2) on the picker's process group.
-                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            }
-            PickerResult::Failed
-        })
-        .await;
+        let result = future::or(run_picker(argv, &pid), wait_for_close(close_rx, &pid)).await;
         let _ = server.remove::<Request, _>(handle).await;
         result
+    }
+}
+
+async fn wait_for_close(close: async_channel::Receiver<()>, pid: &AtomicU32) -> PickerResult {
+    let closed = close.recv().await.is_ok();
+    // The picker runs in its own process group. Dropping the losing future reaps
+    // the picker itself (kill_on_drop).
+    let pid = pid.load(Ordering::SeqCst);
+    if pid != 0 {
+        // SAFETY: plain kill(2) on the picker's process group.
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    }
+    if closed {
+        PickerResult::Cancelled
+    } else {
+        PickerResult::Failed
     }
 }
 
@@ -164,6 +178,7 @@ async fn run_picker(argv: Vec<OsString>, pid: &AtomicU32) -> PickerResult {
     if let Some(mut pipe) = child.stdout.take() {
         if let Err(e) = pipe.read_to_end(&mut stdout).await {
             warn!(error = %e, "reading picker output failed");
+            return PickerResult::Failed;
         }
     }
     let status = match child.status().await {
@@ -379,6 +394,33 @@ impl FileChooser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_duplicate_handle_leaves_the_original_dialog_reachable() {
+        future::block_on(async {
+            let (end, _peer) = zbus::connection::socket::Channel::pair();
+            let conn = zbus::connection::Builder::authenticated_socket(end, zbus::Guid::generate())
+                .unwrap()
+                .p2p()
+                .build()
+                .await
+                .unwrap();
+            let server = conn.object_server();
+            let handle = OwnedObjectPath::try_from("/desktop/request/1").unwrap();
+            let (close, waiting) = async_channel::bounded(1);
+            assert!(server.at(&handle, Request { close }).await.unwrap());
+            let chooser = FileChooser {
+                activity: Arc::new(Activity::new()),
+            };
+            let result = chooser.pick(server, &handle, vec!["--help".into()]).await;
+            assert!(matches!(result, PickerResult::Failed));
+            let original = server.interface::<_, Request>(&handle).await.unwrap();
+            original.get().await.close();
+            let closed = wait_for_close(waiting, &AtomicU32::new(0)).await;
+            assert_eq!(respond(closed, |_| unreachable!()).0, RESPONSE_CANCELLED);
+            assert_eq!(chooser.activity.in_flight(), 0);
+        });
+    }
 
     #[test]
     fn the_accept_label_loses_its_shortcut_underline() {

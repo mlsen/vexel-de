@@ -17,3 +17,6 @@ libc = "0.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zbus = "5"
+
+[dev-dependencies]
+zbus = { version = "5", features = ["p2p"] }
