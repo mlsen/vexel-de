@@ -4,20 +4,17 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use image::codecs::{bmp, gif, ico, jpeg, png, tiff, webp};
 use image::{
     AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, ImageResult,
 };
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest};
 
 use crate::loader::{DecodedImage, FileStamp};
 
@@ -61,7 +58,7 @@ pub enum SaveJob {
     Overwrite { force: bool },
     /// New file next to it.
     Copy { edited: bool },
-    /// PNG at this path, handed to the clipboard.
+    /// PNG in this runtime directory, handed to the clipboard.
     Clipboard(PathBuf),
 }
 
@@ -150,34 +147,15 @@ fn run(img: &DecodedImage, job: &SaveJob) -> Result<Saved, SaveError> {
     match job {
         SaveJob::Overwrite { force } => overwrite(img, *force).map(Saved::Original),
         SaveJob::Copy { edited } => save_copy(img, *edited).map(Saved::Copy),
-        SaveJob::Clipboard(path) => {
-            write_png(img, path)?;
-            if offer_png(path) {
-                Ok(Saved::Clipboard)
-            } else {
-                Err(SaveError::Failed(vexel_i18n::t("ux.copy_failed")))
-            }
-        }
+        SaveJob::Clipboard(dir) => copy_to_clipboard(img, dir, offer_png),
     }
 }
 
-/// Asks the compositor to put the picture at `path` into the clipboard.
+/// The compositor must have accepted the PNG before its file can go away.
+/// Large images can exceed its limit and still be handed to wl-copy.
 fn offer_png(path: &Path) -> bool {
-    let send = || -> io::Result<()> {
-        let mut stream = UnixStream::connect(default_socket_path())?;
-        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(200)))?;
-        let req = IpcRequest::new(
-            1,
-            IpcMethod::SetClipboard {
-                text: None,
-                png_path: Some(path.to_string_lossy().into_owned()),
-            },
-        );
-        writeln!(stream, "{}", serde_json::to_string(&req)?)?;
-        stream.flush()
-    };
-    send().is_ok()
+    vexel_ui::widgets::set_wm_clipboard(None, Some(path))
+        || fs::read(path).is_ok_and(|bytes| vexel_protocol::sys::wl_copy(&bytes, Some("image/png")))
 }
 
 /// Replaces the file `img` was loaded from.
@@ -193,16 +171,18 @@ fn overwrite(img: &DecodedImage, force: bool) -> Result<FileStamp, SaveError> {
     if has_many_images(&dst).unwrap_or(false) {
         return Err(SaveError::ManyImages);
     }
-    let tmp = TempFile::beside(&dst);
-    encode(img, &tmp.0, format)?;
+    let tmp = TempFile::beside(&dst)?;
+    encode(img, &tmp.file, format)?;
     if let Ok(meta) = fs::metadata(&dst) {
-        let _ = fs::set_permissions(&tmp.0, meta.permissions());
+        tmp.file.set_permissions(meta.permissions())?;
     }
+    // On disk before the rename makes it the only copy.
+    tmp.file.sync_all()?;
     // Encoding a large image takes long enough for another program to save.
     if changed() {
         return Err(SaveError::Changed);
     }
-    fs::rename(&tmp.0, &dst)?;
+    fs::rename(&tmp.path, &dst)?;
     FileStamp::of(&dst).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
 }
 
@@ -214,18 +194,21 @@ fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
         ImageFormat::Ico if edited => ImageFormat::Png,
         other => other,
     };
-    let tmp = TempFile::beside(&img.path);
+    let tmp = TempFile::beside(&img.path)?;
     if edited {
-        encode(img, &tmp.0, format)?;
+        encode(img, &tmp.file, format)?;
     } else {
-        fs::copy(&img.path, &tmp.0)?;
+        let mut source = File::open(&img.path)?;
+        io::copy(&mut source, &mut &tmp.file)?;
+        tmp.file.set_permissions(source.metadata()?.permissions())?;
     }
+    tmp.file.sync_all()?;
     loop {
         let dst = edited_copy_path(&img.path, format != img.source.format);
         // Claims the name, so the rename below can never replace a file of the user.
         match File::options().write(true).create_new(true).open(&dst) {
             Ok(_) => {
-                if let Err(err) = fs::rename(&tmp.0, &dst) {
+                if let Err(err) = fs::rename(&tmp.path, &dst) {
                     let _ = fs::remove_file(&dst);
                     return Err(err.into());
                 }
@@ -237,11 +220,18 @@ fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
     }
 }
 
-fn write_png(img: &DecodedImage, dst: &Path) -> Result<(), SaveError> {
-    let tmp = TempFile::beside(dst);
-    encode(img, &tmp.0, ImageFormat::Png)?;
-    fs::rename(&tmp.0, dst)?;
-    Ok(())
+fn copy_to_clipboard(
+    img: &DecodedImage,
+    dir: &Path,
+    offer: impl FnOnce(&Path) -> bool,
+) -> Result<Saved, SaveError> {
+    let tmp = TempFile::create_in(dir)?;
+    encode(img, &tmp.file, ImageFormat::Png)?;
+    if offer(&tmp.path) {
+        Ok(Saved::Clipboard)
+    } else {
+        Err(SaveError::Failed(vexel_i18n::t("ux.copy_failed")))
+    }
 }
 
 /// Free name for an edited copy. `as_png` when the copy cannot have the original's type.
@@ -266,26 +256,46 @@ fn edited_copy_path(original: &Path, as_png: bool) -> PathBuf {
 }
 
 /// Scratch file in the directory of the destination; removed unless it was renamed away.
-struct TempFile(PathBuf);
+struct TempFile {
+    path: PathBuf,
+    file: File,
+}
 
 impl TempFile {
-    fn beside(dst: &Path) -> Self {
-        Self(dst.with_file_name(format!(".vexel-view-{}.tmp", std::process::id())))
+    fn beside(dst: &Path) -> io::Result<Self> {
+        Self::create_in(dst.parent().unwrap_or_else(|| Path::new(".")))
+    }
+
+    fn create_in(dir: &Path) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".vexel-view-{}-{n}.tmp", std::process::id()));
+            match File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => return Ok(Self { path, file }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
-fn encode(img: &DecodedImage, dst: &Path, format: ImageFormat) -> Result<(), SaveError> {
-    let mut out = BufWriter::new(File::create(dst)?);
+fn encode(img: &DecodedImage, dst: &File, format: ImageFormat) -> Result<(), SaveError> {
+    let mut out = BufWriter::new(dst);
     encode_to(img, &mut out, format)?;
-    let file = out.into_inner().map_err(|e| e.into_error())?;
-    // On disk before the rename makes it the only copy.
-    file.sync_all()?;
+    out.flush()?;
     Ok(())
 }
 
@@ -455,6 +465,32 @@ mod tests {
     use super::*;
     use crate::loader::{decode_image_file, test_dir};
     use image::ImageDecoder;
+    use std::time::Duration;
+
+    #[test]
+    fn clipboard_copies_keep_private_files_until_accepted_or_rejected() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = test_dir("clipboard-copies");
+        let photo = dir.join("photo.jpg");
+        write_photo(&photo);
+        let img = decode_image_file(&photo).unwrap();
+        let result = copy_to_clipboard(&img, &dir, |first| {
+            assert_eq!(fs::metadata(first).unwrap().mode() & 0o777, 0o600);
+            let data = fs::read(first).unwrap();
+            assert_eq!(image::guess_format(&data).unwrap(), ImageFormat::Png);
+            let rejected = copy_to_clipboard(&img, &dir, |second| {
+                assert_ne!(first, second);
+                assert_eq!(fs::read(second).unwrap(), data);
+                false
+            });
+            assert!(matches!(rejected, Err(SaveError::Failed(_))));
+            assert_eq!(fs::read(first).unwrap(), data);
+            true
+        });
+        assert_eq!(result, Ok(Saved::Clipboard));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// EXIF block with maker "VEXEL", orientation 6 and an embedded preview "PREVIEW!".
     fn exif() -> Vec<u8> {

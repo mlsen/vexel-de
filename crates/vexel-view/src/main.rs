@@ -476,9 +476,7 @@ impl ViewApp {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        self.start_save(SaveJob::Clipboard(
-            clip_dir.join("vexel-view-clipboard.png"),
-        ));
+        self.start_save(SaveJob::Clipboard(clip_dir));
     }
 
     fn hit_test_crop_handle(&self, logical_x: f64, logical_y: f64) -> Option<CropDrag> {
