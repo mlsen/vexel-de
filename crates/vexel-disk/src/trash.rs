@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vexel_i18n::format_bytes;
+use vexel_protocol::sys::transfer::{sync_drive, tree_stamp};
 use vexel_protocol::sys::trash::{check_layout, try_lock, Access};
 
 use crate::scanner::{dir_size, is_protected_path, statvfs_space};
@@ -417,13 +418,15 @@ enum PutError {
     Failed(String),
     /// The item is complete in the trash, but the original could not be removed entirely.
     OriginalLeft(String),
+    /// The copy is published. Keep its info and leave the source alone.
+    Changed(String),
 }
 
 impl PutError {
     fn message(self) -> String {
         match self {
             PutError::OtherDrive => io::Error::from_raw_os_error(libc::EXDEV).to_string(),
-            PutError::Failed(e) => e,
+            PutError::Failed(e) | PutError::Changed(e) => e,
             PutError::OriginalLeft(e) => {
                 vexel_i18n::tf("disk.err.trash_original_left", &[("error", &e)])
             }
@@ -586,28 +589,78 @@ fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Copies to another file system, and removes the original only after a complete copy. A
-/// copy that fails halfway is removed again.
-fn copy_then_remove(src: &Path, dst: &Path) -> Result<(), PutError> {
-    let copied = Command::new("cp")
+fn copy_item(src: &Path, dst: &Path) -> Result<(), PutError> {
+    let output = Command::new("cp")
         .args(["-a", "--reflink=auto", "-T", "--"])
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())
-        .and_then(|out| {
-            if out.status.success() {
-                return Ok(());
-            }
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(err.lines().next().unwrap_or("cp").to_string())
-        });
-    if let Err(e) = copied {
-        let _ = remove_tree(dst);
-        return Err(PutError::Failed(e));
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    Err(PutError::Failed(
+        err.lines().next().unwrap_or("cp").to_string(),
+    ))
+}
+
+fn copy_then_remove(src: &Path, dst: &Path) -> Result<(), PutError> {
+    copy_with(src, dst, copy_item)
+}
+
+/// Publish only a finished copy. In particular, cp must never overwrite an item
+/// that appeared while this job was running or clean it up after a failed copy.
+fn copy_with(
+    src: &Path,
+    dst: &Path,
+    copy: impl FnOnce(&Path, &Path) -> Result<(), PutError>,
+) -> Result<(), PutError> {
+    let source = tree_stamp(src)?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let drive = fs::File::open(parent)?;
+    let mut n = 0u64;
+    let stage = loop {
+        let stage = parent.join(format!(".vexel-disk-{}-{n}.part", std::process::id()));
+        n += 1;
+        if stage == dst {
+            continue;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&stage) {
+            Ok(()) => break stage,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let staged = stage.join("item");
+    let publish = (|| {
+        copy(src, &staged)?;
+        let target = tree_stamp(&staged)?;
+        move_noreplace(&staged, dst)?;
+        Ok::<_, PutError>(target)
+    })();
+    if publish.is_err() {
+        let _ = remove_tree(&staged);
+    }
+    let _ = fs::remove_dir(&stage);
+    let target = publish?;
+    // Both sides may change while the drive flushes a large transfer.
+    sync_drive(Some(&drive)).map_err(|e| PutError::Changed(e.to_string()))?;
+    if !tree_stamp(dst).is_ok_and(|stamp| stamp == target) {
+        return Err(PutError::Changed(vexel_i18n::tf(
+            "files.err.target_changed",
+            &[("path", &dst.display().to_string())],
+        )));
+    }
+    if !tree_stamp(src).is_ok_and(|stamp| stamp == source) {
+        return Err(PutError::Changed(vexel_i18n::tf(
+            "files.err.source_changed",
+            &[("path", &src.display().to_string())],
+        )));
     }
     remove_tree(src).map_err(|e| PutError::OriginalLeft(e.to_string()))
 }
@@ -904,6 +957,51 @@ mod tests {
         p.trash(&dir).unwrap();
         assert!(!dir.exists());
         assert_eq!(names(&p.home.files().join("dir")), ["a", "secret"]);
+        assert_eq!(names(&p.home.info()), ["dir.trashinfo"]);
+    }
+
+    #[test]
+    fn a_cross_drive_copy_keeps_later_edits_and_never_steals_the_destination() {
+        let tmp = TempDir::new(&std::env::temp_dir(), "copy-change");
+        let p = places(&tmp.0, &[Path::new("/")]);
+        p.home.ensure().unwrap();
+        let src = tmp.0.join("dir");
+        let dst = p.home.files().join("dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("note"), "old").unwrap();
+        let result = put(&p.home, &src, |src, dst| {
+            copy_with(src, dst, |src, staged| {
+                copy_item(src, staged)?;
+                assert!(!dst.exists());
+                fs::write(src.join("note"), "edited after copying")?;
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(PutError::Changed(_))));
+        assert_eq!(
+            fs::read_to_string(src.join("note")).unwrap(),
+            "edited after copying"
+        );
+        assert_eq!(fs::read_to_string(dst.join("note")).unwrap(), "old");
+        assert_eq!(names(&p.home.files()), ["dir"]);
+        assert_eq!(names(&p.home.info()), ["dir.trashinfo"]);
+
+        let source = tmp.0.join("report");
+        fs::write(&source, "source").unwrap();
+        assert!(put(&p.home, &source, |src, dst| {
+            copy_with(src, dst, |src, staged| {
+                copy_item(src, staged)?;
+                fs::write(dst, "keep")?;
+                Ok(())
+            })
+        })
+        .is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "source");
+        assert_eq!(
+            fs::read_to_string(p.home.files().join("report")).unwrap(),
+            "keep"
+        );
+        assert_eq!(names(&p.home.files()), ["dir", "report"]);
         assert_eq!(names(&p.home.info()), ["dir.trashinfo"]);
     }
 
