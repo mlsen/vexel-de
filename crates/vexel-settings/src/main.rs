@@ -20,8 +20,11 @@ mod pages_rebuild;
 mod pages_time;
 mod pages_tools;
 mod pages_users;
+mod pages_vpn;
 mod ui;
 mod users;
+mod vpn;
+mod vpn_import;
 mod waker;
 mod wayland_handlers;
 
@@ -92,6 +95,7 @@ use crate::pages_power::PowerPageState;
 use crate::pages_time::TimePageState;
 use crate::pages_tools::ToolsPageState;
 use crate::pages_users::{UserForm, UsersPageState};
+use crate::pages_vpn::VpnWorker;
 use crate::ui::{
     filtered_nav_pages, Confirm, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer,
     UiState, KB_ROW_H, SIDEBAR_W,
@@ -166,6 +170,7 @@ struct SettingsApp {
     audio_net: AudioNetStatus,
     sys_worker: SysControlWorker,
     net_state: NetPageState,
+    vpn_worker: VpnWorker,
     net_worker: NetworkWorker,
     bt_state: BtPageState,
     bt_worker: BluetoothWorker,
@@ -719,6 +724,11 @@ impl SettingsApp {
             Some(Confirm::DeleteConn { uuid, .. }) if yes => {
                 if self.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
                     self.net_state.edit_uuid = None;
+                }
+                let form = &mut self.net_state.vpn.form;
+                if form.as_ref().is_some_and(|f| f.profile.uuid == uuid) {
+                    self.vpn_worker.cancel();
+                    *form = None;
                 }
                 self.net_state.loading = true;
                 self.net_worker.delete_conn(uuid);
@@ -1282,6 +1292,15 @@ impl SettingsApp {
                 self.net_state.loading = true;
                 self.net_worker.disconnect_device(dev);
                 self.mark_dirty();
+            }
+            SettingsHit::NetVpnImport
+            | SettingsHit::NetVpnEdit(_)
+            | SettingsHit::NetVpnSubmit
+            | SettingsHit::NetVpnCancel
+            | SettingsHit::NetVpnRemember
+            | SettingsHit::NetVpnAllTraffic => self.handle_vpn_hit(hit),
+            SettingsHit::NetToggleConn(uuid, false) if self.net_state.is_plugin_vpn(&uuid) => {
+                self.connect_vpn(uuid);
             }
             SettingsHit::NetToggleConn(uuid, active) => {
                 self.net_state.loading = true;
@@ -2475,6 +2494,7 @@ fn main() {
         audio_net: AudioNetStatus::default(),
         sys_worker: SysControlWorker::spawn(),
         net_state: NetPageState::default(),
+        vpn_worker: VpnWorker::new(),
         net_worker: NetworkWorker::spawn(),
         bt_state: BtPageState::default(),
         bt_worker: BluetoothWorker::spawn(),
@@ -2564,6 +2584,9 @@ fn main() {
     // Pre-warm async hardware probes off-thread so Network/Bluetooth/Printers open without a flash
     app.net_state.loading = true;
     app.net_worker.refresh(false);
+    if let Some(uuid) = page_arg.as_deref().and_then(pages_vpn::profile_in_page_arg) {
+        app.connect_vpn(uuid.to_string());
+    }
     app.bt_state.loading = true;
     app.bt_worker.refresh();
     app.tools_state.printers_loading = true;
@@ -2642,6 +2665,9 @@ fn main() {
                     if let Some(page_name) = trimmed.strip_prefix("page ") {
                         let target = SettingsPage::from_arg(page_name);
                         app.handle_click(SettingsHit::Nav(target), 0.0);
+                        if let Some(uuid) = pages_vpn::profile_in_page_arg(page_name) {
+                            app.connect_vpn(uuid.to_string());
+                        }
                     }
                     let _ = stream.write_all(b"ok\n");
                 }
@@ -2685,6 +2711,9 @@ fn main() {
                     app.set_status(err);
                 }
             }
+        }
+        while let Some(ev) = app.vpn_worker.poll_event() {
+            app.handle_vpn_event(ev);
         }
         while let Some(ev) = app.bt_worker.poll_event() {
             match ev {

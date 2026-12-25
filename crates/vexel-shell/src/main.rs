@@ -1362,6 +1362,10 @@ impl ShellApp {
             }
         }
         if let Some(upd) = self.sys_worker.poll_net_update() {
+            if let Some(uuid) = &upd.vpn_login {
+                self.close_quick_settings();
+                ipc_client::spawn(&format!("vexel-settings --page vpn:{uuid}"));
+            }
             if let Some(qs) = &mut self.quick_settings {
                 qs.state.net_snapshot = upd.snapshot;
                 qs.state.net_loading = false;

@@ -63,6 +63,7 @@ impl SettingsPage {
             "desktop" | "taskbar" | "panel" | "windows" | "rules" => Self::Desktop,
             "keybinds" | "keys" | "shortcuts" => Self::Keybinds,
             "network" | "wifi" | "vpn" | "net" | "ethernet" => Self::Network,
+            arg if arg.starts_with("vpn:") => Self::Network,
             "bluetooth" | "bt" => Self::Bluetooth,
             "audio" | "sound" | "volume" => Self::Audio,
             "power" | "battery" | "energy" | "idle" => Self::Power,
@@ -225,6 +226,12 @@ pub enum SettingsHit {
     NetEditClose,
     NetPwSubmit,
     NetPwCancel,
+    NetVpnImport,
+    NetVpnEdit(String),
+    NetVpnSubmit,
+    NetVpnCancel,
+    NetVpnRemember,
+    NetVpnAllTraffic,
     // Bluetooth
     BtScan,
     BtTogglePower,
@@ -2124,6 +2131,81 @@ mod tests {
         window.backup.snap.config = Err("backup.toml ist nicht lesbar".into());
         window.draw("backup-broken", size, SettingsPage::Backup, |_| {});
         assert!(!drawn(&window, SettingsHit::BackupSetUp));
+    }
+
+    /// To look at them: `VEXEL_DUMP_PAGES`.
+    #[test]
+    fn the_vpn_form_shows_what_each_step_needs() {
+        use crate::pages_vpn::{VpnField, VpnForm, VpnPhase};
+        use crate::vpn::{Challenge, Profile};
+
+        let mut window = Window::new();
+        let snap = &mut window.net.snapshot;
+        snap.available = true;
+        for (i, kind) in ["vpn", "wireguard"].iter().enumerate() {
+            snap.vpn_connections.push(SavedConnection {
+                name: ["Firma mit einem recht langen Namen", "Heimnetz"][i].into(),
+                uuid: format!("v{i}"),
+                kind: kind.to_string(),
+                device: String::new(),
+                active: i == 1,
+                autoconnect: false,
+                is_vpn: true,
+                ip4_method: "auto".into(),
+                ip4_addr: String::new(),
+                ip4_gateway: String::new(),
+                ip4_dns: String::new(),
+            });
+        }
+        let page = SettingsPage::Network;
+        let drawn = |window: &Window, hit| window.renderer.hit_rect_for(&hit).is_some();
+        let field = |f| SettingsHit::FocusField(TextField::Vpn(f));
+        let mut form = VpnForm::new(Profile {
+            name: "Firma mit einem recht langen Namen".into(),
+            openvpn: true,
+            user_pass: true,
+            key_password: true,
+            username: "m.muster".into(),
+            ..Profile::default()
+        });
+        form.error = Some(vexel_i18n::t("settings.vpn.err_login"));
+        form.notes = vec![vexel_i18n::t("settings.vpn.note_static_challenge")];
+        for (name, w) in [("vpn-login", 1040), ("vpn-login-720", 720)] {
+            window.net.vpn.form = Some(form.clone());
+            window.draw(name, (w, 1300, 1.0), page, |_| {});
+            for hit in [
+                SettingsHit::NetVpnImport,
+                SettingsHit::NetVpnEdit("v0".into()),
+                SettingsHit::NetVpnSubmit,
+                SettingsHit::NetVpnCancel,
+                SettingsHit::NetVpnRemember,
+                SettingsHit::NetVpnAllTraffic,
+                field(VpnField::User),
+                field(VpnField::Password),
+                field(VpnField::Code),
+                field(VpnField::KeyPassword),
+            ] {
+                assert!(drawn(&window, hit.clone()), "{name}: {hit:?}");
+            }
+            assert!(!drawn(&window, SettingsHit::NetVpnEdit("v1".into())));
+            assert!(!drawn(&window, field(VpnField::Answer)));
+        }
+
+        form.phase = VpnPhase::Connecting;
+        window.net.vpn.form = Some(form.clone());
+        window.draw("vpn-connecting", (1040, 740, 1.0), page, |_| {});
+        assert!(drawn(&window, SettingsHit::NetVpnCancel));
+        assert!(!drawn(&window, SettingsHit::NetVpnSubmit));
+        assert!(!drawn(&window, field(VpnField::Password)));
+
+        form.phase = VpnPhase::Challenge(Challenge {
+            text: "Enter the code from your phone".into(),
+            echo: true,
+        });
+        window.net.vpn.form = Some(form);
+        window.draw("vpn-challenge", (1040, 740, 1.0), page, |_| {});
+        assert!(drawn(&window, field(VpnField::Answer)));
+        assert!(drawn(&window, SettingsHit::NetVpnSubmit));
     }
 
     #[test]

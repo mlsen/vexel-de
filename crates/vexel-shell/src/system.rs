@@ -140,6 +140,8 @@ pub struct NetUpdate {
     pub message: Option<(bool, String)>,
     /// The Wi-Fi network that could not be connected to.
     pub wifi_failed: Option<String>,
+    /// This VPN needs a login, which is typed into VEXEL Settings.
+    pub vpn_login: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -809,14 +811,14 @@ fn run_net_worker(
         if let Some(dev) = disconnect {
             message = outcome(network::disconnect_device(&dev));
         }
-        if let Some((uuid, active)) = vpn {
-            message = outcome(if active {
-                network::deactivate_connection(&uuid)
-            } else {
-                network::activate_connection(&uuid)
-            });
+        let mut vpn_login = None;
+        match vpn {
+            Some((uuid, true)) => message = outcome(network::deactivate_connection(&uuid)),
+            Some((uuid, false)) if network::vpn_needs_login(&uuid) => vpn_login = Some(uuid),
+            Some((uuid, false)) => message = outcome(network::activate_connection(&uuid)),
+            None => {}
         }
-        if message.is_some() {
+        if message.is_some() || vpn_login.is_some() {
             refresh = refresh.or(Some(false));
             status = true;
         }
@@ -826,6 +828,7 @@ fn run_net_worker(
                 snapshot,
                 message,
                 wifi_failed,
+                vpn_login,
             });
             crate::wake::notify();
         }

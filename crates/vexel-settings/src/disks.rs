@@ -359,8 +359,10 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-pub fn picker_argv(title: &str, accept: &str, filter_label: &str) -> Vec<String> {
-    let globs = ["*.iso", "*.img", "*.raw", "*.bin"]
+const IMAGE_GLOBS: [&str; 4] = ["*.iso", "*.img", "*.raw", "*.bin"];
+
+pub fn picker_argv(title: &str, accept: &str, filter_label: &str, globs: &[&str]) -> Vec<String> {
+    let globs = globs
         .iter()
         .map(|g| format!("glob:{g}"))
         .collect::<Vec<_>>()
@@ -406,11 +408,22 @@ pub fn parse_picker_output(stdout: &str) -> Option<PathBuf> {
 
 /// Runs the picker (blocking): `Ok(None)` when the user cancelled.
 pub fn pick_image() -> Result<Option<PathBuf>, String> {
-    let argv = picker_argv(
+    pick_file(
         &vexel_i18n::t("settings.disks.pick_title"),
         &vexel_i18n::t("settings.disks.pick_accept"),
         &vexel_i18n::t("settings.disks.pick_filter"),
-    );
+        &IMAGE_GLOBS,
+    )
+}
+
+/// Asks for a file. `Ok(None)` if none was picked.
+pub fn pick_file(
+    title: &str,
+    accept: &str,
+    filter_label: &str,
+    globs: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    let argv = picker_argv(title, accept, filter_label, globs);
     let out = std::process::Command::new(files_bin())
         .args(&argv)
         .stdin(std::process::Stdio::null())
@@ -994,7 +1007,12 @@ mod tests {
 
     #[test]
     fn picker_round_trip() {
-        let argv = picker_argv("Abbild wählen", "Öffnen", "Abbilder (*.iso, *.img)");
+        let argv = picker_argv(
+            "Abbild wählen",
+            "Öffnen",
+            "Abbilder (*.iso, *.img)",
+            &IMAGE_GLOBS,
+        );
         assert_eq!(&argv[..2], ["--choose", "open"]);
         assert!(argv.contains(&"--title=Abbild wählen".to_string()));
         assert!(argv.iter().any(|a| a

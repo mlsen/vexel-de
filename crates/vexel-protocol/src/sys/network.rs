@@ -175,6 +175,10 @@ pub fn parse_saved_connections(output: &str) -> Vec<SavedConnection> {
         if kind == "loopback" || kind == "bridge" || name == "lo" {
             continue;
         }
+        // The tunnel of a connected VPN: NetworkManager lists it, nobody saved it.
+        if kind == "tun" && name == device {
+            continue;
+        }
         let is_vpn = kind == "vpn" || kind == "wireguard";
         let active = !device.is_empty() && device != "--";
         out.push(SavedConnection {
@@ -845,6 +849,33 @@ pub fn activate_connection(uuid_or_name: &str) -> Result<String, String> {
     )
 }
 
+/// Whether connecting this VPN takes a login NetworkManager does not have. nmcli cannot ask
+/// for one here; VEXEL Settings can (`vexel-settings --page vpn:<uuid>`).
+pub fn vpn_needs_login(uuid: &str) -> bool {
+    run_cmd_timeout(
+        "nmcli",
+        &["-g", "vpn.data", "connection", "show", "uuid", uuid],
+        Duration::from_secs(4),
+    )
+    .filter(|o| o.status.success())
+    .is_some_and(|o| asks_for_secrets(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// `vpn.data` lists for each secret where it is kept. Everything but 0 (NetworkManager has
+/// it) and 4 (not needed) means that somebody has to be asked. The reply to a question of
+/// the server is never kept, that says nothing about the login.
+fn asks_for_secrets(vpn_data: &str) -> bool {
+    vpn_data.split(',').any(|item| {
+        let Some((key, flags)) = item.split_once('=') else {
+            return false;
+        };
+        let key = key.trim();
+        key.ends_with("-flags")
+            && key != "challenge-response-flags"
+            && !matches!(flags.trim(), "0" | "4")
+    })
+}
+
 pub fn deactivate_connection(uuid_or_name: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout(
@@ -987,6 +1018,27 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tunnel_of_a_vpn_is_no_saved_connection() {
+        let list = "Firma:u1:vpn:eth0:no\ntun0:u2:tun:tun0:no\nMein Tunnel:u3:tun::yes\n";
+        let names: Vec<String> = parse_saved_connections(list)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["Firma", "Mein Tunnel"]);
+    }
+
+    #[test]
+    fn a_vpn_without_a_stored_password_needs_a_login() {
+        let data = "ca = /a/ca.pem, challenge-response-flags = 2, connection-type = password";
+        assert!(!asks_for_secrets(data));
+        assert!(!asks_for_secrets(&format!("{data}, password-flags = 0")));
+        assert!(!asks_for_secrets(&format!("{data}, password-flags = 4")));
+        assert!(asks_for_secrets(&format!("{data}, password-flags = 1")));
+        assert!(asks_for_secrets(&format!("cert-pass-flags = 2, {data}")));
+        assert!(!asks_for_secrets(""));
+    }
 
     #[test]
     fn ip4_settings_are_unknown_without_a_method() {

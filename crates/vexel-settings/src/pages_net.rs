@@ -3,6 +3,8 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
 use crate::fields::{PageInput, TextField};
+use crate::pages_disks::Pal;
+use crate::pages_vpn::VpnPageState;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +26,7 @@ pub struct NetPageState {
     pub edit_dns: PageInput,
     /// SSID and password of the hotspot this window started; shown while it is on.
     pub hotspot_secret: Option<(String, String)>,
+    pub vpn: VpnPageState,
 }
 
 impl NetPageState {
@@ -35,6 +38,12 @@ impl NetPageState {
             .chain(&self.snapshot.vpn_connections)
             .find(|c| c.uuid == uuid)
             .map_or_else(|| uuid.to_string(), |c| c.name.clone())
+    }
+
+    /// A VPN that a plugin of NetworkManager connects, and that may need a login for it.
+    pub fn is_plugin_vpn(&self, uuid: &str) -> bool {
+        let mut profiles = self.snapshot.vpn_connections.iter();
+        profiles.any(|c| c.uuid == uuid && c.kind == "vpn")
     }
 
     pub fn open_ip4_editor(&mut self, uuid: String, name: String) {
@@ -654,105 +663,148 @@ impl SettingsRenderer {
         cy = self.draw_section_header(
             canvas, text, s, x, cy, w, &vpn_hdr, ui_font, c_accent, c_border,
         );
-        if snap.vpn_connections.is_empty() {
-            let rh = 38.0 * s;
-            text.draw_text(
+        let pal = Pal {
+            bg: c_bg,
+            surface: c_surface,
+            border: c_border,
+            accent: c_accent,
+            accent_txt: c_accent_txt,
+            text: c_text,
+            text_sec: c_text_sec,
+            muted: c_muted,
+            ok: c_ok,
+            err: c_err,
+        };
+        if let Some(form) = &net.vpn.form {
+            cy = self.draw_vpn_form(canvas, text, s, (x, cy, w), st, form, &pal);
+        }
+        let rh = 54.0 * s;
+        let import_w = 126.0 * s;
+        self.draw_row_info(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w - import_w - 14.0 * s,
+            rh,
+            &vexel_i18n::t("settings.vpn.import_title"),
+            Some(&vexel_i18n::t("settings.vpn.import_desc")),
+            ui_font,
+            c_text,
+            c_muted,
+        );
+        self.disk_btn(
+            canvas,
+            text,
+            s,
+            st,
+            &pal,
+            (x + w - import_w, cy + 13.0 * s, import_w, 28.0 * s),
+            &vexel_i18n::t(if net.vpn.importing {
+                "settings.vpn.importing"
+            } else {
+                "settings.vpn.import"
+            }),
+            ActionBtnStyle::Secondary,
+            SettingsHit::NetVpnImport,
+        );
+        cy += rh;
+        self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
+        for vpn in &snap.vpn_connections {
+            let rh = 44.0 * s;
+            let by = cy + (rh - 26.0 * s) * 0.5;
+            let del_hit = SettingsHit::NetDeleteConn(vpn.uuid.clone());
+            self.draw_action_btn(
                 canvas,
-                &vexel_i18n::t("settings.network.no_vpn"),
-                x as i32,
-                cy as i32,
-                w as i32,
-                rh as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
+                text,
+                s,
+                x + w - 28.0 * s,
+                by,
+                28.0 * s,
+                26.0 * s,
+                "×",
+                ActionBtnStyle::Danger,
+                st.hovered == Some(&del_hit),
+                del_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                mono_font,
+            );
+            let tog_hit = SettingsHit::NetToggleConn(vpn.uuid.clone(), vpn.active);
+            let tog_lbl = if vpn.active {
+                vexel_i18n::t("settings.network.disconnect")
+            } else {
+                vexel_i18n::t("settings.network.connect")
+            };
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                x + w - 134.0 * s,
+                by,
+                98.0 * s,
+                26.0 * s,
+                &tog_lbl,
+                if vpn.active {
+                    ActionBtnStyle::Success
+                } else {
+                    ActionBtnStyle::Secondary
                 },
+                st.hovered == Some(&tog_hit),
+                tog_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
+            );
+            let plugin = vpn.kind == "vpn";
+            let edit_w = if plugin { 98.0 * s } else { 0.0 };
+            if plugin {
+                self.disk_btn(
+                    canvas,
+                    text,
+                    s,
+                    st,
+                    &pal,
+                    (x + w - 240.0 * s, by, edit_w, 26.0 * s),
+                    &vexel_i18n::t("settings.vpn.edit"),
+                    ActionBtnStyle::Ghost,
+                    SettingsHit::NetVpnEdit(vpn.uuid.clone()),
+                );
+            }
+            let kind = if plugin { "VPN" } else { "WireGuard" };
+            self.draw_row_info(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                (w - 148.0 * s - edit_w).max(80.0 * s),
+                rh,
+                &format!("{}  ({kind})", vpn.name),
+                None,
+                ui_font,
+                if vpn.active { c_ok } else { c_text },
+                c_muted,
             );
             cy += rh;
             self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
-        } else {
-            for vpn in &snap.vpn_connections {
-                let rh = 44.0 * s;
-                let by = cy + (rh - 26.0 * s) * 0.5;
-                let del_hit = SettingsHit::NetDeleteConn(vpn.uuid.clone());
-                self.draw_action_btn(
-                    canvas,
-                    text,
-                    s,
-                    x + w - 28.0 * s,
-                    by,
-                    28.0 * s,
-                    26.0 * s,
-                    "×",
-                    ActionBtnStyle::Danger,
-                    st.hovered == Some(&del_hit),
-                    del_hit,
-                    c_bg,
-                    c_surface,
-                    c_border,
-                    c_accent,
-                    c_accent_txt,
-                    c_text,
-                    c_text_sec,
-                    c_muted,
-                    c_ok,
-                    c_err,
-                    mono_font,
-                );
-                let tog_hit = SettingsHit::NetToggleConn(vpn.uuid.clone(), vpn.active);
-                let tog_lbl = if vpn.active {
-                    vexel_i18n::t("settings.network.disconnect")
-                } else {
-                    vexel_i18n::t("settings.network.connect")
-                };
-                self.draw_action_btn(
-                    canvas,
-                    text,
-                    s,
-                    x + w - 134.0 * s,
-                    by,
-                    98.0 * s,
-                    26.0 * s,
-                    &tog_lbl,
-                    if vpn.active {
-                        ActionBtnStyle::Success
-                    } else {
-                        ActionBtnStyle::Secondary
-                    },
-                    st.hovered == Some(&tog_hit),
-                    tog_hit,
-                    c_bg,
-                    c_surface,
-                    c_border,
-                    c_accent,
-                    c_accent_txt,
-                    c_text,
-                    c_text_sec,
-                    c_muted,
-                    c_ok,
-                    c_err,
-                    ui_font,
-                );
-                self.draw_row_info(
-                    canvas,
-                    text,
-                    s,
-                    x,
-                    cy,
-                    (w - 148.0 * s).max(80.0 * s),
-                    rh,
-                    &format!("{}  ({})", vpn.name, vpn.kind),
-                    None,
-                    ui_font,
-                    if vpn.active { c_ok } else { c_text },
-                    c_muted,
-                );
-                cy += rh;
-                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
-            }
         }
 
         // Section 5: Saved Connections & Static IPv4/DNS Editor

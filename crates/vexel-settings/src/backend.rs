@@ -569,7 +569,16 @@ impl NetworkWorker {
                         NetCmd::DisconnectDevice(dev) => done(network::disconnect_device(&dev)),
                         NetCmd::ActivateConn(id) => done(network::activate_connection(&id)),
                         NetCmd::DeactivateConn(id) => done(network::deactivate_connection(&id)),
-                        NetCmd::DeleteConn(id) => done(network::delete_connection(&id)),
+                        NetCmd::DeleteConn(id) => {
+                            let files = crate::vpn::imported_files(&id);
+                            let res = network::delete_connection(&id);
+                            if res.is_ok() {
+                                for file in files {
+                                    let _ = fs::remove_file(file);
+                                }
+                            }
+                            done(res);
+                        }
                         NetCmd::SetAutoconnect(id, en) => {
                             done(network::set_connection_autoconnect(&id, en))
                         }

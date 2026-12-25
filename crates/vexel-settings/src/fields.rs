@@ -9,6 +9,7 @@ use vexel_ui::{Canvas, TextEngine, TextInput, TextInputEvent};
 use crate::focus::Focus;
 use crate::pages_disks::DiskForm;
 use crate::pages_users::UserField;
+use crate::pages_vpn::VpnField;
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState};
 use crate::SettingsApp;
 
@@ -27,6 +28,7 @@ pub enum TextField {
     BackupPassword,
     BackupRepeat,
     User(UserField),
+    Vpn(VpnField),
 }
 
 impl TextField {
@@ -35,6 +37,7 @@ impl TextField {
         match self {
             Self::NewCommand | Self::Autostart | Self::BackupTarget => 1024,
             Self::DiskLabel => 64,
+            Self::Vpn(_) => 256,
             _ => 128,
         }
     }
@@ -127,6 +130,11 @@ impl SettingsApp {
             TextField::User(field) => {
                 self.page == SettingsPage::Users && self.users_state.fields().contains(&field)
             }
+            TextField::Vpn(field) => {
+                let form = self.net_state.vpn.form.as_ref();
+                self.page == SettingsPage::Network
+                    && form.is_some_and(|f| f.fields().contains(&field))
+            }
         })
     }
 
@@ -155,6 +163,10 @@ impl SettingsApp {
             TextField::BackupPassword => self.backup_state.password.input(),
             TextField::BackupRepeat => self.backup_state.repeat.input(),
             TextField::User(field) => self.users_state.field_mut(field).input(),
+            TextField::Vpn(field) => {
+                let form = self.net_state.vpn.form.get_or_insert_default();
+                form.field_mut(field).input()
+            }
         }
     }
 
@@ -205,6 +217,7 @@ impl SettingsApp {
             TextInputEvent::Cancelled => match field {
                 TextField::WifiPassword => self.handle_click(SettingsHit::NetPwCancel, 0.0),
                 TextField::User(_) => self.handle_click(SettingsHit::UsersCancel, 0.0),
+                TextField::Vpn(_) => self.handle_click(SettingsHit::NetVpnCancel, 0.0),
                 _ => {
                     self.focused_field = None;
                     self.mark_dirty();
@@ -229,6 +242,7 @@ impl SettingsApp {
                 SettingsHit::BackupSetUp
             }
             TextField::User(_) => SettingsHit::UsersSubmit,
+            TextField::Vpn(_) => SettingsHit::NetVpnSubmit,
         };
         self.handle_click(hit, 0.0);
         // Invalid input: stay in the field to fix it.
