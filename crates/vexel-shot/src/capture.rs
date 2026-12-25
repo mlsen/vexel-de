@@ -1,13 +1,13 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use image::{ImageFormat, RgbaImage};
+use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, OutputInfo, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color};
@@ -588,51 +588,68 @@ pub fn encode_cropped_png(
     crop_h: u32,
     annotations: &[Annotation],
 ) -> Result<Vec<u8>, String> {
-    let x = crop_x.min(frame.width.saturating_sub(1));
-    let y = crop_y.min(frame.height.saturating_sub(1));
+    if frame.width == 0
+        || frame.height == 0
+        || (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .is_none_or(|n| n > frame.rgba.len())
+    {
+        return Err(vexel_i18n::t("shot.err_incomplete_buffer"));
+    }
+    let x = crop_x.min(frame.width - 1);
+    let y = crop_y.min(frame.height - 1);
     let w = crop_w.clamp(1, frame.width - x);
     let h = crop_h.clamp(1, frame.height - y);
+    let encode = |pixels: &[u8]| {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(pixels, w, h, ExtendedColorType::Rgba8)
+            .map_err(|e| e.to_string())?;
+        Ok(png)
+    };
 
-    let mut canvas =
-        Canvas::new(w, h).ok_or_else(|| "Konnte Export-Canvas nicht anlegen".to_string())?;
-    let mut cropped = vec![0u8; (w * h * 4) as usize];
-    for row in 0..h {
-        let src_off = (((y + row) * frame.width + x) * 4) as usize;
-        let dst_off = (row * w * 4) as usize;
-        let row_bytes = (w * 4) as usize;
-        cropped[dst_off..dst_off + row_bytes]
-            .copy_from_slice(&frame.rgba[src_off..src_off + row_bytes]);
+    if annotations.is_empty() {
+        // A full-width crop is already contiguous straight-alpha RGBA.
+        let stride = frame.width as usize * 4;
+        let rows = &frame.rgba[y as usize * stride..(y + h) as usize * stride];
+        if w == frame.width {
+            return encode(rows);
+        }
+        let start = x as usize * 4;
+        let len = w as usize * 4;
+        let mut cropped = Vec::with_capacity(len * h as usize);
+        for row in rows.chunks_exact(stride) {
+            cropped.extend_from_slice(&row[start..start + len]);
+        }
+        return encode(&cropped);
     }
-    canvas.draw_rgba_scaled(&cropped, w, h, 0, 0, w as i32, h as i32);
-    render_annotations(&mut canvas, annotations, x as f32, y as f32, 1.0, 1.0);
 
-    // Un-premultiply RGBA for clean PNG output
-    let premul = canvas.as_rgba_bytes();
-    let mut straight = vec![0u8; premul.len()];
-    for (s, d) in premul
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(straight.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let a = s[3];
-        if a == 255 || a == 0 {
-            *d = *s;
-        } else {
+    // Clip directly into the annotation canvas, then turn its premultiplied pixels back
+    // into straight-alpha RGBA in place as the last operation before encoding.
+    let mut canvas =
+        Canvas::new(w, h).ok_or_else(|| vexel_i18n::t("shot.err_incomplete_buffer"))?;
+    canvas.draw_rgba_scaled(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        -(x as i32),
+        -(y as i32),
+        frame.width as i32,
+        frame.height as i32,
+    );
+    render_annotations(&mut canvas, annotations, x as f32, y as f32, 1.0, 1.0);
+    let pixels = canvas.as_rgba_bytes_mut();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a != 255 && a != 0 {
             let af = a as f32 / 255.0;
-            d[0] = ((s[0] as f32 / af).round()).min(255.0) as u8;
-            d[1] = ((s[1] as f32 / af).round()).min(255.0) as u8;
-            d[2] = ((s[2] as f32 / af).round()).min(255.0) as u8;
-            d[3] = a;
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as f32 / af).round()).min(255.0) as u8;
+            }
         }
     }
-
-    let img = RgbaImage::from_raw(w, h, straight)
-        .ok_or_else(|| "Fehler beim Erstellen des PNG-Bildes".to_string())?;
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .map_err(|e| format!("PNG-Encoding fehlgeschlagen: {e}"))?;
-    Ok(buf.into_inner())
+    encode(pixels)
 }
 
 /// Publish a complete screenshot without replacing another shot taken during
@@ -1214,6 +1231,35 @@ mod tests {
             parse_capture_reply(&serde_json::to_string(&reply).unwrap()).unwrap_err(),
             "queue full"
         );
+    }
+
+    #[test]
+    fn png_crops_preserve_exact_pixels_and_alpha() {
+        let mut frame = CapturedFrame {
+            width: 3,
+            height: 3,
+            rgba: (1..=36).collect(),
+            output: None,
+            window: None,
+        };
+        for (x, y, w, h, expected) in [
+            (0, 0, 3, 3, frame.rgba.clone()),
+            (0, 1, 3, 2, frame.rgba[12..].to_vec()),
+            (
+                1,
+                1,
+                1,
+                2,
+                [&frame.rgba[16..20], &frame.rgba[28..32]].concat(),
+            ),
+        ] {
+            let png = encode_cropped_png(&frame, x, y, w, h, &[]).unwrap();
+            let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (w, h));
+            assert_eq!(decoded.into_raw(), expected);
+        }
+        frame.rgba.pop();
+        assert!(encode_cropped_png(&frame, 0, 0, 3, 3, &[]).is_err());
     }
 
     #[test]
