@@ -2,11 +2,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use vexel_protocol::ClipAppConfig;
@@ -498,73 +497,12 @@ impl ClipStore {
 }
 
 pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
-    // Primary path: ask vexel-wm directly via IPC to set compositor-owned Wayland selection!
-    // Zero helper windows, zero focus-stealing, persists after popup closes!
-    let method = match &entry.content {
-        ClipContent::Text { text } => vexel_protocol::IpcMethod::SetClipboard {
-            text: Some(text.clone()),
-            png_path: None,
-        },
-        ClipContent::Image { path, .. } => vexel_protocol::IpcMethod::SetClipboard {
-            text: None,
-            png_path: Some(path.display().to_string()),
-        },
-    };
-    let sock = vexel_protocol::ipc::default_socket_path();
-    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-        let req = vexel_protocol::IpcRequest::new(1, method);
-        if let Ok(line) = serde_json::to_string(&req) {
-            if writeln!(stream, "{line}").is_ok() && stream.flush().is_ok() {
-                let mut resp_line = String::new();
-                let mut reader = BufReader::new(stream);
-                if reader.read_line(&mut resp_line).is_ok() {
-                    if let Ok(resp) =
-                        serde_json::from_str::<vexel_protocol::IpcResponse>(&resp_line)
-                    {
-                        if resp.error.is_none() {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback when running outside vexel-wm
     match &entry.content {
-        ClipContent::Text { text } => {
-            let Ok(mut child) = Command::new("wl-copy")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return false;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            true
-        }
+        ClipContent::Text { text } => vexel_ui::write_clipboard_text(text),
         ClipContent::Image { path, .. } => {
-            let Ok(bytes) = fs::read(path) else {
-                return false;
-            };
-            let Ok(mut child) = Command::new("wl-copy")
-                .args(["--type", "image/png"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return false;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&bytes);
-            }
-            true
+            vexel_ui::widgets::set_wm_clipboard(None, Some(path))
+                || fs::read(path)
+                    .is_ok_and(|bytes| vexel_protocol::sys::wl_copy(&bytes, Some("image/png")))
         }
     }
 }
