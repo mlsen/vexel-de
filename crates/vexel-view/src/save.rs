@@ -4,7 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +15,8 @@ use image::codecs::{bmp, gif, ico, jpeg, png, tiff, webp};
 use image::{
     AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, ImageResult,
 };
+
+use vexel_protocol::sys::transfer::{name_max, rename_exclusive};
 
 use crate::loader::{open_image_file, DecodedImage, FileStamp};
 
@@ -188,7 +190,7 @@ fn overwrite(img: &DecodedImage, force: bool) -> Result<FileStamp, SaveError> {
     if initial.is_some() && has_many_images(&dst)? {
         return Err(SaveError::ManyImages);
     }
-    let tmp = TempFile::beside(&dst)?;
+    let mut tmp = TempFile::beside(&dst)?;
     encode(img, &tmp.file, img.source.format)?;
     if let Some(meta) = meta {
         tmp.file.set_permissions(meta.permissions())?;
@@ -201,7 +203,7 @@ fn overwrite(img: &DecodedImage, force: bool) -> Result<FileStamp, SaveError> {
     if current != dst || meta.as_ref().map(FileStamp::from_meta) != initial {
         return Err(SaveError::Changed);
     }
-    fs::rename(&tmp.path, &dst)?;
+    tmp.publish(&dst, initial.is_some())?;
     Ok(FileStamp::from_meta(&tmp.file.metadata()?))
 }
 
@@ -213,7 +215,7 @@ fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
         ImageFormat::Ico if edited => ImageFormat::Png,
         other => other,
     };
-    let tmp = TempFile::beside(&img.path)?;
+    let mut tmp = TempFile::beside(&img.path)?;
     if edited {
         encode(img, &tmp.file, format)?;
     } else {
@@ -229,21 +231,16 @@ fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
         tmp.file.set_permissions(meta.permissions())?;
     }
     tmp.file.sync_all()?;
-    loop {
-        let dst = edited_copy_path(&img.path, format != img.source.format);
-        // Claims the name, so the rename below can never replace a file of the user.
-        match File::options().write(true).create_new(true).open(&dst) {
-            Ok(_) => {
-                if let Err(err) = fs::rename(&tmp.path, &dst) {
-                    let _ = fs::remove_file(&dst);
-                    return Err(err.into());
-                }
-                return Ok(dst);
-            }
+    let max = name_max(img.path.parent().unwrap_or_else(|| Path::new(".")));
+    for n in 1usize.. {
+        let dst = edited_copy_path(&img.path, format != img.source.format, max, n);
+        match tmp.publish(&dst, false) {
+            Ok(()) => return Ok(dst),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),
         }
     }
+    unreachable!()
 }
 
 fn copy_to_clipboard(
@@ -260,8 +257,8 @@ fn copy_to_clipboard(
     }
 }
 
-/// Free name for an edited copy. `as_png` when the copy cannot have the original's type.
-fn edited_copy_path(original: &Path, as_png: bool) -> PathBuf {
+/// Candidate name for an edited copy. `as_png` when the copy cannot have the original's type.
+fn edited_copy_path(original: &Path, as_png: bool, max: usize, n: usize) -> PathBuf {
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
     let stem = original
         .file_stem()
@@ -272,13 +269,18 @@ fn edited_copy_path(original: &Path, as_png: bool) -> PathBuf {
         .filter(|_| !as_png)
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_else(|| if as_png { ".png".into() } else { String::new() });
-    let mut path = parent.join(format!("{stem}_edited{ext}"));
-    let mut n = 2;
-    while path.symlink_metadata().is_ok() {
-        path = parent.join(format!("{stem}_edited_{n}{ext}"));
-        n += 1;
-    }
-    path
+    let suffix = if n == 1 {
+        "_edited".to_owned()
+    } else {
+        format!("_edited_{n}")
+    };
+    let (stem, ext) = if suffix.len() + ext.len() + 4 > max {
+        (format!("{stem}{ext}"), String::new())
+    } else {
+        (stem, ext)
+    };
+    let end = stem.floor_char_boundary(max.saturating_sub(suffix.len() + ext.len()));
+    parent.join(format!("{}{suffix}{ext}", &stem[..end]))
 }
 
 /// Scratch file in the directory of the destination; removed unless it was renamed away.
@@ -290,6 +292,34 @@ struct TempFile {
 impl TempFile {
     fn beside(dst: &Path) -> io::Result<Self> {
         Self::create_in(dst.parent().unwrap_or_else(|| Path::new(".")))
+    }
+
+    fn still_ours(&self) -> bool {
+        !self.path.as_os_str().is_empty()
+            && matches!((self.file.metadata(), self.path.symlink_metadata()),
+                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    }
+
+    /// Publish the complete file in one operation. An empty placeholder could
+    /// be replaced between claiming a name and renaming the scratch file.
+    fn publish(&mut self, dst: &Path, replace: bool) -> io::Result<()> {
+        if !self.still_ours() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if replace {
+            fs::rename(&self.path, dst)?;
+        } else if let Err(e) = rename_exclusive(&self.path, dst) {
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) {
+                return Err(e);
+            }
+            fs::hard_link(&self.path, dst)?;
+            fs::remove_file(&self.path)?;
+        }
+        self.path.clear();
+        Ok(())
     }
 
     fn create_in(dir: &Path) -> io::Result<Self> {
@@ -314,7 +344,9 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.still_ours() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -497,7 +529,6 @@ mod tests {
 
     #[test]
     fn clipboard_copies_keep_private_files_until_accepted_or_rejected() {
-        use std::os::unix::fs::MetadataExt;
         let dir = test_dir("clipboard-copies");
         let photo = dir.join("photo.jpg");
         write_photo(&photo);
@@ -670,6 +701,40 @@ mod tests {
         overwrite(&decode_image_file(&single).unwrap(), false).unwrap();
         // Nothing but the images is left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_keep_full_length_unicode_names_within_the_limit() {
+        let dir = test_dir("save-long-name");
+        let path = dir.join(format!("{}a.png", "ä".repeat(125)));
+        image::RgbaImage::new(1, 1).save(&path).unwrap();
+        let img = decode_image_file(&path).unwrap();
+        let first = save_copy(&img, false).unwrap();
+        let next = save_copy(&img, true).unwrap();
+        assert_eq!(first, dir.join(format!("{}_edited.png", "ä".repeat(122))));
+        assert_eq!(next, dir.join(format!("{}_edited_2.png", "ä".repeat(121))));
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&first).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_does_not_replace_a_competing_entry_or_delete_a_reused_scratch_name() {
+        let dir = test_dir("save-competition");
+        let mut tmp = TempFile::create_in(&dir).unwrap();
+        let scratch = tmp.path.clone();
+        let dst = dir.join("x_edited.jpg");
+        std::os::unix::fs::symlink("missing", &dst).unwrap();
+        assert_eq!(
+            tmp.publish(&dst, false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(dst.is_symlink());
+        fs::remove_file(&scratch).unwrap();
+        fs::write(&scratch, b"unrelated").unwrap();
+        assert!(tmp.publish(&dir.join("other.jpg"), false).is_err());
+        drop(tmp);
+        assert_eq!(fs::read(&scratch).unwrap(), b"unrelated");
         let _ = fs::remove_dir_all(&dir);
     }
 
