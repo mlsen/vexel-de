@@ -1824,6 +1824,7 @@ action_err = "Nix-Fehler: {error}"
 background = "Läuft ohne Fenster weiter. Du bekommst eine Meldung, sobald es fertig ist."
 
 [store.err]
+worker = "Der Store kann gerade keine Aufträge verarbeiten. Bitte starte ihn neu."
 profile_changed = "Der ausgewählte Eintrag hat sich geändert. Bitte die Paketliste aktualisieren und erneut auswählen."
 remove_failed = "Der ausgewählte Eintrag ist weiterhin im Nix-Profil vorhanden."
 no_nix = "nix-Binary nicht im PATH gefunden"

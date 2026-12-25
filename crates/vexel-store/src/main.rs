@@ -309,6 +309,20 @@ impl StoreApp {
         }
     }
 
+    fn enqueue(&mut self, cmd: WorkerCmd) {
+        match self.worker.enqueue(cmd, &mut self.busy_label) {
+            Ok(true) => {
+                let now = Instant::now();
+                self.busy_started = Some(now);
+                self.last_spinner_tick = now;
+                self.hovered = None;
+                self.dirty = true;
+            }
+            Ok(false) => {}
+            Err(err) => self.set_status(err, true),
+        }
+    }
+
     /// Searches for the text in the field; `asked` when the user pressed Enter or the button,
     /// not when it starts by itself.
     fn trigger_search(&mut self, asked: bool) {
@@ -343,8 +357,7 @@ impl StoreApp {
         if asked || !self.status_is_err {
             self.clear_logs();
         }
-        self.busy_label = Some(vexel_i18n::tf("store.status.searching", &[("query", &q)]));
-        self.worker.send(WorkerCmd::Search(q));
+        self.enqueue(WorkerCmd::Search(q));
         self.dirty = true;
     }
 
@@ -386,31 +399,18 @@ impl StoreApp {
         }
         self.clear_status();
         self.clear_logs();
-        match pending {
-            PendingConfirm::RemovePkg { package, .. } => {
-                self.busy_label = Some(package.removing_message());
-                self.busy_started = Some(Instant::now());
-                self.last_spinner_tick = Instant::now();
-                self.hovered = None;
-                self.worker.send(WorkerCmd::Remove(package));
-            }
-            PendingConfirm::GarbageCollect => {
-                self.worker.send(WorkerCmd::GarbageCollect);
-            }
-            PendingConfirm::SystemUpdate { boot_only } => {
-                self.worker.send(WorkerCmd::SystemUpdate { boot_only });
-            }
-            PendingConfirm::SystemRollback => {
-                self.worker.send(WorkerCmd::SystemRollback);
-            }
-            PendingConfirm::InstallFirmware(upd) => {
-                self.worker.send(WorkerCmd::InstallFirmware {
-                    device_id: upd.device_id,
-                    name: upd.name,
-                    needs_reboot: upd.needs_reboot,
-                });
-            }
-        }
+        let cmd = match pending {
+            PendingConfirm::RemovePkg { package, .. } => WorkerCmd::Remove(package),
+            PendingConfirm::GarbageCollect => WorkerCmd::GarbageCollect,
+            PendingConfirm::SystemUpdate { boot_only } => WorkerCmd::SystemUpdate { boot_only },
+            PendingConfirm::SystemRollback => WorkerCmd::SystemRollback,
+            PendingConfirm::InstallFirmware(upd) => WorkerCmd::InstallFirmware {
+                device_id: upd.device_id,
+                name: upd.name,
+                needs_reboot: upd.needs_reboot,
+            },
+        };
+        self.enqueue(cmd);
         self.dirty = true;
     }
 
@@ -435,8 +435,8 @@ impl StoreApp {
                 self.selected = Some(0);
                 self.scroll_row = 0;
                 if tab == StoreTab::System {
-                    self.worker.send(WorkerCmd::RefreshSystemInfo);
-                    self.worker.send(WorkerCmd::CheckFirmware);
+                    self.enqueue(WorkerCmd::RefreshSystemInfo);
+                    self.enqueue(WorkerCmd::CheckFirmware);
                 }
                 self.rebuild_visible_packages();
                 self.catch_up_search();
@@ -463,9 +463,9 @@ impl StoreApp {
             StoreHit::Refresh => {
                 self.clear_status();
                 self.sys_bins = detect_system_binaries();
-                self.worker.send(WorkerCmd::RefreshInstalled);
+                self.enqueue(WorkerCmd::RefreshInstalled);
                 if self.tab == StoreTab::System {
-                    self.worker.send(WorkerCmd::RefreshSystemInfo);
+                    self.enqueue(WorkerCmd::RefreshSystemInfo);
                 }
                 self.set_status(vexel_i18n::t("store.status.refreshed"), false);
             }
@@ -484,12 +484,7 @@ impl StoreApp {
                     let attr = pkg.attr.clone();
                     self.clear_status();
                     self.clear_logs();
-                    self.busy_label =
-                        Some(vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]));
-                    self.busy_started = Some(Instant::now());
-                    self.last_spinner_tick = Instant::now();
-                    self.hovered = None;
-                    self.worker.send(WorkerCmd::Install(attr));
+                    self.enqueue(WorkerCmd::Install(attr));
                     self.dirty = true;
                 }
             }
@@ -515,10 +510,8 @@ impl StoreApp {
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let attr = pkg.attr.clone();
                     self.clear_status();
-                    self.busy_label =
-                        Some(vexel_i18n::tf("store.status.running", &[("pkg", &attr)]));
                     self.dirty = true;
-                    self.worker.send(WorkerCmd::RunOnce(attr));
+                    self.enqueue(WorkerCmd::RunOnce(attr));
                 }
             }
             StoreHit::CopySnippet => {
@@ -567,9 +560,8 @@ impl StoreApp {
                     return;
                 }
                 self.clear_status();
-                self.busy_label = Some(vexel_i18n::t("store.updates.checking"));
                 self.dirty = true;
-                self.worker.send(WorkerCmd::CheckUpdates {
+                self.enqueue(WorkerCmd::CheckUpdates {
                     force: true,
                     notify: false,
                 });
@@ -580,9 +572,8 @@ impl StoreApp {
                 }
                 self.clear_status();
                 self.clear_logs();
-                self.busy_label = Some(vexel_i18n::t("store.status.upgrading"));
                 self.dirty = true;
-                self.worker.send(WorkerCmd::UpgradeAll);
+                self.enqueue(WorkerCmd::UpgradeAll);
             }
             StoreHit::GarbageCollect => {
                 if self.busy_label.is_some() {
@@ -596,9 +587,8 @@ impl StoreApp {
                 }
                 self.clear_status();
                 self.clear_logs();
-                self.busy_label = Some(vexel_i18n::t("store.fw.refreshing"));
                 self.dirty = true;
-                self.worker.send(WorkerCmd::RefreshFirmware);
+                self.enqueue(WorkerCmd::RefreshFirmware);
             }
             StoreHit::FirmwareInstall(idx) => {
                 if self.busy_label.is_some() {
@@ -659,12 +649,6 @@ impl StoreApp {
                     self.hovered = None;
                     self.scroll_row = 0;
                     self.rebuild_visible_packages();
-                }
-                WorkerEvent::TaskStarted(label) => {
-                    self.busy_label = Some(label);
-                    self.busy_started = Some(Instant::now());
-                    self.last_spinner_tick = Instant::now();
-                    self.dirty = true;
                 }
                 WorkerEvent::TaskLog(line) => {
                     self.push_log(line);

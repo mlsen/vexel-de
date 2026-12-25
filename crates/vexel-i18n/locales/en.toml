@@ -1824,6 +1824,7 @@ action_err = "Nix error: {error}"
 background = "Continues without the window. You will be notified when it is done."
 
 [store.err]
+worker = "The Store cannot process requests right now. Please restart it."
 profile_changed = "The selected entry has changed. Refresh the package list and select it again."
 remove_failed = "The selected entry is still in the Nix profile."
 no_nix = "nix binary not found in PATH"

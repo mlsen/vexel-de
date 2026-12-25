@@ -187,7 +187,6 @@ pub enum WorkerEvent {
         results: Vec<PackageEntry>,
         fallback_error: Option<String>,
     },
-    TaskStarted(String),
     TaskLog(String),
     TaskFinished {
         ok: bool,
@@ -196,6 +195,33 @@ pub enum WorkerEvent {
 }
 
 impl WorkerCmd {
+    /// Commands with a completion event reserve the UI as soon as they are queued.
+    fn task_label(&self) -> Option<String> {
+        Some(match self {
+            Self::RefreshInstalled | Self::RefreshSystemInfo | Self::CheckFirmware => return None,
+            Self::Search(query) => {
+                vexel_i18n::tf("store.status.searching", &[("query", query.trim())])
+            }
+            Self::Install(attr) => vexel_i18n::tf("store.status.installing", &[("pkg", attr)]),
+            Self::RunOnce(attr) => vexel_i18n::tf("store.status.running", &[("pkg", attr)]),
+            Self::Remove(package) => package.removing_message(),
+            Self::CheckUpdates { .. } => vexel_i18n::t("store.updates.checking"),
+            Self::UpgradeAll => vexel_i18n::t("store.status.upgrading"),
+            Self::GarbageCollect => vexel_i18n::t("store.status.gc_running"),
+            Self::SystemUpdate { boot_only: true } => {
+                vexel_i18n::t("store.status.sys_updating_boot")
+            }
+            Self::SystemUpdate { boot_only: false } => {
+                vexel_i18n::t("store.status.sys_updating_switch")
+            }
+            Self::SystemRollback => vexel_i18n::t("store.status.sys_rolling_back"),
+            Self::RefreshFirmware => vexel_i18n::t("store.fw.refreshing"),
+            Self::InstallFirmware { name, .. } => {
+                vexel_i18n::tf("store.fw.installing", &[("device", name)])
+            }
+        })
+    }
+
     /// Whether the command changes the system, the profile, the store or a device. Its
     /// programs write their output to this process, so quitting in between would stop them
     /// halfway.
@@ -372,11 +398,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::CheckUpdates { force, notify } => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::t("store.updates.checking")),
-                            );
                             let mut rep = crate::updates::run_update_check(force);
                             if notify {
                                 crate::updates::notify_if_updates(&mut rep, force);
@@ -409,14 +430,6 @@ impl StoreWorker {
                         }
                         WorkerCmd::Search(query) => {
                             let trimmed = query.trim().to_string();
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::tf(
-                                    "store.status.searching",
-                                    &[("query", &trimmed)],
-                                )),
-                            );
                             let (results, fallback_error) = match search_nixpkgs(&trimmed) {
                                 Ok(results) => (results, None),
                                 Err(err) => (search_curated(&trimmed), Some(err)),
@@ -440,9 +453,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::Install(attr) => {
-                            let label =
-                                vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]);
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let res = run_nix_profile_add(&attr, &evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
@@ -477,8 +487,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::Remove(package) => {
-                            let label = package.removing_message();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let (res, list) = run_nix_profile_remove(&package, &evt_tx);
                             let count = list.len();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
@@ -513,44 +521,35 @@ impl StoreWorker {
                                 WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
                             );
                         }
-                        WorkerCmd::RunOnce(attr) => {
-                            let label = vexel_i18n::tf("store.status.running", &[("pkg", &attr)]);
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
-                            match run_nix_once(&attr, &evt_tx) {
-                                Ok(()) => {
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: true,
-                                            message: vexel_i18n::tf(
-                                                "store.status.run_started",
-                                                &[("pkg", &attr)],
-                                            ),
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: false,
-                                            message: vexel_i18n::tf(
-                                                "store.status.action_err",
-                                                &[("error", &err)],
-                                            ),
-                                        },
-                                    );
-                                }
+                        WorkerCmd::RunOnce(attr) => match run_nix_once(&attr, &evt_tx) {
+                            Ok(()) => {
+                                send_evt(
+                                    &evt_tx,
+                                    &wake_tx,
+                                    WorkerEvent::TaskFinished {
+                                        ok: true,
+                                        message: vexel_i18n::tf(
+                                            "store.status.run_started",
+                                            &[("pkg", &attr)],
+                                        ),
+                                    },
+                                );
                             }
-                        }
+                            Err(err) => {
+                                send_evt(
+                                    &evt_tx,
+                                    &wake_tx,
+                                    WorkerEvent::TaskFinished {
+                                        ok: false,
+                                        message: vexel_i18n::tf(
+                                            "store.status.action_err",
+                                            &[("error", &err)],
+                                        ),
+                                    },
+                                );
+                            }
+                        },
                         WorkerCmd::UpgradeAll => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::t("store.status.upgrading")),
-                            );
                             let res = run_nix_profile_upgrade_all(&evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
@@ -589,11 +588,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::GarbageCollect => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::t("store.status.gc_running")),
-                            );
                             let sys_before = query_nix_system_info(0);
                             let res = run_garbage_collect(&sys_before, &evt_tx);
                             let list = query_profile_list();
@@ -629,12 +623,6 @@ impl StoreWorker {
                             }
                         }
                         WorkerCmd::SystemUpdate { boot_only } => {
-                            let label = if boot_only {
-                                vexel_i18n::t("store.status.sys_updating_boot")
-                            } else {
-                                vexel_i18n::t("store.status.sys_updating_switch")
-                            };
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_update(&sys_before, boot_only, &evt_tx);
                             let list = query_profile_list();
@@ -682,13 +670,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::SystemRollback => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::t(
-                                    "store.status.sys_rolling_back",
-                                )),
-                            );
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_rollback(&sys_before, &evt_tx);
                             let list = query_profile_list();
@@ -739,11 +720,6 @@ impl StoreWorker {
                             );
                         }
                         WorkerCmd::RefreshFirmware => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::t("store.fw.refreshing")),
-                            );
                             let res = crate::firmware::refresh_metadata(&evt_tx);
                             let status = crate::firmware::check_firmware_updates();
                             let (ok, message) = status.refresh_result(res);
@@ -755,14 +731,6 @@ impl StoreWorker {
                             name,
                             needs_reboot,
                         } => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskStarted(vexel_i18n::tf(
-                                    "store.fw.installing",
-                                    &[("device", &name)],
-                                )),
-                            );
                             let res = crate::firmware::install_update(&device_id, &evt_tx);
                             send_evt(
                                 &evt_tx,
@@ -830,11 +798,25 @@ impl StoreWorker {
         self.wake_rx.as_ref().map(AsRawFd::as_raw_fd)
     }
 
-    pub fn send(&self, cmd: WorkerCmd) {
+    /// The initial profile and firmware probes may still be running when the
+    /// user confirms an action. Do not let a second confirmation queue it again.
+    pub fn enqueue(&self, cmd: WorkerCmd, busy: &mut Option<String>) -> Result<bool, String> {
+        let label = cmd.task_label();
+        if busy.is_some() && label.is_some() {
+            return Ok(false);
+        }
         let change = cmd
             .changes_something()
             .then(|| ChangeInProgress::new(&self.changes));
-        let _ = self.cmd_tx.send((cmd, change));
+        self.cmd_tx
+            .send((cmd, change))
+            .map_err(|_| vexel_i18n::t("store.err.worker"))?;
+        if label.is_some() {
+            *busy = label;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
@@ -2668,7 +2650,9 @@ mod tests {
         });
         assert!(!worker.is_changing());
         assert_eq!(worker.wait_for_changes(), None);
-        worker.send(WorkerCmd::Install("hello".into()));
+        worker
+            .enqueue(WorkerCmd::Install("hello".into()), &mut None)
+            .unwrap();
         assert!(worker.is_changing());
         assert_eq!(worker.wait_for_changes(), Some((true, "hello".into())));
         assert!(!worker.is_changing());
@@ -2679,9 +2663,46 @@ mod tests {
     #[test]
     fn looking_something_up_does_not_keep_the_store_running() {
         let worker = fake_worker(|_, _| thread::sleep(Duration::from_secs(5)));
-        worker.send(WorkerCmd::Search("fire".into()));
-        worker.send(WorkerCmd::CheckFirmware);
+        let mut busy = None;
+        worker
+            .enqueue(WorkerCmd::Search("fire".into()), &mut busy)
+            .unwrap();
+        worker.enqueue(WorkerCmd::CheckFirmware, &mut busy).unwrap();
         assert!(!worker.is_changing());
+    }
+
+    #[test]
+    fn confirmations_reserve_the_worker_even_before_the_first_job_starts() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let worker = StoreWorker {
+            cmd_tx,
+            evt_rx: mpsc::channel().1,
+            wake_rx: None,
+            changes: Arc::new(AtomicUsize::new(0)),
+        };
+        for cmd in [
+            WorkerCmd::GarbageCollect,
+            WorkerCmd::SystemUpdate { boot_only: false },
+            WorkerCmd::SystemRollback,
+            WorkerCmd::InstallFirmware {
+                device_id: "device".into(),
+                name: "Keyboard".into(),
+                needs_reboot: false,
+            },
+        ] {
+            let mut busy = None;
+            assert!(worker.enqueue(cmd.clone(), &mut busy).unwrap());
+            assert!(busy.is_some() && worker.is_changing());
+            assert!(!worker.enqueue(cmd, &mut busy).unwrap());
+            assert_eq!(cmd_rx.try_iter().count(), 1);
+            assert!(!worker.is_changing());
+        }
+        drop(cmd_rx);
+        let mut busy = None;
+        assert!(worker
+            .enqueue(WorkerCmd::SystemRollback, &mut busy)
+            .is_err());
+        assert!(busy.is_none() && !worker.is_changing());
     }
 
     #[test]
