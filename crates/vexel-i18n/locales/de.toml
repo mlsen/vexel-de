@@ -119,6 +119,7 @@ disk_name = "VEXEL Disk"
 disk_comment = "Speicherplatz-Analyse (Treemap & Sunburst) & System-Aufräumen"
 
 [shell.osd]
+copy_failed = "Kopieren fehlgeschlagen"
 muted = "Ton aus"
 volume = "Lautstärke"
 brightness = "Helligkeit"

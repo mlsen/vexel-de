@@ -29,6 +29,7 @@ pub enum OsdKind {
     /// Catalogue key of the text.
     Media(&'static str),
     Copied,
+    CopyFailed,
 }
 
 impl OsdKind {
@@ -212,6 +213,13 @@ pub fn render_osd(
             ("MIC", vexel_i18n::t(key), String::new(), None, col)
         }
         OsdKind::Media(key) => ("MED", vexel_i18n::t(key), String::new(), None, accent),
+        OsdKind::CopyFailed => (
+            "!",
+            vexel_i18n::t("shell.osd.copy_failed"),
+            String::new(),
+            None,
+            err,
+        ),
         OsdKind::Copied => (
             "OK",
             vexel_i18n::t("ux.copied_toast"),

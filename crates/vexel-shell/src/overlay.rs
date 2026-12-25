@@ -2231,49 +2231,54 @@ fn draw_launcher_glyph(
     }
 }
 
-/// Executes an overlay action. Returns `true` if the overlay should close, or `Some(OverlayKind)` to switch.
-pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Option<OverlayKind> {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ActionResult {
+    Close,
+    OpenLauncher,
+    Copied,
+    CopyFailed,
+}
+
+pub fn execute_action(action: OverlayAction, copy: impl FnOnce(&str) -> bool) -> ActionResult {
     match action {
-        OverlayAction::Spawn(cmd) => {
-            ipc_client::spawn(&cmd);
-            None
+        OverlayAction::Spawn(cmd) => ipc_client::spawn(&cmd),
+        OverlayAction::FocusWindow(id) => ipc_client::focus_window(id),
+        OverlayAction::SetScale(scale) => ipc_client::set_scale(scale),
+        OverlayAction::ShowDesktop => ipc_client::show_desktop(),
+        OverlayAction::Reload => ipc_client::reload(),
+        OverlayAction::OpenLauncher => return ActionResult::OpenLauncher,
+        OverlayAction::CalcResult(text) | OverlayAction::CopyEmoji(text) => {
+            return if copy(&text) {
+                ActionResult::Copied
+            } else {
+                ActionResult::CopyFailed
+            }
         }
-        OverlayAction::FocusWindow(id) => {
-            ipc_client::focus_window(id);
-            None
-        }
-        OverlayAction::SetScale(scale) => {
-            ipc_client::set_scale(scale);
-            None
-        }
-        OverlayAction::ShowDesktop => {
-            ipc_client::show_desktop();
-            None
-        }
-        OverlayAction::Reload => {
-            ipc_client::reload();
-            None
-        }
-        OverlayAction::OpenLauncher => Some(OverlayKind::Launcher),
-        OverlayAction::CalcResult(res) => {
-            let _ = vexel_ui::write_clipboard_text(&res);
-            *current_query = res;
-            None
-        }
-        OverlayAction::CopyEmoji(emoji) => {
-            let _ = vexel_ui::write_clipboard_text(&emoji);
-            None
-        }
-        OverlayAction::PowerAction(cmd) => {
-            crate::run_power_action(cmd);
-            None
-        }
+        OverlayAction::PowerAction(cmd) => crate::run_power_action(cmd),
     }
+    ActionResult::Close
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copying_a_result_or_emoji_requires_confirmation() {
+        for (action, expected) in [
+            (OverlayAction::CalcResult("42".into()), "42"),
+            (OverlayAction::CopyEmoji("🦦".into()), "🦦"),
+        ] {
+            assert_eq!(
+                execute_action(action.clone(), |_| false),
+                ActionResult::CopyFailed
+            );
+            assert_eq!(
+                execute_action(action, |text| text == expected),
+                ActionResult::Copied
+            );
+        }
+    }
 
     #[test]
     fn launcher_and_start_menu_keep_outer_corners_cleanly_rounded() {

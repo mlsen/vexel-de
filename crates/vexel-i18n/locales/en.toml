@@ -119,6 +119,7 @@ disk_name = "VEXEL Disk"
 disk_comment = "Disk space analyzer (Treemap & Sunburst) & system cleanup"
 
 [shell.osd]
+copy_failed = "Copy failed"
 muted = "Muted"
 volume = "Volume"
 brightness = "Brightness"

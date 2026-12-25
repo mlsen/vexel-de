@@ -59,7 +59,7 @@ use crate::notifications::{
     ToastHit, Urgency,
 };
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
-use crate::overlay::{execute_action, OverlayKind, OverlayState};
+use crate::overlay::{execute_action, ActionResult, OverlayKind, OverlayState};
 use crate::popup_menu::{
     render_tooltip, tray_menu_entries, tray_overflow_entries, PopupMenuAction, PopupMenuEntry,
     PopupMenuState,
@@ -2594,31 +2594,26 @@ impl ShellApp {
             }
         }
 
-        let is_calc = matches!(action, crate::overlay::OverlayAction::CalcResult(_));
-        let mut query_buf = self
-            .overlay
-            .as_ref()
-            .map(|o| o.state.input.text().to_string())
-            .unwrap_or_default();
-
-        let next_kind = execute_action(action, &mut query_buf);
-        match next_kind {
-            Some(kind) => {
-                if self.overlay.as_ref().map(|o| o.state.kind) == Some(kind) {
-                    if let Some(ov) = &mut self.overlay {
-                        ov.state.input.set_text(query_buf);
-                        ov.state.rebuild_items(&self.apps, &self.all_windows);
-                        ov.dirty = true;
-                    }
+        match execute_action(action, vexel_ui::write_clipboard_text) {
+            ActionResult::OpenLauncher => {
+                if let Some(ov) = self
+                    .overlay
+                    .as_mut()
+                    .filter(|ov| ov.state.kind == OverlayKind::Launcher)
+                {
+                    ov.state.rebuild_items(&self.apps, &self.all_windows);
+                    ov.dirty = true;
                 } else {
-                    self.open_or_toggle_overlay(kind, None, qh);
+                    self.open_or_toggle_overlay(OverlayKind::Launcher, None, qh);
                 }
             }
-            None => {
+            ActionResult::Copied => {
                 self.close_overlay();
-                if is_calc {
-                    self.show_osd(OsdKind::Copied, qh);
-                }
+                self.show_osd(OsdKind::Copied, qh);
+            }
+            ActionResult::CopyFailed => self.show_osd(OsdKind::CopyFailed, qh),
+            ActionResult::Close => {
+                self.close_overlay();
                 self.sync_from_wm();
             }
         }
