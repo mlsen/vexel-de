@@ -5,6 +5,9 @@
 
   networking.hostName = "vexel-vm";
 
+  # Same network stack as VEXEL OS: Settings and the shell drive the network through nmcli.
+  networking.networkmanager.enable = true;
+
   # Enable VEXEL DE via our first-class NixOS module!
   programs.vexel.enable = true;
 
@@ -44,7 +47,7 @@
   services.getty.autologinUser = "ml";
   users.users.ml = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "video" "input" "audio" ];
+    extraGroups = [ "wheel" "video" "input" "audio" "networkmanager" ];
     password = "vexel";
   };
   security.sudo.wheelNeedsPassword = false;
