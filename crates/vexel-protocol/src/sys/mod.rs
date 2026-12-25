@@ -4,6 +4,7 @@ pub mod datetime;
 pub mod network;
 pub mod power;
 pub mod tools;
+pub mod trash;
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

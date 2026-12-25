@@ -9,6 +9,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use vexel_protocol::sys::trash::{try_lock, Access};
+
 use crate::fs_ops::{home_dir, unique_dest_path, FileEntry};
 
 /// Moves an item to a free name (see [`crate::fileops::move_item`]).
@@ -436,6 +438,7 @@ pub fn trash(path: &Path, mv: Mover) -> Result<PathBuf, String> {
     }
     let t = trash_for(&path);
     t.ensure().map_err(|e| e.to_string())?;
+    let _transfer = try_lock(&t.files, Access::Transfer).map_err(|e| e.to_string())?;
     let base = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -484,6 +487,10 @@ pub fn restore(item: &Path, mv: Mover) -> Result<PathBuf, String> {
 
 /// Moves `item` from a trash to `orig` and drops its `.trashinfo`.
 pub fn restore_to(item: &Path, orig: &Path, mv: Mover) -> Result<PathBuf, String> {
+    let files = item
+        .parent()
+        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
+    let _transfer = try_lock(files, Access::Transfer).map_err(|e| e.to_string())?;
     if fs::symlink_metadata(item).is_err() {
         return Err(vexel_i18n::tf(
             "files.status.path_not_found",
@@ -525,6 +532,14 @@ pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<
     let mut removed = 0;
     let mut first_err = None;
     for t in all_trash_dirs() {
+        let _empty = match try_lock(&t.files, Access::Empty) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                first_err.get_or_insert_with(|| e.to_string());
+                continue;
+            }
+        };
         if let Ok(rd) = fs::read_dir(&t.files) {
             for e in rd.flatten() {
                 if crate::fileops::is_partial_in_use(&e.file_name().to_string_lossy()) {
@@ -548,7 +563,10 @@ pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<
             for e in rd.flatten() {
                 let p = e.path();
                 let stem = p.file_stem().map(|s| s.to_os_string());
-                let orphan = stem.is_some_and(|s| fs::symlink_metadata(t.files.join(s)).is_err());
+                let orphan = stem.is_some_and(|s| {
+                    fs::symlink_metadata(t.files.join(s))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                });
                 if orphan {
                     let _ = fs::remove_file(p);
                 }
@@ -712,6 +730,16 @@ broken
         assert!(is_trash_files_dir(t1.parent().unwrap()));
         assert_eq!(read_info(&t1).unwrap().orig, f);
         assert_eq!(count(), 2);
+
+        // Disk is transferring another item, then emptying the same trash.
+        let transfer = try_lock(&home_trash().files, Access::Transfer).unwrap();
+        let result = empty_all(&mut |_| panic!("cannot empty a busy trash"));
+        assert_eq!(result, (0, Some(vexel_i18n::t("files.trash.err_busy"))));
+        drop(transfer);
+        let empty = try_lock(&home_trash().files, Access::Empty).unwrap();
+        assert!(restore(&t1).is_err());
+        assert_eq!(read_info(&t1).unwrap().orig, f);
+        drop(empty);
 
         // Restoring into a deleted parent recreates it.
         fs::remove_dir_all(base.join("data/sub")).unwrap();

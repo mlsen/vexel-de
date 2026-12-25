@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vexel_i18n::format_bytes;
+use vexel_protocol::sys::trash::{try_lock, Access};
 
 use crate::scanner::{dir_size, is_protected_path, statvfs_space};
 
@@ -333,6 +334,14 @@ impl Places {
     /// still shows up in the trash and can be restored.
     pub fn empty(&self, left: &mut Leftovers) {
         for trash in self.all() {
+            let _empty = match try_lock(&trash.files(), Access::Empty) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    left.add(&trash.files(), e.to_string());
+                    continue;
+                }
+            };
             self.clear_folder(&trash.files(), &[], left);
             for entry in fs::read_dir(trash.info()).into_iter().flatten().flatten() {
                 let info = entry.path();
@@ -500,6 +509,7 @@ fn put(
     path: &Path,
     transfer: impl FnOnce(&Path, &Path) -> Result<(), PutError>,
 ) -> Result<(), PutError> {
+    let _transfer = try_lock(&trash.files(), Access::Transfer)?;
     // Any name will do in the trash, the `.trashinfo` knows the original one byte for byte.
     let base = path
         .file_name()
@@ -947,6 +957,32 @@ mod tests {
         left.into_result().unwrap();
         assert!(names(&p.home.files()).is_empty());
         assert!(names(&p.home.info()).is_empty());
+    }
+
+    #[test]
+    fn emptying_a_busy_trash_spares_the_copy_and_its_info() {
+        let tmp = TempDir::new(&std::env::temp_dir(), "busy");
+        let p = places(&tmp.0, &[Path::new("/")]);
+        p.home.ensure().unwrap();
+        let source = tmp.0.join("doc");
+        fs::write(&source, "only copy").unwrap();
+        put(&p.home, &source, |src, dst| {
+            fs::copy(src, dst)?;
+            let mut left = Leftovers::default();
+            p.empty(&mut left);
+            assert!(left.into_result().is_err());
+            assert_eq!(fs::read_to_string(dst).unwrap(), "only copy");
+            assert_eq!(names(&p.home.info()), ["doc.trashinfo"]);
+            // Concurrent transfers can still proceed.
+            let _restore = try_lock(&p.home.files(), Access::Transfer)?;
+            fs::remove_file(src)?;
+            Ok(())
+        })
+        .unwrap();
+        let mut left = Leftovers::default();
+        p.empty(&mut left);
+        left.into_result().unwrap();
+        assert!(names(&p.home.files()).is_empty() && names(&p.home.info()).is_empty());
     }
 
     #[test]
