@@ -4,6 +4,7 @@ pub mod datetime;
 pub mod network;
 pub mod power;
 pub mod tools;
+pub mod transfer;
 pub mod trash;
 
 use std::io::{ErrorKind, Read, Write};

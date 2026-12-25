@@ -18,6 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use vexel_protocol::sys::transfer::{stamp, sync_drive, tree_stamp};
+
 use crate::fs_ops::unique_dest_path;
 
 const CHUNK: usize = 1 << 20;
@@ -1103,38 +1105,6 @@ fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
     fs::read_dir(dir)?.collect()
 }
 
-/// Changes when the file is written to, or an entry of the folder comes or goes.
-fn stamp(meta: &fs::Metadata) -> u64 {
-    use std::hash::{Hash, Hasher};
-    use std::os::unix::fs::MetadataExt;
-    let mut h = std::hash::DefaultHasher::new();
-    let len = if meta.is_dir() { 0 } else { meta.len() };
-    // A replacement may have the old size and mtime (e.g. rsync preserves them).
-    // ctime would also change when we remove another hard link in this same job.
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.created().ok(),
-        meta.mode(),
-        len,
-        meta.modified().ok(),
-    )
-        .hash(&mut h);
-    h.finish()
-}
-
-/// Sum of the [`stamp`]s of `path` and everything below it.
-fn tree_stamp(path: &Path) -> io::Result<u64> {
-    let meta = fs::symlink_metadata(path)?;
-    let mut sum = stamp(&meta);
-    if meta.is_dir() {
-        for entry in list_dir(path)? {
-            sum = sum.wrapping_add(tree_stamp(&entry.path())?);
-        }
-    }
-    Ok(sum)
-}
-
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
@@ -1148,20 +1118,6 @@ fn source_error(src: &Path, e: &io::Error) -> String {
     } else {
         format!("{}: {e}", src.display())
     }
-}
-
-/// Makes the drive of an open folder write out everything; reports write errors since
-/// it was opened.
-fn sync_drive(dir: Option<&File>) -> io::Result<()> {
-    let Some(f) = dir else {
-        // A folder one may write to but not read: write out all drives instead.
-        unsafe { libc::sync() };
-        return Ok(());
-    };
-    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// A folder itself, not a link to one.
