@@ -207,13 +207,19 @@ impl Location {
     }
 
     /// Deletes what a history that moved away left here. Images in `entries` stay.
-    fn clear_leftovers(&self, entries: &[ClipEntry]) {
-        let _ = fs::remove_file(&self.file);
+    fn clear_leftovers(&self, entries: &[ClipEntry]) -> io::Result<()> {
+        // Keep the old images intact until the old history has actually gone.
+        // Only failures before this point can safely roll a migration back.
+        match fs::remove_file(&self.file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         if !owned_directory(&self.images) {
-            return;
+            return Ok(());
         }
         let Ok(files) = fs::read_dir(&self.images) else {
-            return;
+            return Ok(());
         };
         let in_use: std::collections::HashSet<_> = entries
             .iter()
@@ -236,6 +242,7 @@ impl Location {
         }
         // Only goes when it is empty.
         let _ = fs::remove_dir(&self.images);
+        Ok(())
     }
 }
 
@@ -500,7 +507,14 @@ impl ClipStore {
         }
         let json = serde_json::to_vec(self).map_err(io::Error::other)?;
         write_private_file(&here.file, &json)?;
-        other.clear_leftovers(&self.entries);
+        if let Err(e) = other.clear_leftovers(&self.entries) {
+            if moving {
+                // A stale persistent JSON would resurrect private entries after
+                // logout. Undo this publication before edit retires staged images.
+                fs::remove_file(&here.file)?;
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -803,7 +817,7 @@ mod tests {
         let entry = image_entry(&places.disk, 1, b"picture");
         std::os::unix::fs::symlink(&places.disk.images, &places.session.images).unwrap();
         assert!(create_private_dir(&places.session.images).is_err());
-        places.session.clear_leftovers(&[]);
+        places.session.clear_leftovers(&[]).unwrap();
         assert_eq!(fs::read(image_path(&entry)).unwrap(), b"picture");
     }
 
@@ -850,7 +864,7 @@ mod tests {
         for name in extra {
             fs::write(place.images.join(name), b"keep").unwrap();
         }
-        place.clear_leftovers(std::slice::from_ref(&live));
+        place.clear_leftovers(std::slice::from_ref(&live)).unwrap();
         for name in extra {
             assert_eq!(fs::read(place.images.join(name)).unwrap(), b"keep");
         }
@@ -955,6 +969,47 @@ mod tests {
         assert!(ClipStore::configure_at(from, to, &previous, &next, |_| Ok(())).is_err());
         assert!(!to.file.exists());
         assert!(from.file.exists());
+    }
+
+    #[test]
+    fn disabling_persistence_fails_if_the_old_history_cannot_be_removed() {
+        let places = TwoPlaces::new("remove-old");
+        let (from, to) = (&places.disk, &places.session);
+        let mut store = ClipStore {
+            next_id: 8,
+            entries: vec![image_entry(from, 7, b"private")],
+        };
+        store.push_text("session notes".into());
+        store.save_to(from, to, false).unwrap();
+        let original = fs::read(&from.file).unwrap();
+        let next = ClipAppConfig {
+            persist_history: false,
+            ..Default::default()
+        };
+        let saved = std::cell::RefCell::new(Vec::new());
+        // Make unlink fail even on builders running as root. The original JSON
+        // stays available to restore while the source path is occupied.
+        let backup = from.file.with_extension("backup");
+        let result = ClipStore::configure_at(from, to, &ClipAppConfig::default(), &next, |cfg| {
+            saved.borrow_mut().push(cfg.persist_history);
+            if cfg.persist_history {
+                fs::remove_dir(&from.file)?;
+                fs::rename(&backup, &from.file)?;
+            } else {
+                fs::rename(&from.file, &backup)?;
+                fs::create_dir(&from.file)?;
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(*saved.borrow(), [false, true]);
+        assert_eq!(fs::read(&from.file).unwrap(), original);
+        assert_eq!(
+            fs::read(from.images.join("clip-7.png")).unwrap(),
+            b"private"
+        );
+        assert!(!to.file.exists());
+        assert!(!to.images.join("clip-7.png").exists());
     }
 
     #[test]
