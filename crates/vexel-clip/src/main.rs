@@ -145,32 +145,26 @@ impl ClipApp {
                 self.settings_modal.close();
                 self.dirty = true;
             }
-            SettingsModalHit::Reset => {
-                self.app_cfg = ClipAppConfig::default();
-                let _ = self.app_cfg.save();
-                let max = self.app_cfg.max_history;
-                self.mutate_store(|store| store.apply_history_limit(max));
-                self.dirty = true;
-            }
+            SettingsModalHit::Reset => self.configure(ClipAppConfig::default()),
             SettingsModalHit::Choice(1, val) => {
                 if let Ok(n) = val.parse::<usize>() {
-                    self.app_cfg.max_history = n.clamp(10, 500);
-                    let _ = self.app_cfg.save();
-                    let max = self.app_cfg.max_history;
-                    self.mutate_store(|store| store.apply_history_limit(max));
-                    self.dirty = true;
+                    self.configure(ClipAppConfig {
+                        max_history: n.clamp(10, 500),
+                        ..self.app_cfg
+                    });
                 }
             }
-            SettingsModalHit::Toggle(2) => {
-                self.app_cfg.persist_history = !self.app_cfg.persist_history;
-                if self.app_cfg.save().is_err() {
-                    self.app_cfg.persist_history = !self.app_cfg.persist_history;
-                }
-                // Saving moves the history to where the setting wants it.
-                self.mutate_store(|_| {});
-                self.dirty = true;
-            }
+            SettingsModalHit::Toggle(2) => self.configure(ClipAppConfig {
+                persist_history: !self.app_cfg.persist_history,
+                ..self.app_cfg
+            }),
             _ => {}
+        }
+    }
+
+    fn configure(&mut self, next: ClipAppConfig) {
+        if self.show_store(ClipStore::configure(&next)) {
+            self.app_cfg = next;
         }
     }
 
@@ -178,10 +172,14 @@ impl ClipApp {
     /// lock. The popup's copy is from when it opened: saving it as-is would drop every
     /// entry a `--ingest-*` process added since then (or race with one that is running).
     fn mutate_store(&mut self, op: impl FnOnce(&mut ClipStore)) -> bool {
-        match ClipStore::update(|store| {
+        self.show_store(ClipStore::update(|store| {
             op(store);
             true
-        }) {
+        }))
+    }
+
+    fn show_store(&mut self, result: std::io::Result<ClipStore>) -> bool {
+        match result {
             Ok(store) => {
                 self.store = store;
                 self.previews.clear();
