@@ -1,14 +1,12 @@
-use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
-use vexel_protocol::{decode_vxsh_rgba, IpcMethod, IpcRequest, IpcResponse, SnapZone, VrrMode};
+use vexel_protocol::{screenshots, IpcMethod, IpcRequest, IpcResponse, SnapZone, VrrMode};
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-ctl", about = "CLI control client for VEXEL DE")]
@@ -426,94 +424,13 @@ fn send_shell_command(cmd: &str) -> Result<(), String> {
 }
 
 fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64), String> {
-    let runtime = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
-    let dump_path =
-        PathBuf::from(runtime).join(format!("vexel-ctl-shot-{}.vxsh", std::process::id()));
-    let _ = fs::remove_file(&dump_path);
-
-    let resp = send_request(IpcMethod::CaptureScreen {
-        path: dump_path.display().to_string(),
-        output: None,
+    let (width, height, png) = screenshots::capture_wm_png(dest, timeout_ms, |method| {
+        if let Some(err) = send_request(method)?.error {
+            return Err(format!("IPC error ({}): {}", err.code, err.message));
+        }
+        Ok(())
     })?;
-    if let Some(err) = resp.error {
-        return Err(format!("IPC error ({}): {}", err.code, err.message));
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
-    let raw = loop {
-        if dump_path.exists() {
-            let data =
-                fs::read(&dump_path).map_err(|e| format!("failed to read capture dump: {e}"))?;
-            let _ = fs::remove_file(&dump_path);
-            break data;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out after {timeout_ms}ms waiting for vexel-wm to capture a frame"
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    let (width, height, rgba) = decode_vxsh_rgba(&raw)?;
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create directory: {e}"))?;
-    }
-    let file =
-        fs::File::create(dest).map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
-    let writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| format!("failed to write PNG header: {e}"))?;
-    png_writer
-        .write_image_data(rgba)
-        .map_err(|e| format!("failed to encode PNG pixels: {e}"))?;
-    drop(png_writer);
-
-    let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-    Ok((width, height, bytes))
-}
-
-fn capture_vm_screenshot_png(socket: &Path, dest: &Path) -> Result<(u64, String), String> {
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating directory: {e}"))?;
-    }
-    match vexel_protocol::qmp::qmp_screendump(socket, dest, "png") {
-        Ok(_) => {
-            let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-            Ok((bytes, "png".to_string()))
-        }
-        Err(_) => {
-            // Fallback for older QEMU builds without direct PNG screendump: capture P6 PPM and encode PNG
-            let ppm_path = dest.with_extension("ppm");
-            let _ = fs::remove_file(&ppm_path);
-            vexel_protocol::qmp::qmp_screendump(socket, &ppm_path, "ppm")?;
-            let ppm_bytes =
-                fs::read(&ppm_path).map_err(|e| format!("failed reading PPM screendump: {e}"))?;
-            let _ = fs::remove_file(&ppm_path);
-            let (width, height, rgb) = vexel_protocol::qmp::decode_ppm_p6_rgb(&ppm_bytes)?;
-            let file = fs::File::create(dest)
-                .map_err(|e| format!("failed creating {}: {e}", dest.display()))?;
-            let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut png_writer = encoder
-                .write_header()
-                .map_err(|e| format!("failed writing PNG header: {e}"))?;
-            png_writer
-                .write_image_data(rgb)
-                .map_err(|e| format!("failed encoding PNG pixels: {e}"))?;
-            drop(png_writer);
-            let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-            Ok((bytes, "ppm->png".to_string()))
-        }
-    }
+    Ok((width, height, png.len() as u64))
 }
 
 fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), String> {
@@ -552,25 +469,9 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
                     std::process::id()
                 ))
             });
-            let (bytes, mode) = match capture_vm_screenshot_png(&sock, &dest) {
-                Ok(res) => res,
-                Err(qmp_err) => {
-                    let png =
-                        vexel_protocol::qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
-                            format!("QMP screendump failed ({qmp_err}); {ssh_err}")
-                        })?;
-                    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("failed creating directory: {e}"))?;
-                    }
-                    fs::write(&dest, &png)
-                        .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
-                    (png.len() as u64, "ssh:vexel-ctl".to_string())
-                }
-            };
-            let size = fs::read(&dest)
-                .ok()
-                .and_then(|png| vexel_protocol::qmp::png_dimensions(&png));
+            let (png, mode) = screenshots::capture_vm_png(&sock, &dest)?;
+            let bytes = png.len();
+            let size = vexel_protocol::qmp::png_dimensions(&png);
             if let Some(size) = size {
                 vexel_protocol::qmp::store_display_size(&sock, size);
             }

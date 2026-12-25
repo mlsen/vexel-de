@@ -5,6 +5,8 @@ pub mod managed_nix;
 pub mod output_profiles;
 pub mod privilege;
 pub mod qmp;
+#[cfg(feature = "screenshots")]
+pub mod screenshots;
 pub mod sys;
 pub mod theme;
 pub mod theme_sync;

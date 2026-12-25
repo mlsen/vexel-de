@@ -1,15 +1,14 @@
-use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{decode_vxsh_rgba, qmp, IpcMethod, IpcRequest, IpcResponse, SnapZone};
+use vexel_protocol::{qmp, screenshots, IpcMethod, IpcRequest, IpcResponse, SnapZone};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -71,95 +70,6 @@ fn send_wm_ipc_to(socket: &Path, method: IpcMethod) -> Result<Value, String> {
 fn send_wm_ipc(method: IpcMethod) -> Result<Value, String> {
     let socket = default_socket_path();
     send_wm_ipc_to(&socket, method)
-}
-
-fn capture_wm_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, Vec<u8>), String> {
-    let runtime = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
-    let dump_path =
-        PathBuf::from(runtime).join(format!("vexel-mcp-shot-{}.vxsh", std::process::id()));
-    let _ = fs::remove_file(&dump_path);
-
-    let _ = send_wm_ipc(IpcMethod::CaptureScreen {
-        path: dump_path.display().to_string(),
-        output: None,
-    })?;
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
-    let raw = loop {
-        if dump_path.exists() {
-            let data =
-                fs::read(&dump_path).map_err(|e| format!("failed reading capture dump: {e}"))?;
-            let _ = fs::remove_file(&dump_path);
-            break data;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out after {timeout_ms}ms waiting for vexel-wm frame capture"
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    let (width, height, rgba) = decode_vxsh_rgba(&raw)?;
-    let mut png_bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("failed writing PNG header: {e}"))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| format!("failed encoding PNG data: {e}"))?;
-    }
-
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating parent dir: {e}"))?;
-    }
-    fs::write(dest, &png_bytes).map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
-
-    Ok((width, height, png_bytes))
-}
-
-fn capture_vm_png(socket: &Path, dest: &Path) -> Result<(Vec<u8>, String), String> {
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating parent dir: {e}"))?;
-    }
-    match qmp::qmp_screendump(socket, dest, "png") {
-        Ok(_) => {
-            let bytes = fs::read(dest)
-                .map_err(|e| format!("failed reading VM PNG {}: {e}", dest.display()))?;
-            Ok((bytes, "png".to_string()))
-        }
-        Err(_) => {
-            let ppm_path = dest.with_extension("ppm");
-            let _ = fs::remove_file(&ppm_path);
-            qmp::qmp_screendump(socket, &ppm_path, "ppm")?;
-            let ppm_bytes = fs::read(&ppm_path)
-                .map_err(|e| format!("failed reading VM PPM {}: {e}", ppm_path.display()))?;
-            let _ = fs::remove_file(&ppm_path);
-            let (width, height, rgb) = qmp::decode_ppm_p6_rgb(&ppm_bytes)?;
-            let mut png_bytes = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = encoder
-                    .write_header()
-                    .map_err(|e| format!("failed writing PNG header: {e}"))?;
-                writer
-                    .write_image_data(rgb)
-                    .map_err(|e| format!("failed encoding PNG pixels: {e}"))?;
-            }
-            fs::write(dest, &png_bytes)
-                .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
-            Ok((png_bytes, "ppm->png".to_string()))
-        }
-    }
 }
 
 fn parse_snap_zone(raw: &str) -> Result<SnapZone, String> {
@@ -509,7 +419,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .get("include_image")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            match capture_wm_png(&dest, timeout_ms) {
+            match screenshots::capture_wm_png(&dest, timeout_ms, |method| {
+                send_wm_ipc(method).map(|_| ())
+            }) {
                 Ok((width, height, png_bytes)) => {
                     let meta = serde_json::to_string_pretty(&json!({
                         "path": dest.display().to_string(),
@@ -668,14 +580,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             match qmp::resolve_qmp_socket(override_sock.as_deref()).and_then(|sock| {
-                let res = capture_vm_png(&sock, &dest).or_else(|qmp_err| {
-                    let png = qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
-                        format!("QMP screendump failed ({qmp_err}); {ssh_err}")
-                    })?;
-                    std::fs::write(&dest, &png)
-                        .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
-                    Ok::<_, String>((png, "ssh:vexel-ctl".to_string()))
-                })?;
+                let res = screenshots::capture_vm_png(&sock, &dest)?;
                 Ok((sock, res))
             }) {
                 Ok((sock, (png_bytes, mode))) => {
@@ -1012,7 +917,7 @@ mod tests {
 
     #[test]
     fn wm_ipc_roundtrip_via_mock_socket() {
-        let sock_path = env::temp_dir().join(format!(
+        let sock_path = std::env::temp_dir().join(format!(
             "vexel-mcp-ipc-test-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
