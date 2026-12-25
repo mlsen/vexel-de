@@ -18,7 +18,7 @@ use smithay::{
         calloop::EventLoop,
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
     },
-    utils::{Logical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::shell::wlr_layer::Layer,
 };
 use tracing::{error, info};
@@ -407,6 +407,23 @@ fn collect_nested_canvas_elements(
     elements
 }
 
+/// Winit renders all virtual outputs into one host window. Only copy the selected output,
+/// in framebuffer coordinates (the OpenGL origin is at the bottom left).
+fn nested_capture_region(
+    output: Rectangle<i32, Logical>,
+    scale: f64,
+    canvas: Size<i32, Physical>,
+) -> Option<Rectangle<i32, Buffer>> {
+    let region = output
+        .to_physical_precise_round(scale)
+        .intersection(Rectangle::from_size(canvas))?;
+    let y = canvas.h - region.loc.y - region.size.h;
+    Some(Rectangle::new(
+        (region.loc.x, y).into(),
+        (region.size.w, region.size.h).into(),
+    ))
+}
+
 fn slice_output_modes(total: Size<i32, smithay::utils::Physical>, count: usize) -> Vec<Mode> {
     let base_w = total.w / count as i32;
     (0..count)
@@ -621,13 +638,23 @@ pub fn run_winit_backend(
                             Ok(render_res) => {
                                 submitted_damage = render_res.damage.map(|d| d.to_vec());
                                 if let Some(shot_path) = state.pending_screenshot.take() {
-                                    save_raw_framebuffer(
-                                        renderer,
-                                        &framebuffer,
-                                        size,
-                                        true,
-                                        &shot_path,
-                                    );
+                                    let target = state
+                                        .pending_screenshot_output
+                                        .take()
+                                        .and_then(|name| state.output_by_name(&name))
+                                        .or_else(|| state.primary_output());
+                                    if let Some(region) = target
+                                        .and_then(|out| state.space.output_geometry(&out))
+                                        .and_then(|geo| nested_capture_region(geo, cur_scale, size))
+                                    {
+                                        save_raw_framebuffer(
+                                            renderer,
+                                            &framebuffer,
+                                            region,
+                                            true,
+                                            &shot_path,
+                                        );
+                                    }
                                 }
                                 if !state.pending_screencopies.is_empty() {
                                     let mut sc_reqs =
@@ -767,16 +794,15 @@ pub fn run_winit_backend(
 }
 
 /// Saves a rendered GLES framebuffer as an atomic VXSH file.
-pub fn save_raw_framebuffer(
+fn save_raw_framebuffer(
     renderer: &mut GlesRenderer,
     framebuffer: &GlesTarget<'_>,
-    size: Size<i32, smithay::utils::Physical>,
+    region: Rectangle<i32, Buffer>,
     flip_y: bool,
     path: &Path,
 ) {
-    let w = size.w.max(1) as usize;
-    let h = size.h.max(1) as usize;
-    let region = Rectangle::from_size((size.w, size.h).into());
+    let w = region.size.w as u32;
+    let h = region.size.h as u32;
     let mapping = match renderer.copy_framebuffer(framebuffer, region, Fourcc::Abgr8888) {
         Ok(m) => m,
         Err(err) => {
@@ -792,7 +818,7 @@ pub fn save_raw_framebuffer(
         }
     };
 
-    if let Err(err) = crate::frame_dump::write_vxsh(path, w as u32, h as u32, pixels, flip_y) {
+    if let Err(err) = crate::frame_dump::write_vxsh(path, w, h, pixels, flip_y) {
         error!(error = %err, path = %path.display(), "failed to save screenshot");
     } else {
         info!(path = %path.display(), width = w, height = h, "captured screen frame");
@@ -831,5 +857,26 @@ pub fn capture_offscreen_elements(
         error!(error = ?err, "offscreen screenshot render failed");
         return;
     }
-    save_raw_framebuffer(renderer, &fb, size, false, path);
+    let region = Rectangle::from_size((size.w, size.h).into());
+    save_raw_framebuffer(renderer, &fb, region, false, path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_capture_includes_only_the_requested_monitor_at_fractional_scale() {
+        let canvas = (2400, 1200).into();
+        let monitor = |x, y| Rectangle::new((x, y).into(), (960, 800).into());
+        assert_eq!(
+            nested_capture_region(monitor(960, 40), 1.25, canvas),
+            Some(Rectangle::new((1200, 150).into(), (1200, 1000).into()))
+        );
+        assert_eq!(
+            nested_capture_region(monitor(-160, 240), 1.25, canvas),
+            Some(Rectangle::new((0, 0).into(), (1000, 900).into()))
+        );
+        assert_eq!(nested_capture_region(monitor(2000, 0), 1.25, canvas), None);
+    }
 }
