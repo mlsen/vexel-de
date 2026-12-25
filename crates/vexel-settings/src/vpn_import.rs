@@ -49,6 +49,7 @@ enum Kind {
 
 /// By content: both kinds are found under all sorts of names.
 fn detect(path: &Path, content: &str) -> Result<Kind, String> {
+    let content = content.trim_start_matches('\u{feff}');
     let sophos_only = path.extension().is_some_and(|ext| {
         ["pro", "scx", "tgb"]
             .iter()
@@ -181,6 +182,9 @@ fn clean_route(args: &[String]) -> Result<Option<String>, ()> {
 /// are looked for in `dir` and end up in the text.
 fn clean_openvpn(content: &str, dir: &Path) -> Result<Cleaned, String> {
     let mut out = Cleaned::default();
+    // The limit on the profile alone does not cover files it references. Count
+    // each inclusion, even when several options name the same file.
+    let mut remaining = MAX_SIZE;
     let mut sophos = false;
     let mut redirect = false;
     let mut bypass_routes = 0;
@@ -244,6 +248,9 @@ fn clean_openvpn(content: &str, dir: &Path) -> Result<Cleaned, String> {
                 // The older way to say that the block follows.
                 if file != "[inline]" {
                     let data = read_limited(&dir.join(file))?;
+                    remaining = remaining
+                        .checked_sub(data.len() as u64)
+                        .ok_or_else(|| msg("err_unknown_file"))?;
                     let body = if option == "pkcs12" {
                         base64(&data)
                     } else {
@@ -260,7 +267,9 @@ fn clean_openvpn(content: &str, dir: &Path) -> Result<Cleaned, String> {
                 out.text += "auth-user-pass\n";
                 continue;
             }
-            "static-challenge" => out.notes.push(msg("note_static_challenge")),
+            "static-challenge" if out.notes.is_empty() => {
+                out.notes.push(msg("note_static_challenge"))
+            }
             "redirect-gateway" | "redirect-private" => redirect |= option == "redirect-gateway",
             "cipher" => cipher = args.first().cloned(),
             "data-ciphers-fallback" => fallback = true,
@@ -589,6 +598,18 @@ mod tests {
     }
 
     #[test]
+    fn included_files_share_one_size_limit() {
+        let dir = TempDir::new(&random_hex().unwrap()).unwrap();
+        std::fs::write(
+            dir.0.join("large.crt"),
+            vec![b'X'; MAX_SIZE as usize / 2 + 1],
+        )
+        .unwrap();
+        assert!(clean_openvpn("client\nca large.crt\n", &dir.0).is_ok());
+        assert!(clean_openvpn("client\nca large.crt\ncert large.crt\n", &dir.0).is_err());
+    }
+
+    #[test]
     fn a_locked_key_is_noticed() {
         let key = |body: &str| clean(&format!("client\n<key>\n{body}\n</key>\n")).locked_key;
         assert!(key("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
@@ -611,6 +632,11 @@ mod tests {
     fn the_kind_is_told_by_the_content() {
         let kind = |name: &str, text: &str| detect(Path::new(name), text);
         assert_eq!(kind("firma.ovpn", SOPHOS), Ok(Kind::OpenVpn));
+        assert_eq!(
+            kind("x.conf", "\u{feff}[Interface]\r\n"),
+            Ok(Kind::WireGuard)
+        );
+        assert_eq!(kind("x.ovpn", "\u{feff}client\n"), Ok(Kind::OpenVpn));
         assert_eq!(
             kind("x.conf", "# Büro\n[Interface]\nPrivateKey = a\n"),
             Ok(Kind::WireGuard)
