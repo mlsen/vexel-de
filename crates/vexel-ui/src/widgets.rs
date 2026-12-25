@@ -311,12 +311,18 @@ impl TextInput {
     }
 
     pub fn insert_str(&mut self, s: &str) -> bool {
-        let cleaned: String = s.chars().filter(|c| !c.is_control() || *c == ' ').collect();
+        let filtered: String;
+        let cleaned = if s.chars().any(char::is_control) {
+            filtered = s.chars().filter(|c| !c.is_control()).collect();
+            &filtered
+        } else {
+            s
+        };
         if cleaned.is_empty() {
             return false;
         }
         self.delete_selection_if_any();
-        self.text.insert_str(self.cursor, &cleaned);
+        self.text.insert_str(self.cursor, cleaned);
         self.cursor += cleaned.len();
         self.touch();
         true
@@ -507,41 +513,20 @@ impl TextInput {
     }
 
     fn prev_word_boundary(&self, pos: usize) -> usize {
-        if pos == 0 {
-            return 0;
-        }
-        let mut idx = pos;
-        let chars: Vec<(usize, char)> = self.text[..pos].char_indices().collect();
-        let mut i = chars.len();
-        while i > 0 && !chars[i - 1].1.is_alphanumeric() {
-            i -= 1;
-            idx = chars[i].0;
-        }
-        while i > 0 && chars[i - 1].1.is_alphanumeric() {
-            i -= 1;
-            idx = chars[i].0;
-        }
-        idx
+        self.text[..pos]
+            .char_indices()
+            .rev()
+            .skip_while(|(_, c)| !c.is_alphanumeric())
+            .find(|(_, c)| !c.is_alphanumeric())
+            .map_or(0, |(idx, c)| idx + c.len_utf8())
     }
 
     fn next_word_boundary(&self, pos: usize) -> usize {
-        if pos >= self.text.len() {
-            return self.text.len();
-        }
-        let rest = &self.text[pos..];
-        let chars: Vec<(usize, char)> = rest.char_indices().collect();
-        let mut i = 0;
-        while i < chars.len() && !chars[i].1.is_alphanumeric() {
-            i += 1;
-        }
-        while i < chars.len() && chars[i].1.is_alphanumeric() {
-            i += 1;
-        }
-        if i >= chars.len() {
-            self.text.len()
-        } else {
-            pos + chars[i].0
-        }
+        self.text[pos..]
+            .char_indices()
+            .skip_while(|(_, c)| !c.is_alphanumeric())
+            .find(|(_, c)| !c.is_alphanumeric())
+            .map_or(self.text.len(), |(idx, _)| pos + idx)
     }
 
     /// The selected text if it may leave the field: not that of a hidden password.
@@ -1824,6 +1809,25 @@ mod tests {
             serde_json::json!({"ok":false})
         ))));
         assert!(!clipboard_accepted(""));
+    }
+
+    #[test]
+    fn word_jumps_stop_at_utf8_boundaries_with_multibyte_separators() {
+        let mut input = TextInput::with_text("  Grüße—東京!  ");
+        input.move_home(false);
+        for prefix in [
+            "  Grüße",
+            "  Grüße—東京",
+            "  Grüße—東京!  ",
+            "  Grüße—東京!  ",
+        ] {
+            input.move_word_right(false);
+            assert_eq!(input.cursor(), prefix.len());
+        }
+        for prefix in ["  Grüße—", "  ", "", ""] {
+            input.move_word_left(false);
+            assert_eq!(input.cursor(), prefix.len());
+        }
     }
 
     #[test]
