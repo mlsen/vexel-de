@@ -1,3 +1,5 @@
+mod lines;
+pub use lines::ControlInbox;
 mod listener;
 pub use listener::{peer_uid_matches, ControlSocket};
 

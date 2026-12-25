@@ -17,9 +17,7 @@ mod wake;
 mod wayland_handlers;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -45,7 +43,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::{default_shell_socket_path, peer_uid_matches, ControlSocket};
+use vexel_protocol::ipc::{default_shell_socket_path, ControlInbox};
 use vexel_protocol::{Appearance, TaskbarConfig, Theme, VexelConfig, WindowInfo};
 use vexel_ui::{Canvas, Color, IconLoader, KeyRepeater, TextEngine};
 use wayland_client::{
@@ -2667,9 +2665,9 @@ fn same_theme(a: &Theme, b: &Theme) -> bool {
     }
 }
 
-fn bind_shell_control_socket() -> Option<ControlSocket> {
+fn bind_shell_control_socket() -> Option<ControlInbox> {
     let path = default_shell_socket_path();
-    let listener = ControlSocket::bind(&path)
+    let listener = ControlInbox::bind(&path)
         .map_err(
             |err| warn!(socket = %path.display(), error = %err, "shell control socket unavailable"),
         )
@@ -2678,171 +2676,152 @@ fn bind_shell_control_socket() -> Option<ControlSocket> {
     Some(listener)
 }
 
-fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueHandle<ShellApp>) {
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if !peer_uid_matches(&stream) {
-                    warn!(
-                        "rejected vexel-shell control socket connection from mismatched peer UID"
-                    );
-                    continue;
-                }
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                let reader = BufReader::new(stream);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed == "toggle_launcher" {
-                        app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh);
-                    } else if trimmed == "toggle_emoji" {
-                        app.open_or_toggle_overlay(OverlayKind::Emoji, None, qh);
-                    } else if trimmed == "toggle_start" {
-                        app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh);
-                    } else if trimmed == "toggle_quick_settings" {
-                        app.open_or_toggle_quick_settings(None, qh);
-                    } else if trimmed == "close_popups" {
-                        app.close_overlay();
-                        app.close_quick_settings();
-                        app.close_calendar();
-                        app.close_popup_menu();
-                        app.hide_tooltip();
-                    } else if trimmed == "apps_changed" {
-                        app.apps = scan_desktop_apps();
-                        app.icon_loader.clear_cache();
-                        app.rebuild_pinned_entries();
-                        app.refresh_window_icons();
-                        for bar in &mut app.bars {
-                            bar.dirty = true;
-                        }
-                        if let Some(ov) = &mut app.overlay {
-                            ov.state.rebuild_items(&app.apps, &app.all_windows);
-                            ov.dirty = true;
-                        }
-                    } else if trimmed == "reload_config" {
-                        vexel_i18n::reload();
-                        app.apps = scan_desktop_apps();
-                        app.icon_loader.clear_cache();
-                        app.reload_shell_config();
-                        app.refresh_window_icons();
-                        let (ct, cd) = local_clock_strings();
-                        app.clock_time = ct;
-                        app.clock_date = cd;
-                        for bar in &mut app.bars {
-                            bar.taskbar.clock_time = app.clock_time.clone();
-                            bar.taskbar.clock_date = app.clock_date.clone();
-                            bar.dirty = true;
-                        }
-                        if let Some(qs) = &mut app.quick_settings {
-                            qs.dirty = true;
-                        }
-                        if let Some(cal) = &mut app.calendar {
-                            cal.dirty = true;
-                        }
-                        app.sync_theme_from_wm();
-                        app.sync_primary_output(qh);
-                        // Another font breaks the lines elsewhere.
-                        app.sync_toast_surface(qh);
-                        app.sync_kb_layout_from_wm();
-                        app.last_theme_poll = Instant::now();
-                    } else if let Some(rest) = trimmed.strip_prefix("locale_changed") {
-                        let spec = rest.trim();
-                        if spec.is_empty() {
-                            vexel_i18n::reload();
-                        } else {
-                            vexel_i18n::set_locale(spec);
-                        }
-                        app.apps = scan_desktop_apps();
-                        app.rebuild_pinned_entries();
-                        let (ct, cd) = local_clock_strings();
-                        app.clock_time = ct;
-                        app.clock_date = cd;
-                        for bar in &mut app.bars {
-                            bar.taskbar.clock_time = app.clock_time.clone();
-                            bar.taskbar.clock_date = app.clock_date.clone();
-                            bar.dirty = true;
-                        }
-                        if let Some(qs) = &mut app.quick_settings {
-                            qs.dirty = true;
-                        }
-                        if let Some(cal) = &mut app.calendar {
-                            cal.dirty = true;
-                        }
-                    } else if trimmed == "layout_changed" {
-                        app.sync_kb_layout_from_wm();
-                    } else if trimmed == "nightlight_changed" {
-                        if let Some(nl) = ipc_client::get_night_light() {
-                            app.night_light_enabled = nl.enabled;
-                            app.night_light_temp_k = nl.temp_k;
-                            if let Some(qs) = &mut app.quick_settings {
-                                qs.dirty = true;
-                            }
-                        }
-                    } else if trimmed == "theme_changed" {
-                        // Also sent when monitors were plugged in or arranged differently.
-                        app.sync_theme_from_wm();
-                        app.sync_primary_output(qh);
-                        // Another font breaks the lines elsewhere.
-                        app.sync_toast_surface(qh);
-                        app.last_theme_poll = Instant::now();
-                    } else if trimmed == "windows_changed" {
-                        app.sync_windows_from_wm();
-                        app.last_ipc_poll = Instant::now();
-                    } else if let Some(rest) = trimmed.strip_prefix("desktop_menu ") {
-                        if let Some(at) = MenuAnchor::parse(rest) {
-                            app.open_desktop_context_menu(&at, qh);
-                        }
-                    } else if let Some(rest) = trimmed.strip_prefix("window_menu ") {
-                        let parsed = rest.split_once(' ').and_then(|(id, at)| {
-                            Some((id.parse::<u64>().ok()?, MenuAnchor::parse(at)?))
-                        });
-                        if let Some((id, at)) = parsed {
-                            app.sync_windows_from_wm();
-                            let output = app.output_by_name(&at.output);
-                            app.open_window_context_menu(id, at.x, Some(at.y), output.as_ref(), qh);
-                        }
-                    } else if let Some(rest) = trimmed.strip_prefix("osd ") {
-                        app.handle_osd_command(rest.trim(), qh);
-                    } else if let Some(rest) = trimmed.strip_prefix("notify_action ") {
-                        let parts: Vec<&str> = rest.split('\t').collect();
-                        if parts.len() >= 5 {
-                            let app_name = parts[0].trim();
-                            let title = parts[1].trim();
-                            let body = parts[2].trim();
-                            let action_lbl = parts[3].trim();
-                            let action_cmd = parts[4].trim();
-                            if !title.is_empty() {
-                                let act = if !action_lbl.is_empty() && !action_cmd.is_empty() {
-                                    Some((action_lbl.to_string(), action_cmd.to_string()))
-                                } else {
-                                    None
-                                };
-                                app.push_local_notification(
-                                    if app_name.is_empty() {
-                                        "VEXEL"
-                                    } else {
-                                        app_name
-                                    },
-                                    title,
-                                    body,
-                                    act,
-                                    qh,
-                                );
-                            }
-                        }
-                    } else if let Some(rest) = trimmed.strip_prefix("notify ") {
-                        let (title, body) = rest
-                            .split_once('|')
-                            .map(|(t, b)| (t.trim(), b.trim()))
-                            .unwrap_or((rest.trim(), ""));
-                        if !title.is_empty() {
-                            app.push_local_notification("VEXEL", title, body, None, qh);
-                        }
-                    }
-                }
-                app.draw_dirty(qh);
+fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp>) {
+    let trimmed = line.trim();
+    if trimmed == "toggle_launcher" {
+        app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh);
+    } else if trimmed == "toggle_emoji" {
+        app.open_or_toggle_overlay(OverlayKind::Emoji, None, qh);
+    } else if trimmed == "toggle_start" {
+        app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh);
+    } else if trimmed == "toggle_quick_settings" {
+        app.open_or_toggle_quick_settings(None, qh);
+    } else if trimmed == "close_popups" {
+        app.close_overlay();
+        app.close_quick_settings();
+        app.close_calendar();
+        app.close_popup_menu();
+        app.hide_tooltip();
+    } else if trimmed == "apps_changed" {
+        app.apps = scan_desktop_apps();
+        app.icon_loader.clear_cache();
+        app.rebuild_pinned_entries();
+        app.refresh_window_icons();
+        for bar in &mut app.bars {
+            bar.dirty = true;
+        }
+        if let Some(ov) = &mut app.overlay {
+            ov.state.rebuild_items(&app.apps, &app.all_windows);
+            ov.dirty = true;
+        }
+    } else if trimmed == "reload_config" {
+        vexel_i18n::reload();
+        app.apps = scan_desktop_apps();
+        app.icon_loader.clear_cache();
+        app.reload_shell_config();
+        app.refresh_window_icons();
+        let (ct, cd) = local_clock_strings();
+        app.clock_time = ct;
+        app.clock_date = cd;
+        for bar in &mut app.bars {
+            bar.taskbar.clock_time = app.clock_time.clone();
+            bar.taskbar.clock_date = app.clock_date.clone();
+            bar.dirty = true;
+        }
+        if let Some(qs) = &mut app.quick_settings {
+            qs.dirty = true;
+        }
+        if let Some(cal) = &mut app.calendar {
+            cal.dirty = true;
+        }
+        app.sync_theme_from_wm();
+        app.sync_primary_output(qh);
+        // Another font breaks the lines elsewhere.
+        app.sync_toast_surface(qh);
+        app.sync_kb_layout_from_wm();
+        app.last_theme_poll = Instant::now();
+    } else if let Some(rest) = trimmed.strip_prefix("locale_changed") {
+        let spec = rest.trim();
+        if spec.is_empty() {
+            vexel_i18n::reload();
+        } else {
+            vexel_i18n::set_locale(spec);
+        }
+        app.apps = scan_desktop_apps();
+        app.rebuild_pinned_entries();
+        let (ct, cd) = local_clock_strings();
+        app.clock_time = ct;
+        app.clock_date = cd;
+        for bar in &mut app.bars {
+            bar.taskbar.clock_time = app.clock_time.clone();
+            bar.taskbar.clock_date = app.clock_date.clone();
+            bar.dirty = true;
+        }
+        if let Some(qs) = &mut app.quick_settings {
+            qs.dirty = true;
+        }
+        if let Some(cal) = &mut app.calendar {
+            cal.dirty = true;
+        }
+    } else if trimmed == "layout_changed" {
+        app.sync_kb_layout_from_wm();
+    } else if trimmed == "nightlight_changed" {
+        if let Some(nl) = ipc_client::get_night_light() {
+            app.night_light_enabled = nl.enabled;
+            app.night_light_temp_k = nl.temp_k;
+            if let Some(qs) = &mut app.quick_settings {
+                qs.dirty = true;
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => break,
+        }
+    } else if trimmed == "theme_changed" {
+        // Also sent when monitors were plugged in or arranged differently.
+        app.sync_theme_from_wm();
+        app.sync_primary_output(qh);
+        // Another font breaks the lines elsewhere.
+        app.sync_toast_surface(qh);
+        app.last_theme_poll = Instant::now();
+    } else if trimmed == "windows_changed" {
+        app.sync_windows_from_wm();
+        app.last_ipc_poll = Instant::now();
+    } else if let Some(rest) = trimmed.strip_prefix("desktop_menu ") {
+        if let Some(at) = MenuAnchor::parse(rest) {
+            app.open_desktop_context_menu(&at, qh);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("window_menu ") {
+        let parsed = rest
+            .split_once(' ')
+            .and_then(|(id, at)| Some((id.parse::<u64>().ok()?, MenuAnchor::parse(at)?)));
+        if let Some((id, at)) = parsed {
+            app.sync_windows_from_wm();
+            let output = app.output_by_name(&at.output);
+            app.open_window_context_menu(id, at.x, Some(at.y), output.as_ref(), qh);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("osd ") {
+        app.handle_osd_command(rest.trim(), qh);
+    } else if let Some(rest) = trimmed.strip_prefix("notify_action ") {
+        let parts: Vec<&str> = rest.split('\t').collect();
+        if parts.len() >= 5 {
+            let app_name = parts[0].trim();
+            let title = parts[1].trim();
+            let body = parts[2].trim();
+            let action_lbl = parts[3].trim();
+            let action_cmd = parts[4].trim();
+            if !title.is_empty() {
+                let act = if !action_lbl.is_empty() && !action_cmd.is_empty() {
+                    Some((action_lbl.to_string(), action_cmd.to_string()))
+                } else {
+                    None
+                };
+                app.push_local_notification(
+                    if app_name.is_empty() {
+                        "VEXEL"
+                    } else {
+                        app_name
+                    },
+                    title,
+                    body,
+                    act,
+                    qh,
+                );
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("notify ") {
+        let (title, body) = rest
+            .split_once('|')
+            .map(|(t, b)| (t.trim(), b.trim()))
+            .unwrap_or((rest.trim(), ""));
+        if !title.is_empty() {
+            app.push_local_notification("VEXEL", title, body, None, qh);
         }
     }
 }
@@ -2875,7 +2854,7 @@ fn main() {
     let theme = load_initial_theme();
     let (clock_time, clock_date) = local_clock_strings();
     let apps = scan_desktop_apps();
-    let ctrl_socket = bind_shell_control_socket();
+    let mut ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
     system::spawn_sleep_lock_watcher();
@@ -2977,6 +2956,7 @@ fn main() {
         "vexel-shell started (multi-monitor per-monitor taskbars + launcher + start menu)"
     );
 
+    let mut fds = Vec::with_capacity(6);
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error — exiting vexel-shell");
@@ -2990,8 +2970,11 @@ fn main() {
             app.apply_overlay_key(sym, utf8.as_deref(), &qh);
         }
 
-        if let Some(ref listener) = ctrl_socket {
-            drain_control_socket(listener, &mut app, &qh);
+        if let Some(control) = &mut ctrl_socket {
+            control.drain(|_, line| {
+                handle_control_line(line, &mut app, &qh);
+                true
+            });
         }
 
         wake::drain();
@@ -3021,18 +3004,12 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut fds = vec![libc::pollfd {
+            fds.clear();
+            fds.push(libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            }];
-            if let Some(ref listener) = ctrl_socket {
-                fds.push(libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-            }
+            });
             if let Some(ref wake_rx) = app.notify_daemon.wake_rx {
                 fds.push(libc::pollfd {
                     fd: wake_rx.as_raw_fd(),
@@ -3099,6 +3076,9 @@ fn main() {
                     .saturating_duration_since(Instant::now())
                     .as_millis() as i32;
                 idle_ms = idle_ms.min(left.max(10));
+            }
+            if let Some(control) = &ctrl_socket {
+                idle_ms = control.prepare_poll(&mut fds, idle_ms);
             }
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
