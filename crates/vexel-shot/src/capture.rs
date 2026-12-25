@@ -338,8 +338,6 @@ pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
             .unwrap_or_else(|| home.join("Pictures"))
             .join("Screenshots")
     });
-    let _ = fs::create_dir_all(&dir);
-
     let mut now: libc::time_t = 0;
     unsafe { libc::time(&mut now) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -354,17 +352,7 @@ pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
         tm.tm_min,
         tm.tm_sec
     );
-    let candidate = dir.join(format!("{stem}.png"));
-    if !candidate.exists() {
-        return candidate;
-    }
-    for n in 1u32..=999 {
-        let alt = dir.join(format!("{stem}-{n}.png"));
-        if !alt.exists() {
-            return alt;
-        }
-    }
-    candidate
+    dir.join(format!("{stem}.png"))
 }
 
 /// Draws all annotations onto `canvas`, translating from source coordinates by `(ox, oy)` and scaling by `scale`.
@@ -642,14 +630,29 @@ pub fn encode_cropped_png(
     Ok(buf.into_inner())
 }
 
-pub fn save_png_file(path: &Path, png_bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+/// Publish a complete screenshot without replacing another shot taken during
+/// the same second. The returned path includes the suffix we actually won.
+pub fn save_png_file(path: &Path, png_bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(png_bytes)?;
+    tmp.as_file().sync_data()?;
+    let mut candidate = path.to_path_buf();
+    let mut n = 0u32;
+    loop {
+        match tmp.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = err.file;
+                n += 1;
+                let mut name = path.file_stem().unwrap_or_default().to_owned();
+                name.push(format!("-{n}.png"));
+                candidate.set_file_name(name);
+            }
+            Err(err) => return Err(err.error),
+        }
     }
-    let tmp = path.with_extension("png.tmp");
-    fs::write(&tmp, png_bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
@@ -989,6 +992,30 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_screenshots_never_replace_each_other_or_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vexel.png");
+        let other = path.with_extension("png.tmp");
+        fs::write(&path, "original").unwrap();
+        fs::write(&other, "unrelated").unwrap();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0u8..8)
+                .map(|n| {
+                    let path = &path;
+                    scope.spawn(move || (n, save_png_file(path, &[n]).unwrap()))
+                })
+                .collect();
+            for job in jobs {
+                let (n, saved) = job.join().unwrap();
+                assert_eq!(fs::read(saved).unwrap(), [n]);
+            }
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 10);
+    }
 
     #[test]
     fn a_recorder_that_gives_up_at_once_is_reported_with_its_reason() {

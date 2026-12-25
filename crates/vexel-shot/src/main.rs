@@ -331,14 +331,19 @@ impl ShotApp {
         let mut saved_path = None;
         if save || open_viewer {
             let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
-            if let Err(err) = save_png_file(&p, &png) {
-                // Disk full, folder not writable, …: say so instead of leaving the user to
-                // believe the screenshot exists.
-                error!(error = %err, path = %p.display(), "failed to save screenshot");
-                send_desktop_notification_and_wait("VEXEL Shot", &err, &p.display().to_string());
-            } else {
-                info!(path = %p.display(), width = w, height = h, "saved screenshot PNG");
-                saved_path = Some(p);
+            match save_png_file(&p, &png) {
+                Ok(saved) => {
+                    info!(path = %saved.display(), width = w, height = h, "saved screenshot PNG");
+                    saved_path = Some(saved);
+                }
+                Err(err) => {
+                    error!(error = %err, path = %p.display(), "failed to save screenshot");
+                    send_desktop_notification_and_wait(
+                        "VEXEL Shot",
+                        &err.to_string(),
+                        &p.display().to_string(),
+                    );
+                }
             }
         }
         if copy {
@@ -357,9 +362,7 @@ impl ShotApp {
                 );
             } else if saved_path.is_none() {
                 let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
-                if save_png_file(&p, &png).is_ok() {
-                    saved_path = Some(p);
-                }
+                saved_path = save_png_file(&p, &png).ok();
             }
         }
         if let Some(ref p) = saved_path {
@@ -1713,9 +1716,9 @@ fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
         let _ = copy_png_to_clipboard(&png);
     }
     let p = default_screenshot_path_in(app_cfg.save_dir.as_deref());
-    let path = p.display().to_string();
     match save_png_file(&p, &png) {
-        Ok(()) => {
+        Ok(saved) => {
+            let path = saved.display().to_string();
             info!(path, "saved fullscreen screenshot");
             send_desktop_notification_and_wait(
                 "VEXEL Shot",
@@ -1724,8 +1727,12 @@ fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
             );
         }
         Err(err) => {
-            error!(error = %err, path, "failed to save screenshot");
-            send_desktop_notification_and_wait("VEXEL Shot", &err, &path);
+            error!(error = %err, path = %p.display(), "failed to save screenshot");
+            send_desktop_notification_and_wait(
+                "VEXEL Shot",
+                &err.to_string(),
+                &p.display().to_string(),
+            );
         }
     }
 }
