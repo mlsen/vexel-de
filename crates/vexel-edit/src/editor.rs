@@ -1979,29 +1979,31 @@ fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
     if keep_inode {
         return write_in_place(&target, content).map_err(write_err);
     }
-    let tmp = target.with_file_name(format!(
-        ".{}.vexel-edit.{}.tmp",
-        target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into()),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     if old.is_some() {
         // Nobody else reads it before it has the rights of the old file.
         options.mode(0o600);
     }
-    let mut file = match options.open(&tmp) {
-        Ok(f) => f,
-        // The folder takes no new files (not ours, /sys, a bind-mounted single
-        // file) but the file itself may be writable.
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => {
-            return write_in_place(&target, content).map_err(write_err);
+    // The target name itself may already take NAME_MAX bytes. Never unlink
+    // another save's temporary file or a user file that happens to match.
+    let mut n = 0u64;
+    let (tmp, mut file) = loop {
+        let tmp = target.with_file_name(format!(".vexel-edit.{}.{n}.tmp", std::process::id()));
+        n += 1;
+        if tmp == target {
+            continue;
         }
-        Err(e) => return Err(write_err(e)),
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // The folder takes no new files (not ours, /sys, a bind-mounted single
+            // file) but the file itself may be writable.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => {
+                return write_in_place(&target, content).map_err(write_err);
+            }
+            Err(e) => return Err(write_err(e)),
+        }
     };
     // Synced before the rename: after a power cut the name must not point at an
     // empty file.
@@ -2187,6 +2189,27 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_accepts_long_names_and_never_steals_a_neighbours_temp_file() {
+        let dir = save_dir("name");
+        let pid = std::process::id();
+        let stale = dir.join(format!(".note.vexel-edit.{pid}.tmp"));
+        let collision = dir.join(format!(".vexel-edit.{pid}.0.tmp"));
+        for file in [&stale, &collision] {
+            fs::write(file, "keep").unwrap();
+        }
+        for path in [dir.join("note"), dir.join("x".repeat(255))] {
+            write_file(&path, b"text").unwrap();
+            write_file(&path, b"saved").unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"saved");
+        }
+        for file in [&stale, &collision] {
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 
