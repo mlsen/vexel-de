@@ -17,7 +17,6 @@ mod wake;
 mod wayland_handlers;
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
@@ -46,7 +45,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_shell_socket_path;
+use vexel_protocol::ipc::{default_shell_socket_path, peer_uid_matches, ControlSocket};
 use vexel_protocol::{Appearance, TaskbarConfig, Theme, VexelConfig, WindowInfo};
 use vexel_ui::{Canvas, Color, IconLoader, KeyRepeater, TextEngine};
 use wayland_client::{
@@ -2668,34 +2667,13 @@ fn same_theme(a: &Theme, b: &Theme) -> bool {
     }
 }
 
-fn peer_uid_matches(stream: &std::os::unix::net::UnixStream) -> bool {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    rc == 0 && cred.uid == unsafe { libc::geteuid() }
-}
-
-fn bind_shell_control_socket() -> Option<UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+fn bind_shell_control_socket() -> Option<ControlSocket> {
     let path = default_shell_socket_path();
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-    let listener = UnixListener::bind(&path).ok()?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    listener.set_nonblocking(true).ok()?;
+    let listener = ControlSocket::bind(&path)
+        .map_err(
+            |err| warn!(socket = %path.display(), error = %err, "shell control socket unavailable"),
+        )
+        .ok()?;
     info!(socket = %path.display(), "vexel-shell control socket listening");
     Some(listener)
 }

@@ -1,9 +1,7 @@
 use std::cell::Cell;
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +11,9 @@ use smithay::reexports::calloop::{
     Interest, LoopHandle, Mode, PostAction,
 };
 use tracing::{error, info, warn};
-use vexel_protocol::ipc::{default_socket_path, MAX_IPC_REQUEST_BYTES};
+use vexel_protocol::ipc::{
+    default_socket_path, peer_uid_matches, ControlSocket, MAX_IPC_REQUEST_BYTES,
+};
 use vexel_protocol::{IpcRequest, IpcResponse};
 
 use crate::state::VexelState;
@@ -21,37 +21,10 @@ use crate::state::VexelState;
 const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
-fn peer_uid_matches(stream: &UnixStream) -> bool {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    rc == 0 && cred.uid == unsafe { libc::geteuid() }
-}
-
 pub fn register_ipc_server(loop_handle: &LoopHandle<'static, VexelState>) -> Result<(), String> {
     let socket_path = default_socket_path();
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
-    }
-
-    let listener = UnixListener::bind(&socket_path)
+    let listener = ControlSocket::bind(&socket_path)
         .map_err(|e| format!("failed to bind IPC socket {}: {e}", socket_path.display()))?;
-    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to set IPC socket nonblocking: {e}"))?;
 
     info!(socket = %socket_path.display(), "IPC server registered in calloop (fully non-blocking)");
 
@@ -231,6 +204,7 @@ fn handle_ipc_accept(stream: UnixStream, state: &mut VexelState) {
 mod tests {
     use super::*;
     use smithay::reexports::calloop::EventLoop;
+    use std::os::fd::AsRawFd;
 
     fn nonblocking(file: &impl AsRawFd) {
         let fd = file.as_raw_fd();

@@ -1,3 +1,6 @@
+mod listener;
+pub use listener::{peer_uid_matches, ControlSocket};
+
 use std::env;
 use std::path::PathBuf;
 
