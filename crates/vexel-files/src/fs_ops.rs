@@ -556,45 +556,52 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// True when `path` is the root of a mounted filesystem. Such folders cannot be
-/// moved or trashed: copying them away and deleting the contents would empty the
-/// drive. A device change alone is not enough (btrfs subvolumes have their own
-/// device id but are ordinary folders), so a candidate is checked against
-/// /proc/self/mountinfo.
+/// A bind mount can have the same device as its parent, and a regular btrfs
+/// subvolume a different one. Ask the kernel whether this is a mount root.
 pub fn is_mount_point(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return false;
+    if let Ok(name) = CString::new(path.as_os_str().as_encoded_bytes()) {
+        const ROOT: u64 = libc::STATX_ATTR_MOUNT_ROOT as u64;
+        // SAFETY: name is NUL-terminated and stat is writable for the whole call.
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC,
+                libc::STATX_TYPE,
+                &mut stat,
+            )
+        };
+        if rc == 0 && stat.stx_attributes_mask & ROOT != 0 {
+            return stat.stx_attributes & ROOT != 0;
+        }
     }
-    let dev_differs = match path.parent().map(fs::metadata) {
-        Some(Ok(parent)) => parent.dev() != meta.dev(),
-        _ => true,
-    };
-    if !dev_differs {
-        return false;
-    }
-    let (Ok(info), Ok(canon)) = (
-        fs::read_to_string("/proc/self/mountinfo"),
-        fs::canonicalize(path),
-    ) else {
+    // Older kernels. Do not follow a link to a mount point.
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_symlink()) && has_mount(path, false)
+}
+
+fn has_mount(path: &Path, descendants: bool) -> bool {
+    let (Ok(info), Ok(canon)) = (fs::read("/proc/self/mountinfo"), fs::canonicalize(path)) else {
         return true; // cannot tell: stay on the safe side
     };
-    info.lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .any(|mp| Path::new(&unescape_octal(mp)) == canon)
+    info.split(|b| *b == b'\n')
+        .filter_map(|l| l.split(|b| *b == b' ').nth(4))
+        .any(|mp| {
+            let mount = unescape_octal(mp);
+            let mount = Path::new(&mount);
+            mount == canon || (descendants && mount.starts_with(&canon))
+        })
 }
 
 /// `\040`-style escapes of /proc mount tables.
-fn unescape_octal(s: &str) -> String {
-    let b = s.as_bytes();
+fn unescape_octal(b: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\'
             && i + 3 < b.len()
+            && b[i + 1] <= b'3'
             && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
         {
             out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
@@ -604,7 +611,7 @@ fn unescape_octal(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    std::ffi::OsString::from_vec(out)
 }
 
 /// [`rename_noreplace`] that also moves read-only folders of ours. A folder can only
@@ -647,6 +654,14 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 /// folders of the tree are made writable for the owner and the removal is tried
 /// once more. Symlinks are never followed.
 pub fn remove_dir_all_force(path: &Path) -> io::Result<()> {
+    // remove_dir_all crosses mount boundaries. This also covers the deep-tree
+    // fallback used once the per-directory deletion reaches its open-file cap.
+    if fs::symlink_metadata(path)?.is_dir() && has_mount(path, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            vexel_i18n::t("files.err.mount_point_delete"),
+        ));
+    }
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             make_dirs_writable(path, 0);
@@ -1262,6 +1277,27 @@ mod tests {
             classify_entry("src", true, false),
             (EntryKind::Dir, "DIR".into())
         );
+    }
+
+    #[test]
+    fn mount_roots_include_bind_mounts_but_not_links_to_them() {
+        assert!(is_mount_point(Path::new("/")));
+        assert!(is_mount_point(Path::new("/proc")));
+        assert_eq!(
+            unescape_octal(b"a\\040b\xff").as_encoded_bytes(),
+            b"a b\xff"
+        );
+        let tmp = fs::canonicalize(env::temp_dir()).unwrap();
+        // In a sandbox /tmp itself may be a bind mount of the root filesystem.
+        assert_eq!(is_mount_point(&tmp), has_mount(&tmp, false));
+        let dir = tmp.join(format!("vexel-files-mount-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("proc");
+        std::os::unix::fs::symlink("/proc", &link).unwrap();
+        assert!(!is_mount_point(&dir));
+        assert!(!is_mount_point(&link));
+        assert!(!has_mount(&dir, true));
+        remove_dir_all_force(&dir).unwrap();
     }
 
     #[test]

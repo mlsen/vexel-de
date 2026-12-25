@@ -771,6 +771,13 @@ impl Worker {
             Ok(m) => m.is_dir(),
             Err(e) => return Ok(Err(e)),
         };
+        // A merge enters here recursively, including for any nested mounts.
+        if src_is_dir && crate::fs_ops::is_mount_point(src) {
+            return Ok(Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                vexel_i18n::t("files.err.mount_point_move"),
+            )));
+        }
         if replace && src_is_dir && is_real_dir(dst) {
             // Merge: move the children one by one, then drop the emptied source.
             let ro_mode = crate::fs_ops::make_own_dir_writable(src);
@@ -938,6 +945,12 @@ impl Worker {
         dst: &Path,
         depth: usize,
     ) -> Result<io::Result<()>, Abort> {
+        if self.copying.is_some() && depth > 0 && crate::fs_ops::is_mount_point(src) {
+            return Ok(Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                vexel_i18n::t("files.err.mount_point_move"),
+            )));
+        }
         let made = fs::symlink_metadata(src).and_then(|m| {
             fs::create_dir(dst).map_err(target_appeared)?;
             Ok(m)
