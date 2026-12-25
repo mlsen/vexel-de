@@ -172,7 +172,7 @@ pub fn same_app(apps: &[DesktopApp], a: &str, b: &str) -> bool {
 
 /// The apps that come with the desktop. Anything else has to be found as a launcher: an
 /// entry for a program that is not installed would do nothing when clicked.
-fn builtin_apps() -> Vec<DesktopApp> {
+pub fn builtin_apps() -> Vec<DesktopApp> {
     vec![
         builtin_vexel_app(
             "term",

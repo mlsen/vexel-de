@@ -2701,7 +2701,7 @@ fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp
             bar.dirty = true;
         }
         if let Some(ov) = &mut app.overlay {
-            ov.state.rebuild_items(&app.apps, &app.all_windows);
+            ov.state.refresh_apps(&app.apps, &app.all_windows);
             ov.dirty = true;
         }
     } else if trimmed == "reload_config" {
@@ -2710,6 +2710,10 @@ fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp
         app.icon_loader.clear_cache();
         app.reload_shell_config();
         app.refresh_window_icons();
+        if let Some(ov) = &mut app.overlay {
+            ov.state.refresh_apps(&app.apps, &app.all_windows);
+            ov.dirty = true;
+        }
         let (ct, cd) = local_clock_strings();
         app.clock_time = ct;
         app.clock_date = cd;
@@ -2739,6 +2743,10 @@ fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp
         }
         app.apps = scan_desktop_apps();
         app.rebuild_pinned_entries();
+        if let Some(ov) = &mut app.overlay {
+            ov.state.refresh_apps(&app.apps, &app.all_windows);
+            ov.dirty = true;
+        }
         let (ct, cd) = local_clock_strings();
         app.clock_time = ct;
         app.clock_date = cd;

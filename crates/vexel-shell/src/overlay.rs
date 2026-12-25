@@ -79,7 +79,7 @@ pub enum LauncherIconKind {
     Emoji,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OverlayAction {
     Spawn(String),
     FocusWindow(u64),
@@ -239,7 +239,34 @@ pub struct OverlayState {
 
 impl OverlayState {
     pub fn new(kind: OverlayKind, apps: &[DesktopApp], windows: &[WindowInfo]) -> Self {
-        let right_items = vec![
+        let mut st = Self {
+            kind,
+            input: TextInput::new(),
+            selected: 0,
+            scroll_offset: 0,
+            items: Vec::new(),
+            right_items: Vec::new(),
+            power_items: Vec::new(),
+            confirm_power: None,
+            hit_items: Vec::new(),
+            hit_right: Vec::new(),
+            hit_power: Vec::new(),
+            hit_modes: Vec::new(),
+            hit_clear: None,
+            hovered_right: None,
+            hovered_power: None,
+            hovered_mode: None,
+            dragging_item: None,
+            render_scale: 2.0,
+            list_metrics: ListMetrics::launcher(1.0, 424),
+        };
+        st.refresh_labels();
+        st.rebuild_items(apps, windows);
+        st
+    }
+
+    fn refresh_labels(&mut self) {
+        self.right_items = vec![
             (
                 vexel_i18n::t("shell.overlay.settings"),
                 "Super+I".into(),
@@ -262,7 +289,7 @@ impl OverlayState {
             ),
         ];
 
-        let power_items = vec![
+        self.power_items = vec![
             (vexel_i18n::t("shell.overlay.power_lock"), "lock", false),
             (vexel_i18n::t("shell.overlay.power_logout"), "logout", false),
             (
@@ -273,30 +300,23 @@ impl OverlayState {
             (vexel_i18n::t("shell.overlay.power_reboot"), "reboot", false),
             (vexel_i18n::t("shell.overlay.power_off"), "poweroff", true),
         ];
+    }
 
-        let mut st = Self {
-            kind,
-            input: TextInput::new(),
-            selected: 0,
-            scroll_offset: 0,
-            items: Vec::new(),
-            right_items,
-            power_items,
-            confirm_power: None,
-            hit_items: Vec::new(),
-            hit_right: Vec::new(),
-            hit_power: Vec::new(),
-            hit_modes: Vec::new(),
-            hit_clear: None,
-            hovered_right: None,
-            hovered_power: None,
-            hovered_mode: None,
-            dragging_item: None,
-            render_scale: 2.0,
-            list_metrics: ListMetrics::launcher(1.0, 424),
-        };
-        st.rebuild_items(apps, windows);
-        st
+    /// The catalog or locale may change while a search is open. Keep the
+    /// chosen command rather than launching its successor at the old index.
+    pub fn refresh_apps(&mut self, apps: &[DesktopApp], windows: &[WindowInfo]) {
+        let action = self
+            .items
+            .get(self.selected)
+            .map(|item| item.action.clone());
+        self.refresh_labels();
+        self.rebuild_items(apps, windows);
+        if let Some(selected) =
+            action.and_then(|selected| self.items.iter().position(|item| item.action == selected))
+        {
+            self.selected = selected;
+            self.ensure_selected_visible();
+        }
     }
 
     /// Rows drawn when the list starts at `offset` (launcher: depends on section headers).
@@ -2461,6 +2481,20 @@ mod tests {
         assert!(draw(&mut state) == before);
         assert!(!state.check_or_arm_power_confirm("poweroff"));
         assert!(state.check_or_arm_power_confirm("poweroff"));
+    }
+
+    #[test]
+    fn refreshing_apps_keeps_the_selected_program_and_reloads_the_side_labels() {
+        let mut apps = crate::apps::builtin_apps();
+        let mut state = OverlayState::new(OverlayKind::StartMenu, &apps, &[]);
+        state.move_selection(2);
+        let selected = state.items[state.selected].action.clone();
+        state.right_items[0].0 = "previous locale".into();
+        apps.swap(1, 2);
+        state.refresh_apps(&apps, &[]);
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.items[state.selected].action, selected);
+        assert_ne!(state.right_items[0].0, "previous locale");
     }
 
     #[test]
