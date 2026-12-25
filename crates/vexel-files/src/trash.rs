@@ -618,10 +618,16 @@ broken
         std::os::unix::fs::symlink(&drive, tmp.join("films")).unwrap();
         let real = real_path(&tmp.join("films/film"));
         assert_eq!(real, drive.join("film"));
-        assert_eq!(volume_root(&real).as_deref(), Some(shm));
+        // In a sandbox /dev/shm may be a directory on the /dev tmpfs.
+        let root = if device_of(shm) == device_of(Path::new("/dev")) {
+            Path::new("/dev")
+        } else {
+            shm
+        };
+        assert_eq!(volume_root(&real).as_deref(), Some(root));
         // The link itself is on the first drive.
         let link = real_path(&tmp.join("films"));
-        assert_ne!(volume_root(&link).as_deref(), Some(shm));
+        assert_ne!(volume_root(&link).as_deref(), Some(root));
         let _ = fs::remove_dir_all(&drive);
         let _ = fs::remove_dir_all(&tmp);
     }

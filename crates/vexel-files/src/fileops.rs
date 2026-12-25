@@ -1618,6 +1618,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Only the filesystem entry matters here. No server or permission to listen needed.
+    fn socket_node(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let ret = unsafe { libc::mknod(name.as_ptr(), libc::S_IFSOCK | 0o600, 0) };
+        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    }
+
     #[test]
     fn long_names_copy_and_sockets_are_not_lost() {
         let root = tmpdir("long");
@@ -1627,7 +1635,7 @@ mod tests {
         let long = format!("{}.mkv", "ä".repeat(120)); // 244 bytes
         fs::write(src.join(&long), "v").unwrap();
         let sock = src.join("s.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        socket_node(&sock);
         let spec = JobSpec {
             sources: vec![src.join(&long), sock.clone()],
             dst_dir: dst.clone(),
@@ -1748,7 +1756,7 @@ mod tests {
             fs::write(dst.join("d"), "old").unwrap();
             fs::write(dst.join("f/old"), "old").unwrap();
             // A socket cannot be copied, so the move to another drive fails.
-            let _sock = std::os::unix::net::UnixListener::bind(src.join("d/s")).unwrap();
+            socket_node(&src.join("d/s"));
             let all = (ConflictChoice::Replace, true);
             let (r, asked) = run(mv(vec![src.join("d")], &dst), all);
             assert_eq!(asked, 1);
