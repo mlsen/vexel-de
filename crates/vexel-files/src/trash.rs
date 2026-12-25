@@ -3,9 +3,10 @@
 //! metadata, restore, permanent deletion and emptying.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,8 +35,31 @@ impl TrashDir {
         }
     }
 
-    fn info_file(&self, item_name: &str) -> PathBuf {
-        self.info.join(format!("{item_name}.trashinfo"))
+    fn info_file(&self, item_name: &OsStr) -> PathBuf {
+        let mut name = item_name.to_owned();
+        name.push(".trashinfo");
+        self.info.join(name)
+    }
+
+    fn metadata_for(&self, name: &OsStr) -> Option<TrashInfo> {
+        // A trash on another drive may contain broken metadata. Reading a FIFO
+        // would hang a whole listing. A triply escaped PATH_MAX still fits easily.
+        const LIMIT: u64 = 64 * 1024;
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+            .open(self.info_file(name))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return None;
+        }
+        let mut content = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut content).ok()?;
+        if content.len() as u64 > LIMIT {
+            return None;
+        }
+        parse_trashinfo(&content, self.topdir.as_deref())
     }
 
     fn ensure(&self) -> std::io::Result<()> {
@@ -211,10 +235,30 @@ pub fn parse_trashinfo(content: &str, topdir: Option<&Path>) -> Option<TrashInfo
         }
         if let Some(v) = line.strip_prefix("Path=") {
             let p = percent_decode(v);
-            orig = Some(match topdir {
-                Some(top) if p.is_relative() => top.join(p),
-                _ => p,
-            });
+            p.file_name()?;
+            if p.as_os_str().as_encoded_bytes().contains(&0) {
+                return None;
+            }
+            if let Some(top) = topdir {
+                // Paths in volume metadata belong to that drive, even if they
+                // were written as absolute paths by a different file manager.
+                let relative = if p.is_absolute() {
+                    p.strip_prefix(top).ok()?
+                } else {
+                    &p
+                };
+                if relative
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return None;
+                }
+                orig = Some(top.join(relative));
+            } else if p.is_absolute() {
+                orig = Some(p);
+            } else {
+                return None;
+            }
         } else if let Some(v) = line.strip_prefix("DeletionDate=") {
             deleted = v.to_string();
         }
@@ -228,9 +272,7 @@ pub fn parse_trashinfo(content: &str, topdir: Option<&Path>) -> Option<TrashInfo
 /// Metadata of a top-level trashed item (`<trash>/files/<name>`).
 pub fn read_info(item: &Path) -> Option<TrashInfo> {
     let trash = trash_of_item(item)?;
-    let name = item.file_name()?.to_string_lossy().into_owned();
-    let content = fs::read_to_string(trash.info_file(&name)).ok()?;
-    parse_trashinfo(&content, trash.topdir.as_deref())
+    trash.metadata_for(item.file_name()?)
 }
 
 /// `DeletionDate` as shown in the list (`YYYY-MM-DD HH:MM`).
@@ -278,10 +320,7 @@ pub fn annotate(entries: &mut [FileEntry], trashes: &[TrashDir]) {
         let Some(t) = trashes.iter().find(|t| t.files == parent) else {
             continue;
         };
-        let Ok(content) = fs::read_to_string(t.info_file(&name.to_string_lossy())) else {
-            continue;
-        };
-        if let Some(info) = parse_trashinfo(&content, t.topdir.as_deref()) {
+        if let Some(info) = t.metadata_for(name) {
             let dir = info.orig.parent().map(tilde).unwrap_or_default();
             e.note = Some(vexel_i18n::tf("files.trash.from", &[("dir", &dir)]));
             e.modified_str = display_date(&info.deleted);
@@ -393,7 +432,7 @@ fn reserve_name(t: &TrashDir, base: &str) -> io::Result<(PathBuf, PathBuf)> {
     let mut n = 0u32;
     loop {
         let name = item_name(base, n, max);
-        let info_file = t.info_file(&name);
+        let info_file = t.info_file(name.as_ref());
         let dst = t.files.join(&name);
         if fs::symlink_metadata(&dst).is_ok() {
             n += 1;
@@ -523,7 +562,7 @@ pub fn restore_to(item: &Path, orig: &Path, mv: Mover) -> Result<PathBuf, String
     let trash = trash_of_item(item);
     mv(item, &target).map_err(|e| format!("{name}: {e}"))?;
     if let (Some(t), Some(n)) = (trash, item.file_name()) {
-        let _ = fs::remove_file(t.info_file(&n.to_string_lossy()));
+        let _ = fs::remove_file(t.info_file(n));
     }
     Ok(target)
 }
@@ -531,7 +570,7 @@ pub fn restore_to(item: &Path, orig: &Path, mv: Mover) -> Result<PathBuf, String
 /// Removes the `.trashinfo` of an item that was deleted for good.
 pub fn drop_info(item: &Path) {
     if let (Some(t), Some(n)) = (trash_of_item(item), item.file_name()) {
-        let _ = fs::remove_file(t.info_file(&n.to_string_lossy()));
+        let _ = fs::remove_file(t.info_file(n));
     }
 }
 
@@ -612,7 +651,44 @@ mod tests {
         assert_eq!(i.orig, PathBuf::from("/media/usb/docs/ü.md"));
 
         assert!(parse_trashinfo("[Other]\nPath=/x\n", None).is_none());
+        assert!(parse_trashinfo("[Trash Info]\nPath=relative\n", None).is_none());
+        let top = Some(Path::new("/media/usb"));
+        for path in ["", "../out", "a/%2e%2e/file", "/home/a", "a%00b"] {
+            assert!(parse_trashinfo(&format!("[Trash Info]\nPath={path}\n"), top).is_none());
+        }
+        assert!(parse_trashinfo("[Trash Info]\nPath=/media/usb/file\n", top).is_some());
         assert_eq!(percent_encode(Path::new("/a b/ü")), "/a%20b/%C3%BC");
+    }
+
+    #[test]
+    fn metadata_uses_raw_names_and_skips_links_fifos_and_large_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("vexel-trash-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let t = TrashDir::at(base.clone(), None);
+        t.ensure().unwrap();
+        let name = OsStr::from_bytes(b"note\xff");
+        let info = t.info_file(name);
+        fs::write(&info, "[Trash Info]\nPath=/a%FF\n").unwrap();
+        assert_eq!(
+            t.metadata_for(name).unwrap().orig.as_os_str().as_bytes(),
+            b"/a\xff"
+        );
+        let alias = OsStr::new("alias");
+        std::os::unix::fs::symlink(&info, t.info_file(alias)).unwrap();
+        assert!(t.metadata_for(alias).is_none());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&info)
+            .unwrap()
+            .set_len(1 << 20)
+            .unwrap();
+        assert!(t.metadata_for(name).is_none());
+        fs::remove_file(&info).unwrap();
+        let bytes = std::ffi::CString::new(info.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(bytes.as_ptr(), 0o600) }, 0);
+        assert!(t.metadata_for(name).is_none());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
