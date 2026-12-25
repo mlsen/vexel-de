@@ -2375,16 +2375,25 @@ pub fn apply_install_state(
     installed: &[InstalledProfilePkg],
     sys_bins: &HashSet<String>,
 ) {
-    let mut by_attr: HashMap<String, String> = HashMap::new();
+    // Two flakes or versions can expose the same attribute. The Installed tab
+    // already selected an exact element. Catalog entries have only an attr.
+    let mut by_attr = HashMap::new();
+    let mut elements = HashSet::new();
     for p in installed {
-        by_attr.insert(p.attr.to_ascii_lowercase(), p.element_key.clone());
         by_attr
-            .entry(p.element_key.to_ascii_lowercase())
-            .or_insert_with(|| p.element_key.clone());
+            .entry(p.attr.as_str())
+            .or_insert(p.element_key.as_str());
+        elements.insert((p.attr.as_str(), p.element_key.as_str()));
     }
     for e in entries {
         let key = e.attr.to_ascii_lowercase();
-        e.profile_element = by_attr.get(&key).cloned();
+        if !e
+            .profile_element
+            .as_deref()
+            .is_some_and(|id| elements.contains(&(e.attr.as_str(), id)))
+        {
+            e.profile_element = by_attr.get(e.attr.as_str()).map(|id| (*id).to_owned());
+        }
         e.in_system = sys_bins.contains(&key)
             || binary_aliases_for_attr(&key)
                 .iter()
@@ -3008,6 +3017,28 @@ mod tests {
         assert_eq!(legacy_pkgs.len(), 1);
         assert_eq!(legacy_pkgs[0].element_key, "0");
         assert_eq!(legacy_pkgs[0].attr, "fd");
+    }
+
+    #[test]
+    fn installed_rows_keep_their_own_keys_when_two_flakes_export_the_same_attr() {
+        let installed = parse_nix_profile_list_json(
+            r#"{"elements":{
+            "first":{"attrPath":"packages.x86_64-linux.firefox","storePaths":["/first"]},
+            "second":{"attrPath":"packages.x86_64-linux.firefox","storePaths":["/second"]},
+            "other":{"attrPath":"packages.x86_64-linux.Firefox","storePaths":["/other"]}
+        }}"#,
+        );
+        let mut rows = vec![search_curated("firefox")[0].clone(); 4];
+        rows[0].profile_element = Some("first".into());
+        rows[1].profile_element = Some("second".into());
+        rows[2].attr = "Firefox".into();
+        // A profile element's custom name is not another package's attribute.
+        rows[3].attr = "first".into();
+        apply_install_state(&mut rows, &installed, &HashSet::new());
+        assert_eq!(rows[0].profile_element.as_deref(), Some("first"));
+        assert_eq!(rows[1].profile_element.as_deref(), Some("second"));
+        assert_eq!(rows[2].profile_element.as_deref(), Some("other"));
+        assert_eq!(rows[3].profile_element, None);
     }
 
     #[test]

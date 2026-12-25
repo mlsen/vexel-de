@@ -227,11 +227,7 @@ impl StoreApp {
                 .installed_profile
                 .iter()
                 .map(|ip| {
-                    if let Some(c) = self
-                        .curated
-                        .iter()
-                        .find(|c| c.attr.eq_ignore_ascii_case(&ip.attr))
-                    {
+                    let mut row = if let Some(c) = self.curated.iter().find(|c| c.attr == ip.attr) {
                         let mut cloned = c.clone();
                         cloned.profile_element = Some(ip.element_key.clone());
                         cloned
@@ -245,7 +241,11 @@ impl StoreApp {
                             profile_element: Some(ip.element_key.clone()),
                             in_system: self.sys_bins.contains(&ip.attr.to_ascii_lowercase()),
                         }
+                    };
+                    if ip.element_key != ip.attr && !ip.element_key.starts_with("managed:") {
+                        row.name = format!("{} ({})", row.name, ip.element_key);
                     }
+                    row
                 })
                 .filter(matches_query)
                 .collect(),
