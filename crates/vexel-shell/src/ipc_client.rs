@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
@@ -134,27 +135,66 @@ pub fn spawn(command: &str) {
     });
 }
 
-/// Ask `vexel-wm` to render a downscaled RGBA window thumbnail (`<= 224x132`) into a file.
-/// Returns immediately with the file path; the WM writes it on its next frame.
-/// Poll it with [`read_window_thumbnail`].
-pub fn request_window_thumbnail(id: u64) -> Option<std::path::PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    let path = std::path::PathBuf::from(runtime).join(format!("vexel-thumb-{id}.vxsh"));
-    let _ = fs::remove_file(&path);
-    call_ipc(IpcMethod::CaptureWindowThumbnail {
-        id,
-        path: path.display().to_string(),
-    })
-    .ok()?;
-    Some(path)
+type Thumbnail = (u32, u32, Vec<u8>);
+
+pub struct ThumbnailRequest {
+    pub result: mpsc::Receiver<Option<Thumbnail>>,
+    // Dropping a tooltip disconnects the channel and wakes the waiting worker.
+    _cancel: mpsc::Sender<()>,
 }
 
-/// Non-blocking: returns the thumbnail once the WM has written it (and removes the file).
-pub fn read_window_thumbnail(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
-    let bytes = fs::read(path).ok()?;
-    let (w, h, rgba) = vexel_protocol::decode_vxsh_rgba(&bytes).ok()?;
-    let _ = fs::remove_file(path);
-    Some((w, h, rgba.to_vec()))
+/// Both the IPC round trip and the wait for the next frame run off the UI thread.
+pub fn request_window_thumbnail(id: u64, deadline: Instant) -> Option<ThumbnailRequest> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
+    let (tx, result) = mpsc::channel();
+    let (cancel, cancelled) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("vexel-preview".into())
+        .spawn(move || {
+            let frame = fetch_thumbnail(&runtime, deadline, cancelled, |path| {
+                call_ipc(IpcMethod::CaptureWindowThumbnail { id, path })
+                    .ok()
+                    .map(|_| ())
+            });
+            if tx.send(frame).is_ok() {
+                crate::wake::notify();
+            }
+        })
+        .ok()?;
+    Some(ThumbnailRequest {
+        result,
+        _cancel: cancel,
+    })
+}
+
+fn fetch_thumbnail(
+    runtime: &std::ffi::OsStr,
+    deadline: Instant,
+    cancelled: mpsc::Receiver<()>,
+    request: impl FnOnce(String) -> Option<()>,
+) -> Option<Thumbnail> {
+    if Instant::now() >= deadline || cancelled.try_recv() != Err(mpsc::TryRecvError::Empty) {
+        return None;
+    }
+    // A late frame cannot reappear in another hover, even for the same window id.
+    let dir = tempfile::tempdir_in(runtime).ok()?;
+    let path = dir.path().join("frame.vxsh");
+    request(path.to_str()?.to_owned())?;
+    while Instant::now() < deadline {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let (w, h, rgba) = vexel_protocol::decode_vxsh_rgba(&bytes).ok()?;
+                return Some((w, h, rgba.to_vec()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if cancelled.recv_timeout(Duration::from_millis(8)) != Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    }
+    None
 }
 
 pub fn read_self_pss_kib() -> u64 {
@@ -171,4 +211,43 @@ pub fn read_self_pss_kib() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_preview_cannot_publish_into_the_next_hover() {
+        let runtime = tempfile::tempdir().unwrap();
+        let runtime = runtime.path().as_os_str();
+        let expiry = Instant::now() + Duration::from_secs(2);
+        let (cancel, rx) = mpsc::channel();
+        let mut old = String::new();
+        assert!(fetch_thumbnail(runtime, expiry, rx, |path| {
+            old = path;
+            drop(cancel);
+            Some(())
+        })
+        .is_none());
+        let (_cancel, rx) = mpsc::channel();
+        let result = fetch_thumbnail(runtime, expiry, rx, |path| {
+            assert_ne!(old, path);
+            assert!(fs::write(&old, b"late").is_err());
+            fs::write(
+                &path,
+                [
+                    *b"VXSH",
+                    1u32.to_le_bytes(),
+                    1u32.to_le_bytes(),
+                    [1, 2, 3, 255],
+                ]
+                .concat(),
+            )
+            .unwrap();
+            Some(())
+        });
+        assert_eq!(result, Some((1, 1, vec![1, 2, 3, 255])));
+        assert_eq!(fs::read_dir(runtime).unwrap().count(), 0);
+    }
 }

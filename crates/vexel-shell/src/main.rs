@@ -203,7 +203,7 @@ struct ActiveTooltip {
 /// A taskbar hover preview whose thumbnail the WM has not delivered yet.
 struct PendingThumb {
     window_id: u64,
-    path: std::path::PathBuf,
+    request: ipc_client::ThumbnailRequest,
     deadline: Instant,
     label: String,
     anchor_x: i32,
@@ -1103,11 +1103,12 @@ impl ShellApp {
         if minimized || self.tooltip.is_none() {
             return;
         }
-        if let Some(path) = ipc_client::request_window_thumbnail(window_id) {
+        let deadline = Instant::now() + Duration::from_millis(400);
+        if let Some(request) = ipc_client::request_window_thumbnail(window_id, deadline) {
             self.pending_thumb = Some(PendingThumb {
                 window_id,
-                path,
-                deadline: Instant::now() + Duration::from_millis(400),
+                request,
+                deadline,
                 label,
                 anchor_x,
                 output: target_output.cloned(),
@@ -1121,13 +1122,16 @@ impl ShellApp {
             return;
         };
         if self.tooltip.as_ref().and_then(|t| t.window_id) != Some(pending.window_id) {
-            self.cancel_pending_thumb();
+            self.pending_thumb = None;
             return;
         }
-        if let Some(thumb) = ipc_client::read_window_thumbnail(&pending.path) {
-            let Some(p) = self.pending_thumb.take() else {
-                return;
-            };
+        let result = pending.request.result.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty))
+            && Instant::now() < pending.deadline
+        {
+            return;
+        }
+        if let (Ok(Some(thumb)), Some(p)) = (result, self.pending_thumb.take()) {
             self.show_tooltip_inner(
                 p.label,
                 Some(p.window_id),
@@ -1136,14 +1140,6 @@ impl ShellApp {
                 p.output.as_ref(),
                 qh,
             );
-        } else if Instant::now() >= pending.deadline {
-            self.cancel_pending_thumb();
-        }
-    }
-
-    fn cancel_pending_thumb(&mut self) {
-        if let Some(p) = self.pending_thumb.take() {
-            let _ = std::fs::remove_file(&p.path);
         }
     }
 
@@ -1231,7 +1227,7 @@ impl ShellApp {
 
     fn hide_tooltip(&mut self) {
         self.tooltip = None;
-        self.cancel_pending_thumb();
+        self.pending_thumb = None;
     }
 
     fn execute_popup_action(&mut self, action: PopupMenuAction, qh: &QueueHandle<Self>) {
@@ -3111,8 +3107,13 @@ fn main() {
             {
                 idle_ms = idle_ms.min(left.as_millis() as i32 + 1);
             }
-            if app.pending_thumb.is_some() {
-                idle_ms = idle_ms.min(8);
+            if let Some(preview) = &app.pending_thumb {
+                let left = preview.deadline.saturating_duration_since(Instant::now());
+                idle_ms = idle_ms.min(if wake::fd().is_some() {
+                    left.as_millis() as i32 + 1
+                } else {
+                    8
+                });
             }
             if let Some(osd) = &app.osd {
                 let left = osd
