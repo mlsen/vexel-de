@@ -1807,6 +1807,7 @@ confirm_msg = "{device}: {from} → {to}. Gerät währenddessen nicht trennen, L
 confirm_msg_reboot = "{device}: {from} → {to}. Wird beim nächsten Neustart eingespielt; Laptop dann ans Netzteil und nicht ausschalten."
 
 [store.status]
+refreshing = "Paketliste wird aktualisiert …"
 installing_managed = "{pkg} wird systemweit installiert …"
 install_managed_ok = "{pkg} systemweit installiert"
 searching = "Durchsuche nixpkgs nach \"{query}\"..."
@@ -1839,6 +1840,7 @@ action_err = "Nix-Fehler: {error}"
 background = "Läuft ohne Fenster weiter. Du bekommst eine Meldung, sobald es fertig ist."
 
 [store.err]
+profile_read = "Das Nix-Profil konnte nicht gelesen werden. Bitte aktualisiere die Paketliste erneut."
 install_target_changed = "Das Installationsziel hat sich geändert. Bitte die Paketliste aktualisieren und erneut auswählen."
 worker = "Der Store kann gerade keine Aufträge verarbeiten. Bitte starte ihn neu."
 profile_changed = "Der ausgewählte Eintrag hat sich geändert. Bitte die Paketliste aktualisieren und erneut auswählen."

@@ -238,7 +238,7 @@ pub enum WorkerCmd {
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
-    InstalledLoaded(Vec<InstalledProfilePkg>),
+    InstalledLoaded(Vec<InstalledProfilePkg>, HashSet<String>),
     SystemInfoLoaded(NixSystemInfo),
     UpdatesChecked(crate::updates::UpdateCheckReport),
     FirmwareChecked(crate::firmware::FirmwareStatus),
@@ -254,11 +254,19 @@ pub enum WorkerEvent {
     },
 }
 
+impl WorkerEvent {
+    /// Directory scans belong on the worker alongside the profile query.
+    fn installed(list: Vec<InstalledProfilePkg>) -> Self {
+        Self::InstalledLoaded(list, detect_system_binaries())
+    }
+}
+
 impl WorkerCmd {
     /// Commands with a completion event reserve the UI as soon as they are queued.
     fn task_label(&self) -> Option<String> {
         Some(match self {
-            Self::RefreshInstalled | Self::RefreshSystemInfo | Self::CheckFirmware => return None,
+            Self::RefreshSystemInfo | Self::CheckFirmware => return None,
+            Self::RefreshInstalled => vexel_i18n::t("store.status.refreshing"),
             Self::Search(query) => {
                 vexel_i18n::tf("store.status.searching", &[("query", query.trim())])
             }
@@ -405,11 +413,7 @@ impl StoreWorker {
             .spawn(move || {
                 // Initial async load of installed profile packages + Nix system info
                 let installed = query_profile_list();
-                send_evt(
-                    &evt_tx,
-                    &wake_tx,
-                    WorkerEvent::InstalledLoaded(installed.clone()),
-                );
+                send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(installed.clone()));
                 let sys = query_nix_system_info(installed.len());
                 send_evt(&evt_tx, &wake_tx, WorkerEvent::SystemInfoLoaded(sys));
                 // Local metadata only: cheap, and fwupd is D-Bus activated on demand.
@@ -440,14 +444,24 @@ impl StoreWorker {
                     };
                     match cmd {
                         WorkerCmd::RefreshInstalled => {
-                            let list = query_profile_list();
-                            let count = list.len();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
-                            );
+                            let result = checked_profile_list();
+                            let done = match result {
+                                Ok(list) => {
+                                    let count = list.len();
+                                    send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                                    );
+                                    WorkerEvent::TaskFinished {
+                                        ok: true,
+                                        message: vexel_i18n::t("store.status.refreshed"),
+                                    }
+                                }
+                                Err(message) => WorkerEvent::TaskFinished { ok: false, message },
+                            };
+                            send_evt(&evt_tx, &wake_tx, done);
                         }
                         WorkerCmd::RefreshSystemInfo => {
                             let list = query_profile_list();
@@ -516,7 +530,7 @@ impl StoreWorker {
                             let res = run_nix_profile_add(&attr, target, &evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
                             match res {
                                 Ok(trouble) => {
                                     notify_shell_apps_changed();
@@ -546,7 +560,7 @@ impl StoreWorker {
                         WorkerCmd::Remove(package) => {
                             let (res, list) = run_nix_profile_remove(&package, &evt_tx);
                             let count = list.len();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
                             match res {
                                 Ok(trouble) => {
                                     notify_shell_apps_changed();
@@ -610,7 +624,7 @@ impl StoreWorker {
                             let res = run_nix_profile_upgrade_all(&evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
                             match res {
                                 Ok(()) => {
                                     crate::updates::clear_cached_updates(false, true);
@@ -683,11 +697,7 @@ impl StoreWorker {
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_update(&sys_before, boot_only, &evt_tx);
                             let list = query_profile_list();
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::InstalledLoaded(list.clone()),
-                            );
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list.clone()));
                             match res {
                                 Ok(()) => {
                                     crate::updates::clear_cached_updates(true, false);
@@ -730,11 +740,7 @@ impl StoreWorker {
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_rollback(&sys_before, &evt_tx);
                             let list = query_profile_list();
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::InstalledLoaded(list.clone()),
-                            );
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list.clone()));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
@@ -2111,14 +2117,11 @@ fn search_nixpkgs(query: &str) -> Result<Vec<PackageEntry>, String> {
 }
 
 /// Parses `nix profile list --json` in both modern Nix (object map `elements`) and legacy Nix (array `elements`).
-pub fn parse_nix_profile_list_json(raw: &str) -> Vec<InstalledProfilePkg> {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
+fn parse_nix_profile_list_json(raw: &str) -> Result<Vec<InstalledProfilePkg>, String> {
+    let bad = || vexel_i18n::t("store.err.profile_read");
+    let val = serde_json::from_str::<Value>(raw).map_err(|_| bad())?;
+    let elements = val.get("elements").ok_or_else(bad)?;
     let mut out = Vec::new();
-    let Some(elements) = val.get("elements") else {
-        return out;
-    };
 
     let extract_item = |key: String, item: &Value| -> InstalledProfilePkg {
         let attr_raw = item.get("attrPath").and_then(Value::as_str).unwrap_or(&key);
@@ -2141,31 +2144,50 @@ pub fn parse_nix_profile_list_json(raw: &str) -> Vec<InstalledProfilePkg> {
 
     if let Some(map) = elements.as_object() {
         for (k, item) in map {
+            if !item.is_object() {
+                return Err(bad());
+            }
             out.push(extract_item(k.clone(), item));
         }
     } else if let Some(arr) = elements.as_array() {
         for (idx, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(bad());
+            }
             out.push(extract_item(idx.to_string(), item));
         }
+    } else {
+        return Err(bad());
     }
 
     out.sort_by_key(|a| a.attr.to_ascii_lowercase());
-    out
+    Ok(out)
 }
 
-fn query_profile_list() -> Vec<InstalledProfilePkg> {
-    let mut list = match nix_base_cmd().and_then(|mut cmd| {
-        cmd.args(["profile", "list", "--json"])
-            .output()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(out) if out.status.success() => {
-            parse_nix_profile_list_json(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => Vec::new(),
-    };
+fn user_profile_list() -> Result<Vec<InstalledProfilePkg>, String> {
+    let nix = find_nix_binary().ok_or_else(|| vexel_i18n::t("store.err.no_nix"))?;
+    let output = vexel_protocol::sys::run_cmd_timeout(
+        &nix,
+        &[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "profile",
+            "list",
+            "--json",
+        ],
+        Duration::from_secs(15),
+    )
+    .filter(|out| out.status.success())
+    .ok_or_else(|| vexel_i18n::t("store.err.profile_read"))?;
+    parse_nix_profile_list_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn managed_profile_list() -> Result<Vec<InstalledProfilePkg>, String> {
+    let mut list = Vec::new();
     if vexel_protocol::is_vexel_os_managed_available() {
-        let managed = vexel_protocol::VexelManagedConfig::load_default();
+        let managed = vexel_protocol::VexelManagedConfig::load_from_path(Path::new(
+            vexel_protocol::VEXEL_MANAGED_NIX_PATH,
+        ))?;
         for attr in managed.packages {
             list.push(InstalledProfilePkg {
                 element_key: format!("managed:{attr}"),
@@ -2175,7 +2197,20 @@ fn query_profile_list() -> Vec<InstalledProfilePkg> {
             });
         }
     }
+    Ok(list)
+}
+
+// An initial catalogue can still display managed apps when Nix is unavailable.
+fn query_profile_list() -> Vec<InstalledProfilePkg> {
+    let mut list = user_profile_list().unwrap_or_default();
+    list.extend(managed_profile_list().unwrap_or_default());
     list
+}
+
+fn checked_profile_list() -> Result<Vec<InstalledProfilePkg>, String> {
+    let mut list = user_profile_list()?;
+    list.extend(managed_profile_list()?);
+    Ok(list)
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into `YYYY-MM-DD`.
@@ -3067,6 +3102,23 @@ mod tests {
     }
 
     #[test]
+    fn refresh_does_not_confuse_a_failed_profile_read_with_an_empty_profile() {
+        for raw in [
+            "",
+            "{}",
+            r#"{"elements": false}"#,
+            r#"{"elements":{"first":null}}"#,
+        ] {
+            assert!(parse_nix_profile_list_json(raw).is_err());
+        }
+        assert!(parse_nix_profile_list_json(r#"{"elements":{}}"#)
+            .unwrap()
+            .is_empty());
+        assert!(WorkerCmd::RefreshInstalled.task_label().is_some());
+        assert!(WorkerCmd::RefreshSystemInfo.task_label().is_none());
+    }
+
+    #[test]
     fn parses_both_modern_and_legacy_nix_profile_list_json() {
         let modern = r#"{
             "elements": {
@@ -3078,7 +3130,7 @@ mod tests {
             },
             "version": 3
         }"#;
-        let pkgs = parse_nix_profile_list_json(modern);
+        let pkgs = parse_nix_profile_list_json(modern).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].element_key, "ripgrep");
         assert_eq!(pkgs[0].attr, "ripgrep");
@@ -3093,7 +3145,7 @@ mod tests {
             ],
             "version": 2
         }"#;
-        let legacy_pkgs = parse_nix_profile_list_json(legacy);
+        let legacy_pkgs = parse_nix_profile_list_json(legacy).unwrap();
         assert_eq!(legacy_pkgs.len(), 1);
         assert_eq!(legacy_pkgs[0].element_key, "0");
         assert_eq!(legacy_pkgs[0].attr, "fd");
@@ -3107,7 +3159,8 @@ mod tests {
             "second":{"attrPath":"packages.x86_64-linux.firefox","storePaths":["/second"]},
             "other":{"attrPath":"packages.x86_64-linux.Firefox","storePaths":["/other"]}
         }}"#,
-        );
+        )
+        .unwrap();
         let mut rows = vec![search_curated("firefox")[0].clone(); 4];
         rows[0].profile_element = Some("first".into());
         rows[1].profile_element = Some("second".into());
@@ -3128,7 +3181,8 @@ mod tests {
             "first":{"attrPath":"packages.x86_64-linux.note","storePaths":["/first"]},
             "second":{"attrPath":"packages.x86_64-linux.note","storePaths":["/second"]}
         }}"#,
-        );
+        )
+        .unwrap();
         let first = &list[0];
         let mut queries = [list.clone(), vec![list[1].clone()]].into_iter();
         let (result, remaining) = remove_profile_entry(

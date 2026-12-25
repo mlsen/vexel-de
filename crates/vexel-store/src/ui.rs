@@ -681,7 +681,8 @@ impl StoreRenderer {
         self.hit_zones.push((search_btn_rect, StoreHit::RunSearch));
 
         // Refresh button
-        let r_hov = view.hovered == Some(&StoreHit::Refresh);
+        let can_refresh = view.busy_label.is_none();
+        let r_hov = can_refresh && view.hovered == Some(&StoreHit::Refresh);
         canvas.fill_rounded_rect(
             refresh_rect.x as f32,
             refresh_rect.y as f32,
@@ -712,11 +713,13 @@ impl StoreRenderer {
                 monospace: false,
                 size: sub_sz,
                 bold: false,
-                color: text_pri,
+                color: if can_refresh { text_pri } else { text_mut },
                 align: TextAlign::Center,
             },
         );
-        self.hit_zones.push((refresh_rect, StoreHit::Refresh));
+        if can_refresh {
+            self.hit_zones.push((refresh_rect, StoreHit::Refresh));
+        }
 
         // -----------------------------------------------------------------
         // 3. Main Content Area

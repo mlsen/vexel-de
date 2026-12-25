@@ -43,9 +43,8 @@ use wayland_client::{
 };
 
 use crate::backend::{
-    apply_install_state, curated_catalog, detect_system_binaries, infer_category, Category,
-    InstallTarget, InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker, WorkerCmd,
-    WorkerEvent,
+    apply_install_state, curated_catalog, infer_category, Category, InstallTarget,
+    InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker, WorkerCmd, WorkerEvent,
 };
 use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
@@ -462,13 +461,10 @@ impl StoreApp {
                 self.trigger_search(true);
             }
             StoreHit::Refresh => {
-                self.clear_status();
-                self.sys_bins = detect_system_binaries();
-                self.enqueue(WorkerCmd::RefreshInstalled);
-                if self.tab == StoreTab::System {
-                    self.enqueue(WorkerCmd::RefreshSystemInfo);
+                if self.busy_label.is_none() {
+                    self.clear_status();
+                    self.enqueue(WorkerCmd::RefreshInstalled);
                 }
-                self.set_status(vexel_i18n::t("store.status.refreshed"), false);
             }
             StoreHit::SelectRow(idx) => {
                 if idx < self.visible_packages.len() {
@@ -608,10 +604,10 @@ impl StoreApp {
         let events = self.worker.drain_events();
         for ev in events {
             match ev {
-                WorkerEvent::InstalledLoaded(list) => {
+                WorkerEvent::InstalledLoaded(list, bins) => {
                     self.installed_profile = list;
                     self.sys_info.profile_pkg_count = self.installed_profile.len();
-                    self.sys_bins = detect_system_binaries();
+                    self.sys_bins = bins;
                     self.hovered = None;
                     self.rebuild_visible_packages();
                 }
@@ -692,6 +688,10 @@ impl StoreApp {
 
         if self.modifiers.ctrl && (sym == Keysym::q || sym == Keysym::Q) {
             self.exit = true;
+            return;
+        }
+        if self.modifiers.ctrl && matches!(sym, Keysym::r | Keysym::R) {
+            self.handle_hit(StoreHit::Refresh);
             return;
         }
         if self.modifiers.ctrl && (sym == Keysym::f || sym == Keysym::F) {
@@ -821,9 +821,6 @@ impl StoreApp {
                     self.clamp_scroll();
                     self.dirty = true;
                 }
-            }
-            Keysym::r if self.modifiers.ctrl => {
-                self.handle_hit(StoreHit::Refresh);
             }
             Keysym::c if self.modifiers.ctrl => {
                 self.handle_hit(StoreHit::CopySnippet);
@@ -1604,7 +1601,6 @@ fn main() {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
     let curated = curated_catalog();
-    let sys_bins = detect_system_binaries();
 
     let mut app = StoreApp {
         registry_state: RegistryState::new(&globals),
@@ -1632,7 +1628,7 @@ fn main() {
 
         curated,
         installed_profile: Vec::new(),
-        sys_bins,
+        sys_bins: HashSet::new(),
         sys_info: NixSystemInfo {
             install_target: InstallTarget::current(),
             ..Default::default()

@@ -1807,6 +1807,7 @@ confirm_msg = "{device}: {from} → {to}. Don't unplug the device meanwhile; kee
 confirm_msg_reboot = "{device}: {from} → {to}. Applied on the next reboot; keep the laptop on AC power and don't switch it off then."
 
 [store.status]
+refreshing = "Refreshing package list…"
 installing_managed = "Installing {pkg} system-wide…"
 install_managed_ok = "Installed {pkg} system-wide"
 searching = "Searching nixpkgs for \"{query}\"..."
@@ -1839,6 +1840,7 @@ action_err = "Nix error: {error}"
 background = "Continues without the window. You will be notified when it is done."
 
 [store.err]
+profile_read = "Could not read the Nix profile. Try refreshing the package list again."
 install_target_changed = "The installation target changed. Refresh the package list and choose again."
 worker = "The Store cannot process requests right now. Please restart it."
 profile_changed = "The selected entry has changed. Refresh the package list and select it again."
