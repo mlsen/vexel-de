@@ -499,21 +499,39 @@ impl ClipStore {
             b.pinned
                 .cmp(&a.pinned)
                 .then_with(|| b.created_unix.cmp(&a.created_unix))
-                .then_with(|| b.id.cmp(&a.id))
         });
     }
 
+    // Stable sort preserves copy order within the same second. Keep the entry id
+    // stable so a popup which is already open can still address the same item.
+    fn touch_entry(&mut self, index: usize, pin: bool) {
+        let mut entry = self.entries.remove(index);
+        entry.pinned |= pin;
+        entry.created_unix = unix_now();
+        self.entries.insert(0, entry);
+        self.sort_entries();
+    }
+
     pub fn push_text(&mut self, text: String) -> bool {
+        self.insert_text(text, false)
+    }
+
+    pub fn restore_text(&mut self, entry: &ClipEntry) {
+        if let ClipContent::Text { text } = &entry.content {
+            self.insert_text(text.clone(), entry.pinned);
+        }
+    }
+
+    fn insert_text(&mut self, text: String, pinned: bool) -> bool {
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
             return false;
         }
         let h = hash_bytes(text.as_bytes());
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
+        if let Some(index) = self.entries.iter().position(|e| {
             e.hash == h
                 && matches!(&e.content, ClipContent::Text { text: existing_text } if existing_text == &text)
         }) {
-            existing.created_unix = unix_now();
-            self.sort_entries();
+            self.touch_entry(index, pinned);
             return true;
         }
         let id = self.next_id.max(1);
@@ -524,7 +542,7 @@ impl ClipStore {
                 id,
                 hash: h,
                 created_unix: unix_now(),
-                pinned: false,
+                pinned,
                 content: ClipContent::Text { text },
             },
         );
@@ -537,12 +555,11 @@ impl ClipStore {
             return false;
         }
         let h = hash_bytes(png_bytes);
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
+        if let Some(index) = self.entries.iter().position(|e| {
             e.hash == h
                 && matches!(&e.content, ClipContent::Image { bytes_len, .. } if *bytes_len == png_bytes.len())
         }) {
-            existing.created_unix = unix_now();
-            self.sort_entries();
+            self.touch_entry(index, false);
             return true;
         }
         // A history filled entirely with pins would discard the entry immediately.
@@ -596,8 +613,9 @@ impl ClipStore {
         self.entries.retain(|entry| entry.id != id);
     }
 
-    pub fn clear_unpinned(&mut self) {
-        self.entries.retain(|entry| entry.pinned);
+    pub fn clear_unpinned(&mut self, confirmed: &std::collections::HashSet<u64>) {
+        self.entries
+            .retain(|entry| entry.pinned || !confirmed.contains(&entry.id));
     }
 
     fn trim_and_sort(&mut self) {
@@ -873,23 +891,38 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_pins_and_clears_unpinned() {
-        let mut store = ClipStore {
-            next_id: 1,
-            entries: Vec::new(),
-        };
-        assert!(store.push_text("hello world".into()));
-        assert!(store.push_text("second item".into()));
-        assert!(store.push_text("hello world".into()));
+    fn deduplicates_pins_and_clears_only_the_confirmed_entries() {
+        let mut store = ClipStore::default();
+        assert!(store.push_text("first".into()));
+        let first = store.entries[0].id;
+        assert!(store.push_text("second".into()));
+        // The second item was inserted more recently, but both have the same timestamp.
+        store.entries[0].created_unix = unix_now();
+        assert!(store.push_text("first".into()));
         assert_eq!(store.entries.len(), 2);
-
-        let id = store.entries[1].id;
-        store.entries[1].pinned = true;
-        store.sort_entries();
+        assert_eq!(store.entries[0].id, first);
+        let confirmed = store.entries.iter().map(|e| e.id).collect();
+        store.toggle_pin(first);
+        // A separate ingest arrived after the popup asked for confirmation.
+        store.push_text("new third entry".into());
+        store.clear_unpinned(&confirmed);
+        assert_eq!(store.entries.len(), 2);
         assert!(store.entries[0].pinned);
-        assert_eq!(store.entries[0].id, id);
+        assert_eq!(store.entries[0].id, first);
+        assert_eq!(store.matching_indices("new third"), [1]);
+    }
 
-        store.entries.retain(|e| e.pinned);
+    #[test]
+    fn undo_restores_the_pin_even_if_the_text_has_been_copied_again() {
+        let mut store = ClipStore::default();
+        store.push_text("keep".into());
+        store.toggle_pin(store.entries[0].id);
+        let deleted = store.entries[0].clone();
+        store.delete(deleted.id);
+        store.push_text("keep".into());
+        store.restore_text(&deleted);
         assert_eq!(store.entries.len(), 1);
+        assert!(store.entries[0].pinned);
+        assert_eq!(store.entries[0].content, deleted.content);
     }
 }

@@ -183,6 +183,7 @@ impl ClipApp {
             Ok(store) => {
                 self.store = store;
                 self.previews.clear();
+                self.confirm_clear_at = None;
                 self.refresh_matches();
                 self.error_banner = None;
                 true
@@ -244,37 +245,37 @@ impl ClipApp {
 
     fn undo_last_delete(&mut self) {
         if let Some(entry) = self.last_deleted.take() {
-            if let ClipContent::Text { text } = &entry.content {
-                if !self.mutate_store(|store| {
-                    store.push_text(text.clone());
-                }) {
-                    self.last_deleted = Some(entry);
-                }
-                self.dirty = true;
+            if !self.mutate_store(|store| store.restore_text(&entry)) {
+                self.last_deleted = Some(entry);
             }
         }
     }
 
     fn clear_unpinned_confirmed(&mut self) {
-        let unpinned = self.store.entries.iter().filter(|e| !e.pinned).count();
-        if unpinned == 0 {
+        let confirmed: std::collections::HashSet<_> = self
+            .store
+            .entries
+            .iter()
+            .filter(|entry| !entry.pinned)
+            .map(|entry| entry.id)
+            .collect();
+        if confirmed.is_empty() {
             self.confirm_clear_at = None;
             return;
         }
-        if let Some(at) = self.confirm_clear_at {
-            if at.elapsed() <= Duration::from_secs(4) {
-                self.confirm_clear_at = None;
-                if !self.mutate_store(ClipStore::clear_unpinned) {
-                    return;
-                }
+        if self
+            .confirm_clear_at
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(4))
+        {
+            self.confirm_clear_at = None;
+            if self.mutate_store(|store| store.clear_unpinned(&confirmed)) {
                 self.last_deleted = None;
                 self.selected = 0;
                 self.scroll = 0;
-                self.dirty = true;
-                return;
             }
+        } else {
+            self.confirm_clear_at = Some(Instant::now());
         }
-        self.confirm_clear_at = Some(Instant::now());
         self.dirty = true;
     }
 
