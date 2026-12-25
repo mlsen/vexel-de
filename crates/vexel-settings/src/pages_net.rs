@@ -346,7 +346,11 @@ impl SettingsRenderer {
             for dev in &snap.devices {
                 let connected = dev.state.starts_with("connected");
                 let rh = 52.0 * s;
-                let title_str = if dev.connection.is_empty() {
+                // The tunnel of a VPN, which is disconnected in its own row below.
+                let tunnel = dev.kind == "tun" && dev.connection == dev.device;
+                let title_str = if tunnel {
+                    format!("VPN  ·  {}", dev.device)
+                } else if dev.connection.is_empty() {
                     format!("{} ({})", dev.device, dev.kind)
                 } else {
                     format!("{}  ·  {} ({})", dev.connection, dev.device, dev.kind)
@@ -370,7 +374,7 @@ impl SettingsRenderer {
                     meta_parts.join("  ·  ")
                 };
 
-                let right_reserve = if connected {
+                let right_reserve = if connected && !tunnel {
                     let hit = SettingsHit::NetDisconnectDevice(dev.device.clone());
                     self.draw_action_btn(
                         canvas,
