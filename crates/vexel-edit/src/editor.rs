@@ -176,6 +176,10 @@ const WINDOWS_1252_HIGH: [char; 32] = [
 impl Encoding {
     /// The text of a file; `None` if the bytes are no text.
     fn decode(bytes: Vec<u8>) -> Option<(String, Self)> {
+        // UTF-16 without a BOM can be valid UTF-8 bytes with a NUL after each letter.
+        if bytes.contains(&0) {
+            return None;
+        }
         match String::from_utf8(bytes) {
             Ok(text) => Some((text, Self::Utf8)),
             Err(e) => {
@@ -231,6 +235,26 @@ fn open_error(path: &Path, reason: &str) -> String {
     )
 }
 
+/// Opening a FIFO must not make the editor wait for a writer before we can check
+/// the file type. Also cap the read itself: files can grow or report a size of zero.
+fn open_source(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
+fn read_limited(file: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
 /// Reads `path`; `None` if there is no such file (yet).
 fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
     const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -239,20 +263,26 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
             open_error(path, &vexel_i18n::t("edit.err_no_permission"))
         }
         std::io::ErrorKind::IsADirectory => open_error(path, &vexel_i18n::t("edit.err_is_folder")),
+        std::io::ErrorKind::FileTooLarge => open_error(path, &vexel_i18n::t("edit.err_too_big")),
         _ => open_error(path, &e.to_string()),
     };
-    let mut file = match fs::File::open(path) {
+    let file = match open_source(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(read_err(e)),
     };
     // Taken before reading: whoever writes while we read is noticed afterwards.
     let meta = file.metadata().map_err(read_err)?;
+    if meta.is_dir() {
+        return Err(open_error(path, &vexel_i18n::t("edit.err_is_folder")));
+    }
+    if !meta.is_file() {
+        return Err(open_error(path, &vexel_i18n::t("edit.err_binary")));
+    }
     if meta.len() > MAX_EDIT_FILE_BYTES {
         return Err(open_error(path, &vexel_i18n::t("edit.err_too_big")));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(read_err)?;
+    let bytes = read_limited(file, MAX_EDIT_FILE_BYTES).map_err(read_err)?;
     let Some((raw, encoding)) = Encoding::decode(bytes) else {
         return Err(open_error(path, &vexel_i18n::t("edit.err_binary")));
     };
@@ -1900,15 +1930,13 @@ fn read_for_search(path: &Path, max_bytes: u64) -> std::io::Result<Option<String
     }
     if meta.len() > max_bytes {
         let mut head = Vec::new();
-        fs::File::open(path)?
-            .take(8 * 1024)
-            .read_to_end(&mut head)?;
+        open_source(path)?.take(8 * 1024).read_to_end(&mut head)?;
         if head.contains(&0) {
             return Ok(None);
         }
         return Err(std::io::ErrorKind::FileTooLarge.into());
     }
-    Ok(Encoding::decode(fs::read(path)?).map(|(text, _)| text))
+    Ok(Encoding::decode(read_limited(open_source(path)?, max_bytes)?).map(|(text, _)| text))
 }
 
 pub fn read_wayland_clipboard() -> Option<String> {
@@ -1926,12 +1954,18 @@ fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
     let write_err =
         |e: std::io::Error| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]);
     let target = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(write_err)?,
         _ => path.to_path_buf(),
     };
     let old = fs::metadata(&target).ok();
+    if let Some(meta) = &old {
+        if meta.is_dir() {
+            return Err(vexel_i18n::t("edit.err_is_folder"));
+        }
+        if !meta.is_file() {
+            return Err(vexel_i18n::t("edit.err_binary"));
+        }
+    }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -2343,6 +2377,30 @@ mod tests {
     }
 
     #[test]
+    fn special_files_never_stall_the_editor_or_get_replaced() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let dir = save_dir("pipe");
+        let fifo = dir.join("pipe");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(read_file(&fifo).is_err());
+        assert!(read_for_search(&fifo, 1024).unwrap().is_none());
+        assert!(write_file(&fifo, b"hello").is_err());
+        assert!(fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        assert!(write_file(&link, b"hello").is_err());
+        assert!(link.is_symlink());
+        assert_eq!(read_limited(&b"abc"[..], 3).unwrap(), b"abc");
+        assert_eq!(
+            read_limited(std::io::repeat(0), 3).unwrap_err().kind(),
+            std::io::ErrorKind::FileTooLarge
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn what_cannot_be_opened_says_so() {
         use std::os::unix::fs::PermissionsExt;
         let dir = save_dir("unreadable");
@@ -2350,10 +2408,12 @@ mod tests {
         fs::write(&picture, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
         let utf16 = dir.join("utf16.txt");
         fs::write(&utf16, b"\xff\xfeH\0i\0").unwrap();
+        let no_bom = dir.join("utf16-no-bom.txt");
+        fs::write(&no_bom, b"H\0i\0").unwrap();
         let secret = dir.join("secret.txt");
         fs::write(&secret, "x").unwrap();
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-        for path in [&picture, &utf16, &secret, &dir] {
+        for path in [&picture, &utf16, &no_bom, &secret, &dir] {
             // Root may read everything.
             if path == &secret && unsafe { libc::geteuid() } == 0 {
                 continue;
