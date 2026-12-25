@@ -5,7 +5,7 @@
 //! nothing is copied from one drive to another just to be thrown away.
 //! <https://specifications.freedesktop.org/trash-spec/latest/>
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vexel_i18n::format_bytes;
-use vexel_protocol::sys::transfer::{sync_drive, tree_stamp};
+use vexel_protocol::sys::transfer::{rename_exclusive, sync_drive, tree_stamp};
 use vexel_protocol::sys::trash::{check_layout, try_lock, Access};
 
 use crate::scanner::{dir_size, is_protected_path, statvfs_space};
@@ -561,22 +561,9 @@ fn move_noreplace(src: &Path, dst: &Path) -> Result<(), PutError> {
 }
 
 fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
-    let c_src = CString::new(src.as_os_str().as_bytes())?;
-    let c_dst = CString::new(dst.as_os_str().as_bytes())?;
-    // SAFETY: both are valid C strings for the duration of the call.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            c_src.as_ptr(),
-            libc::AT_FDCWD,
-            c_dst.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
+    let Err(err) = rename_exclusive(src, dst) else {
         return Ok(());
-    }
-    let err = io::Error::last_os_error();
+    };
     match err.raw_os_error() {
         // Not every file system knows the flag.
         Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {

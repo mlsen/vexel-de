@@ -490,14 +490,7 @@ fn unique_sibling(dest_dir: &Path, name: &str, keep_ext: bool) -> PathBuf {
         Err(_) => return candidate,
         Ok(_) => false,
     };
-    let max = CString::new(dest_dir.as_os_str().as_encoded_bytes())
-        .ok()
-        .and_then(|path| {
-            // SAFETY: path is a NUL-terminated directory name.
-            usize::try_from(unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) }).ok()
-        })
-        .filter(|&max| max > 0)
-        .unwrap_or(255);
+    let max = vexel_protocol::sys::transfer::name_max(dest_dir);
     let (stem, ext) = if keep_ext {
         split_for_suffix(name)
     } else {
@@ -560,23 +553,10 @@ pub fn copy_special_node(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Res
 /// `RENAME_NOREPLACE`; filesystems without it get an exists check first).
 /// A case-only rename on a case-insensitive filesystem (same file) is allowed.
 pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    let c_src = CString::new(src.as_os_str().as_bytes())?;
-    let c_dst = CString::new(dst.as_os_str().as_bytes())?;
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            c_src.as_ptr(),
-            libc::AT_FDCWD,
-            c_dst.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
+    let Err(err) = vexel_protocol::sys::transfer::rename_exclusive(src, dst) else {
         return Ok(());
-    }
-    let err = io::Error::last_os_error();
+    };
     let same_file = || match (fs::symlink_metadata(src), fs::symlink_metadata(dst)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,

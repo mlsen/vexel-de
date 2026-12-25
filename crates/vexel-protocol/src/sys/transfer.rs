@@ -1,9 +1,44 @@
-//! Checks used by Files and Disk before removing the source of a cross-drive move.
+//! Shared primitives for copying, publishing and moving files.
 
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+
+/// Maximum length in bytes for a single entry in this directory.
+pub fn name_max(dir: &Path) -> usize {
+    CString::new(dir.as_os_str().as_encoded_bytes())
+        .ok()
+        .and_then(|path| {
+            // SAFETY: path is a NUL-terminated directory name.
+            usize::try_from(unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) }).ok()
+        })
+        .filter(|&max| max > 0)
+        .unwrap_or(255)
+}
+
+/// Atomically make src available under dst only when that name is still free.
+/// Callers decide how to handle file systems without this flag.
+pub fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = CString::new(src.as_os_str().as_encoded_bytes())?;
+    let c_dst = CString::new(dst.as_os_str().as_encoded_bytes())?;
+    // SAFETY: both are valid C strings for the duration of the call.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// Changes when the file is written to, or an entry of the folder comes or goes.
 pub fn stamp(meta: &fs::Metadata) -> u64 {
