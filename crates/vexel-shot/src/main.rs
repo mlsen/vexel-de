@@ -335,6 +335,7 @@ impl ShotApp {
             self.app_cfg.save_dir.as_deref(),
             copy,
             save || open_viewer,
+            send_desktop_notification_and_wait,
         );
         if open_viewer {
             if let Some(p) = saved_path {
@@ -1672,13 +1673,17 @@ fn frame_strips(sel_box: Rect, sel: Option<Rect>) -> Vec<Rect> {
 }
 
 /// `--full`: saves the whole picture without showing the overlay, and says how it went.
-fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
+fn save_full_screenshot(
+    frame: &CapturedFrame,
+    app_cfg: &ShotAppConfig,
+    notify: impl FnOnce(&str, &str, &str),
+) -> bool {
     let png = match encode_cropped_png(frame, 0, 0, frame.width, frame.height, &[]) {
         Ok(png) => png,
         Err(err) => {
             error!("{err}");
-            send_desktop_notification_and_wait("VEXEL Shot", &err, "");
-            return;
+            notify("VEXEL Shot", &err, "");
+            return false;
         }
     };
     export_png(
@@ -1688,7 +1693,9 @@ fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
         app_cfg.save_dir.as_deref(),
         app_cfg.copy_after_save,
         true,
-    );
+        notify,
+    )
+    .is_some()
 }
 
 /// One notification reports both results. A failed clipboard-only request
@@ -1700,8 +1707,21 @@ fn export_png(
     dir: Option<&str>,
     copy: bool,
     save: bool,
+    notify: impl FnOnce(&str, &str, &str),
 ) -> Option<std::path::PathBuf> {
+    // Publish an explicitly requested file before waiting on a clipboard owner.
+    let save_file = || {
+        let path = default_screenshot_path_in(dir);
+        save_png_file(&path, png).map_err(|err| {
+            error!(error = %err, path = %path.display(), "failed to save screenshot");
+            format!("{}: {err}", path.display())
+        })
+    };
+    let mut file = save.then(save_file);
     let copied = copy.then(|| copy_png_to_clipboard(png));
+    if file.is_none() && copied == Some(false) {
+        file = Some(save_file());
+    }
     let mut messages = Vec::new();
     if let Some(ok) = copied {
         messages.push(vexel_i18n::t(if ok {
@@ -1711,9 +1731,8 @@ fn export_png(
         }));
     }
     let mut saved = None;
-    if save || copied == Some(false) {
-        let path = default_screenshot_path_in(dir);
-        match save_png_file(&path, png) {
+    if let Some(result) = file {
+        match result {
             Ok(actual) => {
                 info!(path = %actual.display(), width = w, height = h, "saved screenshot PNG");
                 messages.push(vexel_i18n::tf(
@@ -1722,10 +1741,7 @@ fn export_png(
                 ));
                 saved = Some(actual);
             }
-            Err(err) => {
-                error!(error = %err, path = %path.display(), "failed to save screenshot");
-                messages.insert(0, format!("{}: {err}", path.display()));
-            }
+            Err(message) => messages.insert(0, message),
         }
     }
     if let Some(summary) = messages.first() {
@@ -1733,7 +1749,7 @@ fn export_png(
             .get(1)
             .cloned()
             .unwrap_or_else(|| format!("{w} × {h} px"));
-        send_desktop_notification_and_wait("VEXEL Shot", summary, &body);
+        notify("VEXEL Shot", summary, &body);
     }
     saved
 }
@@ -1815,7 +1831,9 @@ fn main() {
 
     let app_cfg = ShotAppConfig::load();
     if full_only {
-        save_full_screenshot(&frame, &app_cfg);
+        if !save_full_screenshot(&frame, &app_cfg, send_desktop_notification_and_wait) {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1971,6 +1989,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_capture_succeeds_only_when_it_writes_a_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shots");
+        let cfg = ShotAppConfig {
+            save_dir: Some(target.to_string_lossy().into_owned()),
+            copy_after_save: false,
+            ..Default::default()
+        };
+        let mut frame = CapturedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+            output: None,
+            window: None,
+        };
+        let mut notices = Vec::new();
+        let mut notify = |_: &str, summary: &str, _: &str| notices.push(summary.to_owned());
+        std::fs::write(&target, b"existing").unwrap();
+        assert!(!save_full_screenshot(&frame, &cfg, &mut notify));
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        std::fs::remove_file(&target).unwrap();
+        assert!(save_full_screenshot(&frame, &cfg, &mut notify));
+        frame.rgba.clear();
+        assert!(!save_full_screenshot(&frame, &cfg, &mut notify));
+        let files = std::fs::read_dir(&target)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let png = files[0].path();
+        assert!(std::fs::read(&png).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(notices.len(), 3);
+        assert!(notices[0].contains(target.to_str().unwrap()));
+        assert!(notices[1].contains(png.to_str().unwrap()));
+        assert_eq!(notices[2], vexel_i18n::t("shot.err_incomplete_buffer"));
+    }
 
     /// (preferred width, label width) of the German toolbar at scale 1.
     const GERMAN: [(f32, f32); 16] = [
