@@ -809,13 +809,13 @@ fn recording_path(base: &Path, ts: u64) -> std::io::Result<PathBuf> {
 
 /// Parses `"<pid>\n<output path>\n"`.
 pub fn parse_recording_pidfile(raw: &str) -> Option<(u32, String)> {
-    let mut lines = raw.lines();
-    let pid: u32 = lines.next()?.trim().parse().ok()?;
-    if pid <= 1 {
+    let (pid, path) = raw.split_once('\n')?;
+    let pid: u32 = pid.trim().parse().ok()?;
+    let path = path.strip_suffix('\n').unwrap_or(path);
+    if !(2..=i32::MAX as u32).contains(&pid) || path.is_empty() {
         return None;
     }
-    let path = lines.next().unwrap_or_default().trim().to_string();
-    Some((pid, path))
+    Some((pid, path.to_owned()))
 }
 
 /// True if the kernel task name `comm` belongs to one of our recorders. A Nix
@@ -828,36 +828,104 @@ fn comm_is_recorder(comm: &str) -> bool {
     })
 }
 
-/// True if `pid` is alive and is one of our recorder binaries (guards against PID reuse).
-fn pid_is_recorder(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|comm| comm_is_recorder(&comm))
-        .unwrap_or(false)
+/// Serialize starts and stops across shortcut invocations. The lock file stays in
+/// the private runtime directory so that all contenders lock the same inode.
+fn lock_recording(pid_path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(pid_path.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(vexel_i18n::t("shot.rec_busy")),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+    }
 }
 
-/// Returns the running recording, removing a stale pidfile if the recorder is gone.
-pub fn is_recording_active() -> Option<(u32, String)> {
-    let pid_path = recording_pid_path()?;
-    let raw = fs::read_to_string(&pid_path).ok()?;
-    match parse_recording_pidfile(&raw) {
-        Some((pid, path)) if pid_is_recorder(pid) => Some((pid, path)),
-        _ => {
-            let _ = fs::remove_file(&pid_path);
-            None
+/// Check the output path as well as the process name. A reused PID could refer
+/// to an independently started recording with the same executable.
+fn pid_is_recorder(pid: u32, path: &str) -> std::io::Result<bool> {
+    let check = || -> std::io::Result<bool> {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))?;
+        if !comm_is_recorder(&comm) {
+            return Ok(false);
+        }
+        let cmd = fs::read(format!("/proc/{pid}/cmdline"))?;
+        let mut args = cmd.split(|&byte| byte == 0);
+        Ok(args.any(|arg| arg == b"-f") && args.next() == Some(path.as_bytes()))
+    };
+    match check() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
+}
+
+/// Read and retire stale markers only while holding the recording lock.
+fn active_recording(pid_path: &Path) -> std::io::Result<Option<(u32, String)>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(pid_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut raw = String::new();
+    file.take(8192).read_to_string(&mut raw)?;
+    if let Some((pid, path)) = parse_recording_pidfile(&raw) {
+        if pid_is_recorder(pid, &path)? {
+            return Ok(Some((pid, path)));
         }
     }
+    fs::remove_file(pid_path)?;
+    Ok(None)
 }
 
-pub fn stop_active_recording() -> Option<String> {
-    let (pid, path) = is_recording_active()?;
-    if let Some(pid_path) = recording_pid_path() {
-        let _ = fs::remove_file(pid_path);
+fn signal_and_clear(
+    pid_path: &Path,
+    signal: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // A failed signal must leave the marker available for another attempt.
+    signal()?;
+    fs::remove_file(pid_path)
+}
+
+pub fn stop_active_recording() -> Result<Option<String>, String> {
+    let Some(pid_path) = recording_pid_path() else {
+        return Ok(None);
+    };
+    if !pid_path.try_exists().map_err(|e| e.to_string())?
+        && !pid_path
+            .with_extension("lock")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
     }
-    // SIGINT lets the recorder finalize the MP4 container.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGINT);
-    }
-    Some(path)
+    let _lock = lock_recording(&pid_path)?;
+    let Some((pid, path)) = active_recording(&pid_path).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    signal_and_clear(&pid_path, || {
+        // SIGINT asks the recorder to finalize its MP4 container asynchronously.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(Some(path))
 }
 
 fn command_in_path(bin: &str) -> bool {
@@ -872,15 +940,11 @@ fn command_in_path(bin: &str) -> bool {
 }
 
 fn write_pidfile(pid_path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let _ = fs::remove_file(pid_path);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(pid_path)?;
-    f.write_all(contents.as_bytes())
+    let dir = pid_path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(contents.as_bytes())?;
+    file.persist_noclobber(pid_path)?;
+    Ok(())
 }
 
 /// How long a recorder has to survive to count as running. It opens the output, the encoder
@@ -924,6 +988,13 @@ pub fn start_region_recording(
     save_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
     let pid_path = recording_pid_path().ok_or_else(|| vexel_i18n::t("shot.rec_no_runtime_dir"))?;
+    let _lock = lock_recording(&pid_path)?;
+    if active_recording(&pid_path)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err(vexel_i18n::t("shot.rec_busy"));
+    }
     let (_, _, _, _, geom) = format_even_region_geometry(x, y, w, h);
     let out_path = default_recording_path(save_dir)
         .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]))?;
@@ -1218,6 +1289,28 @@ mod tests {
     }
 
     #[test]
+    fn recording_handover_is_exclusive_and_a_failed_stop_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("recording.pid");
+        let first = lock_recording(&marker).unwrap();
+        assert!(lock_recording(&marker).is_err());
+        assert_eq!(active_recording(&marker).unwrap(), None);
+        write_pidfile(&marker, "42\nvideo.mp4\n").unwrap();
+        assert!(write_pidfile(&marker, "43\nother.mp4\n").is_err());
+        assert!(
+            signal_and_clear(&marker, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err()
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "42\nvideo.mp4\n");
+        drop(first);
+        let _second = lock_recording(&marker).unwrap();
+        signal_and_clear(&marker, || Ok(())).unwrap();
+        assert!(!marker.exists());
+        write_pidfile(&marker, "1\nold.mp4\n").unwrap();
+        assert_eq!(active_recording(&marker).unwrap(), None);
+        assert!(!marker.exists());
+    }
+
+    #[test]
     fn pidfile_parsing_rejects_garbage_and_init() {
         assert_eq!(
             parse_recording_pidfile("4242\n/home/u/Videos/a.mp4\n"),
@@ -1226,7 +1319,9 @@ mod tests {
         assert_eq!(parse_recording_pidfile("1\nx\n"), None);
         assert_eq!(parse_recording_pidfile("abc\n"), None);
         // Our own test process is not a recorder, so it must never be signalled.
-        assert!(!pid_is_recorder(std::process::id()));
+        assert!(!pid_is_recorder(std::process::id(), "video.mp4").unwrap());
+        assert_eq!(parse_recording_pidfile("4294967295\nx\n"), None);
+        assert_eq!(parse_recording_pidfile("42\n"), None);
         assert!(comm_is_recorder("wf-recorder\n"));
         assert!(comm_is_recorder("wl-screenrec"));
         // Nix wrapper names as the kernel reports them (15 bytes).

@@ -40,9 +40,9 @@ use wayland_client::{
 
 use crate::capture::{
     annotation_bounds, copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in,
-    encode_cropped_png, is_recording_active, open_in_viewer, query_wm_theme, render_annotations,
-    request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
-    stop_active_recording, Annotation, CapturedFrame, ToolKind,
+    encode_cropped_png, open_in_viewer, query_wm_theme, render_annotations, request_wm_capture,
+    run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording, stop_active_recording,
+    Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -1759,8 +1759,8 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stop_only = args.iter().any(|a| a == "--stop");
-    if stop_only || is_recording_active().is_some() {
-        if let Some(path) = stop_active_recording() {
+    match stop_active_recording() {
+        Ok(Some(path)) => {
             info!(path = %path, "stopped active screen recording");
             send_desktop_notification_and_wait(
                 "VEXEL Shot",
@@ -1769,8 +1769,16 @@ fn main() {
             );
             return;
         }
-        if stop_only {
-            return;
+        Ok(None) if stop_only => return,
+        Ok(None) => {}
+        Err(error) => {
+            error!(%error, "failed to stop screen recording");
+            send_desktop_notification_and_wait(
+                "VEXEL Shot",
+                &vexel_i18n::t("shot.rec_stop_failed"),
+                &error,
+            );
+            std::process::exit(1);
         }
     }
     let full_only = args.iter().any(|a| a == "--full");
