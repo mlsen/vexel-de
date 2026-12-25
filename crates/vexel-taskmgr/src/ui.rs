@@ -62,6 +62,7 @@ pub struct RenderState<'a> {
     pub confirm_kill: Option<ConfirmSignal<'a>>,
     pub selected_pid: Option<i32>,
     pub services: &'a [UserServiceInfo],
+    pub service_busy: bool,
     pub selected_service: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<TaskMgrHit>,
@@ -1917,7 +1918,8 @@ impl TaskMgrRenderer {
         let btn_h = 26.0 * s;
         let btn_y = y0 + (tb_h - btn_h) * 0.5;
         let mut bx = pad;
-        let has_sel = st.selected_service.is_some_and(|i| i < st.services.len());
+        let has_sel =
+            !st.service_busy && st.selected_service.is_some_and(|i| i < st.services.len());
 
         let buttons: [(TaskMgrHit, String, Color, bool); 4] = [
             (
@@ -1942,7 +1944,7 @@ impl TaskMgrRenderer {
                 TaskMgrHit::SvcRefresh,
                 vexel_i18n::t("taskmgr.svc_refresh"),
                 c_accent,
-                true,
+                !st.service_busy,
             ),
         ];
         for (hit, lbl, col, enabled) in buttons {
@@ -2079,7 +2081,11 @@ impl TaskMgrRenderer {
         self.visible_rows = vis;
 
         if st.services.is_empty() {
-            let empty_svc = vexel_i18n::t("taskmgr.svc_empty");
+            let empty_svc = vexel_i18n::t(if st.service_busy {
+                "taskmgr.svc_loading"
+            } else {
+                "taskmgr.svc_empty"
+            });
             text.draw_text(
                 canvas,
                 &empty_svc,
@@ -2366,7 +2372,7 @@ mod tests {
             .collect();
         let snapshot =
             crate::metrics::MetricsSampler::new().sample(ProcSortCol::Cpu, false, "", false);
-        let state = RenderState {
+        let mut state = RenderState {
             theme: &theme,
             tab: TaskMgrTab::Services,
             snapshot: &snapshot,
@@ -2378,6 +2384,7 @@ mod tests {
             confirm_kill: None,
             selected_pid: None,
             services: &services,
+            service_busy: false,
             selected_service: None,
             // As left behind by a much longer list.
             scroll_row: 400,
@@ -2401,5 +2408,25 @@ mod tests {
             .count();
         assert!(rows > 5);
         assert_eq!(rows, renderer.visible_rows);
+        assert!(renderer
+            .hits
+            .iter()
+            .any(|h| h.hit == TaskMgrHit::SvcRefresh));
+        state.selected_service = Some(0);
+        state.service_busy = true;
+        renderer.render(
+            &mut canvas,
+            &mut TextEngine::new(),
+            1.0,
+            &state,
+            &mut filter,
+        );
+        assert!(!renderer.hits.iter().any(|h| matches!(
+            h.hit,
+            TaskMgrHit::SvcRefresh
+                | TaskMgrHit::SvcStart
+                | TaskMgrHit::SvcStop
+                | TaskMgrHit::SvcRestart
+        )));
     }
 }

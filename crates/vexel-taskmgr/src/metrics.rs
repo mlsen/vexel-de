@@ -59,9 +59,10 @@ pub fn parse_systemctl_units(raw: &str) -> Vec<UserServiceInfo> {
     out
 }
 
-pub fn list_user_services() -> Vec<UserServiceInfo> {
-    let Ok(output) = Command::new("systemctl")
-        .args([
+pub fn list_user_services() -> Result<Vec<UserServiceInfo>, String> {
+    let output = vexel_protocol::sys::run_cmd_timeout(
+        "systemctl",
+        &[
             "--user",
             "list-units",
             "--type=service",
@@ -69,20 +70,34 @@ pub fn list_user_services() -> Vec<UserServiceInfo> {
             "--no-legend",
             "--no-pager",
             "--plain",
-        ])
-        .output()
-    else {
-        return Vec::new();
-    };
+        ],
+        std::time::Duration::from_secs(8),
+    );
+    service_list_result(output)
+}
+
+fn service_list_result(
+    output: Option<std::process::Output>,
+) -> Result<Vec<UserServiceInfo>, String> {
+    let failed = || vexel_i18n::t("taskmgr.err_service_list");
+    let output = output.ok_or_else(failed)?;
     if !output.status.success() {
-        return Vec::new();
+        let error = String::from_utf8_lossy(&output.stderr);
+        let message = error.trim().lines().next().unwrap_or_default();
+        return Err(if message.is_empty() {
+            failed()
+        } else {
+            message.to_string()
+        });
     }
-    parse_systemctl_units(&String::from_utf8_lossy(&output.stdout))
+    Ok(parse_systemctl_units(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
     let out = Command::new("systemctl")
-        .args(["--user", action, unit])
+        .args(["--user", action, "--", unit])
         .output()
         .map_err(|e| vexel_i18n::tf("taskmgr.err_systemctl", &[("error", &e.to_string())]))?;
     if out.status.success() {
@@ -818,6 +833,22 @@ mod tests {
         assert!(snap.mem_total_kib > 0);
         assert!(!snap.processes.is_empty());
         assert!(!snap.per_core_pct.is_empty());
+    }
+
+    #[test]
+    fn a_failed_refresh_is_not_an_empty_service_list() {
+        use std::os::unix::process::ExitStatusExt;
+        let result = |code, stderr: &str| {
+            service_list_result(Some(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            }))
+        };
+        assert!(service_list_result(None).is_err());
+        assert!(result(1, "").is_err());
+        assert_eq!(result(1, "Unavailable\n").unwrap_err(), "Unavailable");
+        assert!(result(0, "").unwrap().is_empty());
     }
 
     #[test]

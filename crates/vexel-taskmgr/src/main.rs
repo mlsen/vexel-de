@@ -76,12 +76,10 @@ fn parse_initial_tab() -> TaskMgrTab {
     TaskMgrTab::Processes
 }
 
-type ServiceJobResult = (
-    String,
-    &'static str,
-    Result<(), String>,
-    Vec<UserServiceInfo>,
-);
+struct ServiceJobResult {
+    action: Option<(String, &'static str, Result<(), String>)>,
+    services: Result<Vec<UserServiceInfo>, String>,
+}
 
 /// Finger travel on a touchpad that scrolls the lists by one row (logical pixels).
 const SCROLL_PX_PER_ROW: f64 = 10.0;
@@ -126,7 +124,7 @@ struct TaskMgrApp {
     selected_start: u64,
     services: Vec<UserServiceInfo>,
     selected_service: Option<usize>,
-    /// A running start/stop/restart: (unit, status label key, result, fresh unit list).
+    /// One systemctl job at a time: list or control followed by a fresh list.
     service_job: Option<std::sync::mpsc::Receiver<ServiceJobResult>>,
     /// Touchpad scroll distance not yet turned into whole rows.
     scroll_accum: f64,
@@ -280,9 +278,10 @@ impl TaskMgrApp {
     fn refresh_now(&mut self) {
         if self.tab == TaskMgrTab::Services {
             self.refresh_services();
+        } else {
+            self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));
         }
         self.resample_now();
-        self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));
     }
 
     /// Selects the listed process `pid` (or nothing), remembering its start time.
@@ -365,7 +364,7 @@ impl TaskMgrApp {
     }
 
     fn refresh_services(&mut self) {
-        self.set_services(list_user_services());
+        self.start_service_job(None);
     }
 
     /// Replaces the list, keeping the selection on the same unit: the list is sorted by
@@ -390,26 +389,43 @@ impl TaskMgrApp {
         let Some(rx) = &self.service_job else {
             return;
         };
-        let (unit, label_key, result, services) = match rx.try_recv() {
+        let done = match rx.try_recv() {
             Ok(done) => done,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.service_job = None;
+                self.set_status(vexel_i18n::t("taskmgr.err_service_list"));
                 return;
             }
         };
         self.service_job = None;
-        self.set_services(services);
-        match result {
-            Ok(()) => {
-                let action_lbl = vexel_i18n::t(label_key);
-                self.set_status(vexel_i18n::tf(
-                    "taskmgr.status_svc_ok",
-                    &[("unit", &unit), ("action", &action_lbl)],
-                ));
+        let action = done.action.map(|(unit, label_key, result)| match result {
+            Ok(()) => vexel_i18n::tf(
+                "taskmgr.status_svc_ok",
+                &[("unit", &unit), ("action", &vexel_i18n::t(label_key))],
+            ),
+            Err(e) => format!("{unit}: {e}"),
+        });
+        let status = match done.services {
+            Ok(services) => {
+                self.set_services(services);
+                if self.tab == TaskMgrTab::Services {
+                    self.clamp_selection_and_scroll();
+                }
+                action.unwrap_or_else(|| {
+                    vexel_i18n::tf(
+                        "taskmgr.status_svc_loaded",
+                        &[("count", &self.services.len().to_string())],
+                    )
+                })
             }
-            Err(e) => self.set_status(format!("{unit}: {e}")),
-        }
+            // Leave the last successful list in place when the bus is unavailable.
+            Err(e) => match action {
+                Some(status) => format!("{status} · {e}"),
+                None => e,
+            },
+        };
+        self.set_status(status);
     }
 
     fn control_selected_service(&mut self, action: &'static str, label_key: &'static str) {
@@ -420,25 +436,38 @@ impl TaskMgrApp {
         let Some(unit) = self.services.get(idx).map(|s| s.unit.clone()) else {
             return;
         };
+        self.start_service_job(Some((unit, action, label_key)));
+    }
+
+    fn start_service_job(&mut self, control: Option<(String, &'static str, &'static str)>) {
         if self.service_job.is_some() {
             return; // one systemctl call at a time
         }
-        // `systemctl stop` waits for the unit to go down, up to its stop timeout (90 s by
-        // default): off the UI thread, or the window is frozen for that long.
+        // Even a list request can hang waiting for the user bus. Keep the entire
+        // operation off the event thread, including initial load and manual refresh.
         let (tx, rx) = std::sync::mpsc::channel();
-        let job_unit = unit.clone();
+        let status = match &control {
+            Some((unit, action, _)) => format!("systemctl --user {action} {unit} …"),
+            None => vexel_i18n::t("taskmgr.svc_loading"),
+        };
         let spawned = std::thread::Builder::new()
             .name("vexel-taskmgr-systemctl".into())
             .spawn(move || {
-                let result = control_user_service(&job_unit, action);
-                let _ = tx.send((job_unit, label_key, result, list_user_services()));
+                let action = control.map(|(unit, action, label_key)| {
+                    let result = control_user_service(&unit, action);
+                    (unit, label_key, result)
+                });
+                let _ = tx.send(ServiceJobResult {
+                    action,
+                    services: list_user_services(),
+                });
             });
         match spawned {
             Ok(_) => {
                 self.service_job = Some(rx);
-                self.set_status(format!("systemctl --user {action} {unit} …"));
+                self.set_status(status);
             }
-            Err(e) => self.set_status(format!("{unit}: {e}")),
+            Err(e) => self.set_status(e.to_string()),
         }
     }
 
@@ -629,13 +658,7 @@ impl TaskMgrApp {
             TaskMgrHit::SvcRestart => {
                 self.control_selected_service("restart", "taskmgr.status_svc_restarted")
             }
-            TaskMgrHit::SvcRefresh => {
-                self.refresh_services();
-                self.set_status(vexel_i18n::tf(
-                    "taskmgr.status_svc_loaded",
-                    &[("count", &self.services.len().to_string())],
-                ));
-            }
+            TaskMgrHit::SvcRefresh => self.refresh_services(),
         }
     }
 
@@ -726,6 +749,7 @@ impl TaskMgrApp {
             confirm_kill,
             selected_pid: self.selected_pid,
             services: &self.services,
+            service_busy: self.service_job.is_some(),
             selected_service: self.selected_service,
             scroll_row: self.scroll_row,
             hovered: self.hovered,
@@ -1344,7 +1368,8 @@ fn main() {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
     let mut sampler = MetricsSampler::new();
-    let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", true);
+    let scan_procs = initial_tab != TaskMgrTab::Services;
+    let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", scan_procs);
     let all_processes = Vec::new();
     let mut filter_input = TextInput::new();
     filter_input.focused = false;
@@ -1383,11 +1408,7 @@ fn main() {
         // a stray `k` or Del would terminate whatever happens to be on top.
         selected_pid: None,
         selected_start: 0,
-        services: if initial_tab == TaskMgrTab::Services {
-            list_user_services()
-        } else {
-            Vec::new()
-        },
+        services: Vec::new(),
         selected_service: None,
         service_job: None,
         scroll_accum: 0.0,
@@ -1400,7 +1421,7 @@ fn main() {
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
         last_commit: Instant::now(),
-        procs_stale: false,
+        procs_stale: !scan_procs,
 
         text_engine: TextEngine::new(),
         renderer: TaskMgrRenderer::new(),
@@ -1413,6 +1434,9 @@ fn main() {
         key_repeater: KeyRepeater::desktop_default(),
     };
 
+    if initial_tab == TaskMgrTab::Services {
+        app.refresh_services();
+    }
     info!("vexel-taskmgr started (tab={:?})", app.tab);
 
     while !app.exit {
