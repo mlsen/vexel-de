@@ -19,8 +19,8 @@ use vexel_protocol::sys::network::{self, ConnectionIp4, NetworkSnapshot};
 use vexel_protocol::sys::power::{self, PowerProfile, PowerSnapshot};
 use vexel_protocol::sys::tools::{self, DefaultAppSlot, DisksSnapshot, PrintersSnapshot};
 use vexel_protocol::{
-    IpcMethod, IpcRequest, IpcResponse, NightLightMethod, OutputInfo, OutputTransform, SystemStats,
-    Theme, VexelConfig, WindowInfo,
+    IpcMethod, IpcRequest, NightLightMethod, OutputInfo, OutputTransform, SystemStats, Theme,
+    VexelConfig, WindowInfo,
 };
 
 const CATPPUCCIN_FRAPPE_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -124,7 +124,7 @@ pub fn load_active_config() -> (VexelConfig, VexelConfig, PathBuf, Option<String
 
 fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
     let sock = default_socket_path();
-    let mut stream = UnixStream::connect(&sock).map_err(|e| {
+    let stream = UnixStream::connect(&sock).map_err(|e| {
         vexel_i18n::tf(
             "settings.status.ipc_unreachable",
             &[
@@ -133,20 +133,9 @@ fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
             ],
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
-
-    let req = IpcRequest::new(1, method);
-    let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    writeln!(stream, "{line}").map_err(|e| e.to_string())?;
-    let _ = stream.flush();
-
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
+    let resp = IpcRequest::new(1, method)
+        .send_on(stream, Duration::from_secs(2))
         .map_err(|e| e.to_string())?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).map_err(|e| e.to_string())?;
     if let Some(err) = resp.error {
         Err(err.message)
     } else {

@@ -1,32 +1,17 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, NightLightInfo,
-    OutputInfo, SnapZone, SystemStats, Theme, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, KeyboardLayoutInfo, NightLightInfo, OutputInfo,
+    SnapZone, SystemStats, Theme, WindowInfo,
 };
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
-    let socket = default_socket_path();
-    let mut stream = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-
-    let req = IpcRequest::new(1, method);
-    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    writeln!(stream, "{payload}").map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-
-    let resp: IpcResponse = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let resp = IpcRequest::new(1, method)
+        .send(Duration::from_millis(250))
+        .map_err(|e| e.to_string())?;
     if let Some(err) = resp.error {
         return Err(err.message);
     }

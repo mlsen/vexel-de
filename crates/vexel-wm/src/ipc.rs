@@ -13,12 +13,11 @@ use smithay::reexports::calloop::{
     Interest, LoopHandle, Mode, PostAction,
 };
 use tracing::{error, info, warn};
-use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::ipc::{default_socket_path, MAX_IPC_REQUEST_BYTES};
 use vexel_protocol::{IpcRequest, IpcResponse};
 
 use crate::state::VexelState;
 
-const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 

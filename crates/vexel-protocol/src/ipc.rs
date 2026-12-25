@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const JSONRPC_VERSION: &str = "2.0";
+/// Largest request line accepted by the compositor, including the newline.
+pub const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Bounds shared by the compositor's selection reader and the history helper.
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 512 * 1024;
@@ -412,6 +414,57 @@ impl IpcRequest {
             call,
         }
     }
+
+    /// Send one JSON-RPC line to the window manager using a dedicated connection.
+    pub fn send(&self, timeout: std::time::Duration) -> std::io::Result<IpcResponse> {
+        self.send_on(
+            std::os::unix::net::UnixStream::connect(default_socket_path())?,
+            timeout,
+        )
+    }
+
+    /// Like [Self::send], for callers which handle connection errors themselves.
+    pub fn send_on(
+        &self,
+        socket: std::os::unix::net::UnixStream,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<IpcResponse> {
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        self.exchange(&socket, &socket)
+    }
+
+    fn exchange(
+        &self,
+        mut writer: impl std::io::Write,
+        reader: impl std::io::Read,
+    ) -> std::io::Result<IpcResponse> {
+        use std::io::{BufRead, BufReader, Error, ErrorKind};
+        let mut payload = serde_json::to_vec(self)?;
+        payload.push(b'\n');
+        if payload.len() > MAX_IPC_REQUEST_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "WM request exceeds 64 KiB",
+            ));
+        }
+        writer.write_all(&payload)?;
+        writer.flush()?;
+
+        let mut line = Vec::new();
+        BufReader::new(reader).read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "incomplete WM response",
+            ));
+        }
+        let response: IpcResponse = serde_json::from_slice(&line)?;
+        if response.jsonrpc != JSONRPC_VERSION || response.id != self.id {
+            return Err(Error::new(ErrorKind::InvalidData, "mismatched WM response"));
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +509,59 @@ impl IpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_matches_the_reply_to_the_request_and_keeps_wm_errors() {
+        let request = IpcRequest::new(7, IpcMethod::DebugDump);
+        let mut sent = Vec::new();
+        let reply = |r: IpcResponse| format!("{}\n", serde_json::to_string(&r).unwrap());
+        let ok = reply(IpcResponse::ok(7, serde_json::json!({"ok":true})));
+        let result = request.exchange(&mut sent, ok.as_bytes()).unwrap();
+        assert_eq!(sent.last(), Some(&b'\n'));
+        let actual: IpcRequest = serde_json::from_slice(&sent).unwrap();
+        assert!(matches!(actual.call, IpcMethod::DebugDump));
+        assert_eq!(actual.id, 7);
+        assert!(result.result.unwrap()["ok"] == true);
+        let error = reply(IpcResponse::err(7, -32000, "capture unavailable"));
+        assert_eq!(
+            request
+                .exchange(Vec::new(), error.as_bytes())
+                .unwrap()
+                .error
+                .unwrap()
+                .code,
+            -32000
+        );
+        for bad in [
+            "",
+            ok.trim_end(),
+            &reply(IpcResponse::ok(8, Value::Null)),
+            &ok.replace("2.0", "1.0"),
+            "invalid\n",
+        ] {
+            assert!(request.exchange(Vec::new(), bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_escaped_payloads_are_never_partly_sent() {
+        let request = IpcRequest::new(
+            1,
+            IpcMethod::SetClipboard {
+                text: Some("\n".repeat(MAX_IPC_REQUEST_BYTES / 2)),
+                png_path: None,
+            },
+        );
+        let mut sent = Vec::new();
+        assert_eq!(
+            request
+                .exchange(&mut sent, std::io::empty())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(sent.is_empty());
+    }
 
     #[test]
     fn roundtrip_ipc_request() {

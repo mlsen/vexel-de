@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{qmp, screenshots, IpcMethod, IpcRequest, IpcResponse, SnapZone};
+use vexel_protocol::{qmp, screenshots, IpcMethod, IpcRequest, SnapZone};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -38,26 +38,15 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn send_wm_ipc_to(socket: &Path, method: IpcMethod) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|e| {
+    let stream = UnixStream::connect(socket).map_err(|e| {
         format!(
             "could not connect to {} ({e}) — is vexel-wm running?",
             socket.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-
-    let req = IpcRequest::new(1, method);
-    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    writeln!(stream, "{payload}").map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-
-    let resp: IpcResponse =
-        serde_json::from_str(&line).map_err(|e| format!("invalid WM IPC response: {e}"))?;
+    let resp = IpcRequest::new(1, method)
+        .send_on(stream, Duration::from_secs(3))
+        .map_err(|e| e.to_string())?;
     if let Some(err) = resp.error {
         return Err(format!(
             "vexel-wm IPC error ({}): {}",
@@ -859,7 +848,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
     use std::os::unix::net::UnixListener;
+    use vexel_protocol::IpcResponse;
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

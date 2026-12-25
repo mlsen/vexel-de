@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -388,25 +388,15 @@ impl From<CliSnapZone> for SnapZone {
 
 fn send_request(method: IpcMethod) -> Result<IpcResponse, String> {
     let socket = default_socket_path();
-    let mut stream = UnixStream::connect(&socket).map_err(|e| {
+    let stream = UnixStream::connect(&socket).map_err(|e| {
         format!(
             "could not connect to {} ({e}) — is vexel-wm running?",
             socket.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-
-    let req = IpcRequest::new(1, method);
-    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    writeln!(stream, "{payload}").map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-
-    serde_json::from_str::<IpcResponse>(&line).map_err(|e| format!("invalid response: {e}"))
+    IpcRequest::new(1, method)
+        .send_on(stream, Duration::from_secs(2))
+        .map_err(|e| e.to_string())
 }
 
 fn send_shell_command(cmd: &str) -> Result<(), String> {
