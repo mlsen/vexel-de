@@ -2217,19 +2217,8 @@ impl VexelConfig {
         path: impl AsRef<Path>,
         base: &Self,
     ) -> Result<(), ConfigError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let content = self.to_kdl_string_over(base);
-        // Atomic write via PID-scoped temp file in same directory
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("vexel.kdl");
-        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        fs::write(&tmp, content)?;
-        fs::rename(&tmp, path)?;
+        crate::sys::files::write_atomic(path.as_ref(), content.as_bytes())?;
         Ok(())
     }
 }

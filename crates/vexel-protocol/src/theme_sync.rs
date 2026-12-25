@@ -512,14 +512,8 @@ end
 ";
 
 fn ensure_write(path: &Path, content: &str, written: &mut Vec<PathBuf>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vexel");
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("failed to rename {}: {e}", path.display()))?;
+    crate::sys::files::write_atomic(path, content.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     written.push(path.to_path_buf());
     Ok(())
 }

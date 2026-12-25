@@ -45,22 +45,11 @@ impl LearnedOutputProfiles {
     /// Write via a temp file in the same directory + rename, so a crash never
     /// leaves a truncated file behind.
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(dir)?;
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = dir.join(format!(
-            ".{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("output-profiles"),
-            std::process::id()
-        ));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path)
+        crate::sys::files::replace_with(path, |file| {
+            file.write_all(&json)?;
+            file.sync_all()
+        })
     }
 
     pub fn lookup(

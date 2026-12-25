@@ -41,10 +41,7 @@ pub fn mark_welcome_done() -> std::io::Result<()> {
             "HOME / XDG_STATE_HOME not set",
         )
     })?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(path, "1\n")
+    crate::sys::files::write_atomic(&path, b"1\n")
 }
 
 /// Returns the KDL config path for a specific VEXEL app (`~/.config/vexel/apps/<app>.kdl`).
@@ -64,16 +61,7 @@ pub fn file_mtime(path: &Path) -> Option<SystemTime> {
 
 /// Atomically writes a KDL file by writing a sibling temp file and renaming it into place.
 fn atomic_write(path: &Path, content: &str) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("app.kdl");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
+    crate::sys::files::write_atomic(path, content.as_bytes())?;
     Ok(())
 }
 
