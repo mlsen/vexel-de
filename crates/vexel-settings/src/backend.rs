@@ -1,14 +1,16 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::ipc::{
+    default_settings_socket_path, default_socket_path, peer_uid_matches, MAX_IPC_REQUEST_BYTES,
+};
 
 use crate::bt_agent::{self, AgentEvent, PairControl};
 use crate::bt_pair::{PairAnswer, PairPrompt};
@@ -253,41 +255,37 @@ pub fn ipc_focus_settings_window() {
     }
 }
 
-pub fn settings_socket_path() -> PathBuf {
-    let dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(dir).join("vexel-settings.sock")
+/// Forward exactly one command. A closed socket, timeout or unrelated
+/// response does not mean the requested page was opened.
+fn forward_request(page: Option<&str>, mut writer: impl Write, mut reader: impl Read) -> bool {
+    let command = match page.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if p.contains(['\n', '\r', '\0']) || p.len() + 6 > MAX_IPC_REQUEST_BYTES => {
+            return false;
+        }
+        Some(p) => format!("page {p}\n"),
+        None => "focus\n".to_string(),
+    };
+    let mut ack = [0; 3];
+    writer.write_all(command.as_bytes()).is_ok()
+        && writer.flush().is_ok()
+        && reader.read_exact(&mut ack).is_ok()
+        && ack == *b"ok\n"
 }
 
-/// If another `vexel-settings` instance is already running, ask it to switch page
-/// (if requested) and focus its window instead of opening a duplicate window.
 pub fn try_forward_to_running_instance(page_arg: Option<&str>) -> bool {
-    let sock = settings_socket_path();
-    let Ok(mut stream) = UnixStream::connect(&sock) else {
+    let Ok(stream) = UnixStream::connect(default_settings_socket_path()) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let msg = match page_arg {
-        Some(p) if !p.trim().is_empty() => format!("page {}\n", p.trim()),
-        _ => "focus\n".to_string(),
-    };
-    if stream.write_all(msg.as_bytes()).is_err() {
+    let timeout = Some(Duration::from_millis(500));
+    if !peer_uid_matches(&stream)
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+        || !forward_request(page_arg, &stream, &stream)
+    {
         return false;
     }
-    let _ = stream.flush();
-    let mut reader = BufReader::new(stream);
-    let mut ack = String::new();
-    let _ = reader.read_line(&mut ack);
     ipc_focus_settings_window();
     true
-}
-
-pub fn bind_settings_socket() -> Option<UnixListener> {
-    let sock = settings_socket_path();
-    let _ = fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).ok()?;
-    let _ = listener.set_nonblocking(true);
-    Some(listener)
 }
 
 #[derive(Debug, Clone)]
@@ -1281,6 +1279,24 @@ fn apply_toggle_mute() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_requires_an_acknowledged_single_request() {
+        let mut sent = Vec::new();
+        assert!(forward_request(Some(" network "), &mut sent, &b"ok\n"[..]));
+        assert_eq!(sent, b"page network\n");
+        sent.clear();
+        assert!(forward_request(None, &mut sent, &b"ok\n"[..]));
+        assert_eq!(sent, b"focus\n");
+        for bad in ["", "ok", "no\n", "ack\n"] {
+            assert!(!forward_request(None, Vec::new(), bad.as_bytes()));
+        }
+        for page in ["welcome\npage vpn", &"x".repeat(MAX_IPC_REQUEST_BYTES)] {
+            sent.clear();
+            assert!(!forward_request(Some(page), &mut sent, &b"ok\n"[..]));
+            assert!(sent.is_empty());
+        }
+    }
 
     #[test]
     fn a_failed_command_reports_the_error_and_then_the_real_state() {

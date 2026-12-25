@@ -61,6 +61,13 @@ pub fn wm_state_dir() -> PathBuf {
     sock.with_file_name(name)
 }
 
+/// Keep the usual name in XDG_RUNTIME_DIR, but never share a /tmp socket
+/// between different login users.
+pub fn default_settings_socket_path() -> PathBuf {
+    let (dir, suffix) = runtime_socket_dir();
+    dir.join(format!("vexel-settings{suffix}.sock"))
+}
+
 pub fn default_shell_socket_path() -> PathBuf {
     if let Ok(path) = env::var("VEXEL_SHELL_SOCKET") {
         return PathBuf::from(path);

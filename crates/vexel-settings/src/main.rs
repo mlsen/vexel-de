@@ -28,9 +28,8 @@ mod vpn_import;
 mod waker;
 mod wayland_handlers;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -58,6 +57,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vexel_protocol::ipc::{default_settings_socket_path, ControlInbox};
 use vexel_protocol::{
     BindAction, FontConfig, Keybind, Modifiers as VexelMods, NightLightMethod, OutputInfo,
     SnapZone, SystemStats, Theme, VexelConfig, WindowRule,
@@ -73,13 +73,12 @@ use wayland_client::{
 };
 
 use crate::backend::{
-    bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_capture_shortcuts,
-    ipc_get_stats, ipc_get_theme, ipc_list_outputs, ipc_night_light_method, ipc_reload,
-    ipc_reset_output_positions, ipc_set_locale, ipc_set_output_config, ipc_set_output_scale,
-    ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
-    settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
-    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
-    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
+    bundled_theme_choices, fallback_theme, ipc_capture_shortcuts, ipc_get_stats, ipc_get_theme,
+    ipc_list_outputs, ipc_night_light_method, ipc_reload, ipc_reset_output_positions,
+    ipc_set_locale, ipc_set_output_config, ipc_set_output_scale, ipc_set_scale, ipc_set_theme,
+    ipc_spawn, load_active_config, read_host_info, try_forward_to_running_instance, AudioNetStatus,
+    AudioWorker, BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent,
+    PowerWorker, SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
 use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
@@ -2397,11 +2396,20 @@ fn main() {
     vexel_i18n::init();
 
     let page_arg = parse_page_arg();
-    if try_forward_to_running_instance(page_arg.as_deref()) {
-        return;
-    }
+    let mut control = match ControlInbox::bind(&default_settings_socket_path()) {
+        Ok(inbox) => Some(inbox),
+        Err(err)
+            if err.kind() == ErrorKind::AddrInUse
+                && try_forward_to_running_instance(page_arg.as_deref()) =>
+        {
+            return
+        }
+        Err(err) => {
+            warn!(error = %err, "settings control socket unavailable");
+            None
+        }
+    };
     let initial_page = parse_initial_page(page_arg.as_deref());
-    let ctl_listener: Option<UnixListener> = bind_settings_socket();
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -2621,6 +2629,7 @@ fn main() {
     let mut loop_turns: u64 = 0;
     let mut loop_turns_since = Instant::now();
 
+    let mut pfds = Vec::with_capacity(5);
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
             error!("Wayland dispatch error: {e}");
@@ -2658,23 +2667,21 @@ fn main() {
             }
         }
 
-        if let Some(ref listener) = ctl_listener {
-            while let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                let mut line = String::new();
-                let mut reader = BufReader::new(&stream);
-                if reader.read_line(&mut line).is_ok() {
-                    let trimmed = line.trim();
-                    if let Some(page_name) = trimmed.strip_prefix("page ") {
-                        let target = SettingsPage::from_arg(page_name);
-                        app.handle_click(SettingsHit::Nav(target), 0.0);
-                        if let Some(uuid) = pages_vpn::profile_in_page_arg(page_name) {
-                            app.connect_vpn(uuid.to_string());
-                        }
+        if let Some(inbox) = &mut control {
+            inbox.drain(|mut stream, line| {
+                let cmd = line.trim();
+                if let Some(page_name) = cmd.strip_prefix("page ") {
+                    let target = SettingsPage::from_arg(page_name);
+                    app.handle_click(SettingsHit::Nav(target), 0.0);
+                    if let Some(uuid) = pages_vpn::profile_in_page_arg(page_name) {
+                        app.connect_vpn(uuid.to_string());
                     }
-                    let _ = stream.write_all(b"ok\n");
+                } else if cmd != "focus" {
+                    return false;
                 }
-            }
+                let _ = stream.write_all(b"ok\n");
+                false
+            });
         }
 
         if let Some(an) = app.sys_worker.poll_latest() {
@@ -3118,30 +3125,23 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: guard.connection_fd().as_raw_fd(),
+            pfds.clear();
+            for fd in [
+                guard.connection_fd().as_raw_fd(),
+                app.appearance.fd().unwrap_or(-1),
+                waker::fd().unwrap_or(-1),
+            ] {
+                pfds.push(libc::pollfd {
+                    fd,
                     events: libc::POLLIN,
                     revents: 0,
-                },
-                libc::pollfd {
-                    fd: ctl_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: app.appearance.fd().unwrap_or(-1),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: waker::fd().unwrap_or(-1),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+                });
+            }
+            let mut poll_ms = app.poll_timeout_ms();
+            if let Some(inbox) = &control {
+                poll_ms = inbox.prepare_poll(&mut pfds, poll_ms);
+            }
             let nfds = pfds.len() as libc::nfds_t;
-            let poll_ms = app.poll_timeout_ms();
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if ret > 0 {
                 if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -3159,9 +3159,6 @@ fn main() {
                 drop(guard);
             }
         }
-    }
-    if ctl_listener.is_some() {
-        let _ = std::fs::remove_file(settings_socket_path());
     }
 }
 
