@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
@@ -278,7 +279,58 @@ pub fn builtin_apps() -> Vec<DesktopApp> {
     ]
 }
 
-/// Scans standard XDG & NixOS `.desktop` directories once on startup.
+/// Scan on demand, with at most one worker. A locale change or installation
+/// during a scan invalidates it and schedules one pass over the newest files.
+#[derive(Default)]
+pub struct AppScan {
+    pending: Option<Receiver<Vec<DesktopApp>>>,
+    again: bool,
+}
+
+impl AppScan {
+    pub fn request(&mut self) {
+        self.again = true;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn poll(&mut self) -> Option<Vec<DesktopApp>> {
+        self.poll_with(scan_desktop_apps)
+    }
+
+    fn poll_with(
+        &mut self,
+        scan: impl FnOnce() -> Vec<DesktopApp> + Send + 'static,
+    ) -> Option<Vec<DesktopApp>> {
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                result => result,
+            };
+            self.pending = None;
+            if !self.again {
+                return result.ok();
+            }
+        }
+        if std::mem::take(&mut self.again) {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("vexel-apps".into())
+                .spawn(move || {
+                    let _ = tx.send(scan());
+                    crate::wake::notify();
+                }) {
+                Ok(_) => self.pending = Some(rx),
+                Err(err) => tracing::warn!(error = %err, "could not start desktop entry scan"),
+            }
+        }
+        None
+    }
+}
+
+/// Scans standard XDG and NixOS application directories.
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     let mut apps = builtin_apps();
     let builtin_count = apps.len();
@@ -809,6 +861,36 @@ mod tests {
             app("Firefox", "firefox", "firefox"),
             app("Files", "nautilus --new-window", "org.gnome.Nautilus"),
         ]
+    }
+
+    #[test]
+    fn refreshes_during_a_scan_discard_the_stale_result_and_start_one_more_pass() {
+        let (tx, rx) = mpsc::channel();
+        let mut scan = AppScan {
+            pending: Some(rx),
+            again: false,
+        };
+        for _ in 0..50 {
+            scan.request();
+            assert!(scan.poll_with(|| panic!("parallel scan")).is_none());
+        }
+        tx.send(Vec::new()).unwrap();
+        assert!(scan.poll_with(builtin_apps).is_none());
+        assert!(scan.busy());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(apps) = scan.poll_with(|| panic!("unrequested extra scan")) {
+                assert!(!apps.is_empty());
+                break;
+            }
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!scan.busy());
+        assert!(scan
+            .poll_with(|| panic!("unrequested extra scan"))
+            .is_none());
+        assert!(!scan.busy());
     }
 
     #[test]

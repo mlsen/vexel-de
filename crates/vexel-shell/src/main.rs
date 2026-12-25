@@ -52,7 +52,7 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
 };
 
-use crate::apps::{find_app_for_id, same_app, scan_desktop_apps, DesktopApp};
+use crate::apps::{builtin_apps, find_app_for_id, same_app, AppScan, DesktopApp};
 use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
     start_notification_daemon, with_activation_tokens, NotificationDaemonHandle, NotificationStore,
@@ -282,6 +282,7 @@ struct ShellApp {
     tray_worker: TrayWorker,
 
     apps: Vec<DesktopApp>,
+    app_scan: AppScan,
     pinned_execs: Vec<String>,
     pinned_apps: Vec<PinnedAppEntry>,
     icon_loader: IconLoader,
@@ -432,6 +433,27 @@ impl ShellApp {
             }
         }
         self.refresh_window_icons();
+    }
+
+    fn poll_apps(&mut self) {
+        // A drag refers to the displayed order by index until the drop.
+        if self.start_menu_drag.is_some() || self.taskbar_drag.is_some() {
+            return;
+        }
+        let Some(apps) = self.app_scan.poll() else {
+            return;
+        };
+        self.apps = apps;
+        self.icon_loader.clear_cache();
+        self.rebuild_pinned_entries();
+        self.refresh_window_icons();
+        for bar in &mut self.bars {
+            bar.dirty = true;
+        }
+        if let Some(ov) = &mut self.overlay {
+            ov.state.refresh_apps(&self.apps, &self.all_windows);
+            ov.dirty = true;
+        }
     }
 
     fn reload_shell_config(&mut self) {
@@ -2693,27 +2715,11 @@ fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp
         app.close_popup_menu();
         app.hide_tooltip();
     } else if trimmed == "apps_changed" {
-        app.apps = scan_desktop_apps();
-        app.icon_loader.clear_cache();
-        app.rebuild_pinned_entries();
-        app.refresh_window_icons();
-        for bar in &mut app.bars {
-            bar.dirty = true;
-        }
-        if let Some(ov) = &mut app.overlay {
-            ov.state.refresh_apps(&app.apps, &app.all_windows);
-            ov.dirty = true;
-        }
+        app.app_scan.request();
     } else if trimmed == "reload_config" {
         vexel_i18n::reload();
-        app.apps = scan_desktop_apps();
-        app.icon_loader.clear_cache();
+        app.app_scan.request();
         app.reload_shell_config();
-        app.refresh_window_icons();
-        if let Some(ov) = &mut app.overlay {
-            ov.state.refresh_apps(&app.apps, &app.all_windows);
-            ov.dirty = true;
-        }
         let (ct, cd) = local_clock_strings();
         app.clock_time = ct;
         app.clock_date = cd;
@@ -2741,12 +2747,7 @@ fn handle_control_line(line: &str, app: &mut ShellApp, qh: &QueueHandle<ShellApp
         } else {
             vexel_i18n::set_locale(spec);
         }
-        app.apps = scan_desktop_apps();
-        app.rebuild_pinned_entries();
-        if let Some(ov) = &mut app.overlay {
-            ov.state.refresh_apps(&app.apps, &app.all_windows);
-            ov.dirty = true;
-        }
+        app.app_scan.request();
         let (ct, cd) = local_clock_strings();
         app.clock_time = ct;
         app.clock_date = cd;
@@ -2861,7 +2862,10 @@ fn main() {
 
     let theme = load_initial_theme();
     let (clock_time, clock_date) = local_clock_strings();
-    let apps = scan_desktop_apps();
+    let mut app_scan = AppScan::default();
+    app_scan.request();
+    app_scan.poll();
+
     let mut ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
@@ -2933,8 +2937,9 @@ fn main() {
         battery_notification: 0,
         tray_items: Vec::new(),
         tray_worker,
-        apps,
-        pinned_execs: Vec::new(),
+        apps: app_scan.poll().unwrap_or_else(builtin_apps),
+        app_scan,
+        pinned_execs: initial_cfg.pinned_apps,
         pinned_apps: Vec::new(),
         icon_loader: initial_icon_loader,
         pointer: None,
@@ -2952,7 +2957,7 @@ fn main() {
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
-    app.reload_shell_config();
+    app.rebuild_pinned_entries();
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
         std::process::exit(1);
@@ -2986,6 +2991,7 @@ fn main() {
         }
 
         wake::drain();
+        app.poll_apps();
         app.drain_notifications(&qh);
         app.drain_system_status(&qh);
         if app
@@ -3084,6 +3090,9 @@ fn main() {
                     .saturating_duration_since(Instant::now())
                     .as_millis() as i32;
                 idle_ms = idle_ms.min(left.max(10));
+            }
+            if app.app_scan.busy() && wake::fd().is_none() {
+                idle_ms = idle_ms.min(100);
             }
             if let Some(control) = &ctrl_socket {
                 idle_ms = control.prepare_poll(&mut fds, idle_ms);
