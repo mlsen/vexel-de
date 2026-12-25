@@ -8,6 +8,7 @@ pub mod tools;
 pub mod transfer;
 pub mod trash;
 
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -229,6 +230,16 @@ pub fn run_cmd_with_stdin_timeout(
     stdin_data: &str,
     timeout: Duration,
 ) -> Option<Output> {
+    run_cmd_with_bytes_timeout(prog, args, stdin_data.as_bytes(), timeout)
+}
+
+/// Like [`run_cmd_with_stdin_timeout`], but also accepts binary input and executable paths.
+pub fn run_cmd_with_bytes_timeout(
+    prog: impl AsRef<OsStr>,
+    args: &[&str],
+    stdin_data: &[u8],
+    timeout: Duration,
+) -> Option<Output> {
     let child = Command::new(prog)
         .args(args)
         .env("LC_ALL", "C")
@@ -237,7 +248,7 @@ pub fn run_cmd_with_stdin_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    wait_child_with_timeout(child, Some(stdin_data.as_bytes()), timeout)
+    wait_child_with_timeout(child, Some(stdin_data), timeout)
 }
 
 /// The normal wl-copy parent exits once the clipboard has an owner. Check that
@@ -402,6 +413,20 @@ mod runner_tests {
             .expect("cat runs");
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), input.len());
+    }
+
+    #[test]
+    fn binary_command_preserves_nuls_and_non_utf8_bytes() {
+        let input = b"\x89PNG\r\n\x1a\n\x00\xff";
+        let out = run_cmd_with_bytes_timeout(
+            std::path::Path::new("cat"),
+            &[],
+            input,
+            Duration::from_secs(2),
+        )
+        .expect("cat runs");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, input);
     }
 
     #[test]
