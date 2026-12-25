@@ -61,7 +61,7 @@ pub fn resolve_qmp_socket(override_path: Option<&Path>) -> Result<PathBuf, Strin
     ))
 }
 
-fn read_qmp_response(reader: &mut BufReader<UnixStream>) -> Result<Value, String> {
+fn read_qmp_response(reader: &mut impl BufRead) -> Result<Value, String> {
     loop {
         let mut line = String::new();
         let n = reader
@@ -99,12 +99,15 @@ pub fn qmp_execute(
         .map_err(|e| format!("could not connect to QMP socket {} ({e})", socket.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    execute_on(BufReader::new(&stream), &stream, command, arguments)
+}
 
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("failed to clone QMP stream: {e}"))?;
-    let mut reader = BufReader::new(stream);
-
+fn execute_on(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    command: &str,
+    arguments: Option<Value>,
+) -> Result<Value, String> {
     // 1. Read greeting banner: {"QMP": {...}}
     let mut banner = String::new();
     let n = reader
@@ -600,7 +603,6 @@ pub fn read_serial_log_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
     use std::thread;
 
     #[test]
@@ -661,21 +663,10 @@ mod tests {
 
     #[test]
     fn qmp_execute_handles_greeting_events_and_return() {
-        let sock_path = env::temp_dir().join(format!(
-            "vexel-qmp-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
+        let (replies, mut writer) = std::io::pipe().unwrap();
+        let (requests, client) = std::io::pipe().unwrap();
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut writer = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(requests);
 
             writeln!(
                 writer,
@@ -706,11 +697,10 @@ mod tests {
             writer.flush().unwrap();
         });
 
-        let res = qmp_status(&sock_path).unwrap();
+        let res = execute_on(BufReader::new(replies), client, "query-status", None).unwrap();
         assert_eq!(res["running"], true);
         assert_eq!(res["status"], "running");
 
         handle.join().unwrap();
-        let _ = fs::remove_file(&sock_path);
     }
 }
