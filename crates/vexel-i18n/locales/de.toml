@@ -1693,6 +1693,7 @@ window_title = "VEXEL Terminal"
 window_title_with = "Terminal — {title}"
 
 [store]
+footer_short = "{count} Pakete · ↑↓ Auswahl · / Suche · Strg+R Aktualisieren"
 window_title = "VEXEL Store"
 header_title = "VEXEL Store"
 header_subtitle = "NixOS · nixpkgs"
@@ -1729,6 +1730,7 @@ try_run = "Sofort testen (nix run)"
 copy = "Kopieren"
 
 [store.detail]
+declarative_short = "NIX-KONFIGURATION"
 no_description = "Keine Paketbeschreibung vorhanden."
 declarative_label = "DEKLARATIV (configuration.nix)"
 log_title = "NIX-AUSGABE"
@@ -1740,6 +1742,7 @@ search = "Suchbegriff oben eingeben und Enter drücken für nixpkgs-Suche"
 installed = "Noch keine User-Profil-Pakete installiert — unter Entdecken oder Suche hinzufügen"
 
 [store.sys]
+footer_hint = "Tab Auswahl · Enter Ausführen · Strg+R Aktualisieren"
 title = "Nix- & System-Übersicht"
 no_nix_short = "nix nicht gefunden"
 card_nix = "NIX-VERSION"

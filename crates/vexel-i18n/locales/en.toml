@@ -1693,6 +1693,7 @@ window_title = "VEXEL Terminal"
 window_title_with = "Terminal — {title}"
 
 [store]
+footer_short = "{count} packages · ↑↓ Select · / Search · Ctrl+R Refresh"
 window_title = "VEXEL Store"
 header_title = "VEXEL Store"
 header_subtitle = "NixOS · nixpkgs"
@@ -1729,6 +1730,7 @@ try_run = "Try Now (nix run)"
 copy = "Copy"
 
 [store.detail]
+declarative_short = "NIX CONFIGURATION"
 no_description = "No package description provided."
 declarative_label = "DECLARATIVE (configuration.nix)"
 log_title = "NIX OUTPUT"
@@ -1740,6 +1742,7 @@ search = "Type a query above and press Enter to search nixpkgs"
 installed = "No user profile packages installed yet — install one from Discover or Search"
 
 [store.sys]
+footer_hint = "Tab Select · Enter Run · Ctrl+R Refresh"
 title = "Nix & System Overview"
 no_nix_short = "nix binary not found"
 card_nix = "NIX VERSION"

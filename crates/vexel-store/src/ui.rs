@@ -240,14 +240,17 @@ impl StoreRenderer {
         let sub_sz = (base_sz * 0.86).clamp(10.0, 30.0);
         let tiny_sz = (base_sz * 0.78).clamp(9.0, 26.0);
         let rad = (6.0 * s).clamp(4.0, 10.0);
-        let pad = (14.0 * s).round() as i32;
+        let px = |value: f32| (value * s).round() as i32;
+        let short = h < px(500.);
+        let narrow = w < px(740.);
+        let pad = px(if short || narrow { 10. } else { 14. });
 
         canvas.clear(bg);
 
         // -----------------------------------------------------------------
         // 1. Left Sidebar
         // -----------------------------------------------------------------
-        let side_w = ((196.0 * s).round() as i32).min(w / 3);
+        let side_w = px(if narrow { 156. } else { 196. }).min(w / 3);
         canvas.fill_rect(0.0, 0.0, side_w as f32, h as f32, sidebar_bg);
         canvas.fill_rect(side_w as f32 - 1.0, 0.0, 1.0, h as f32, border);
 
@@ -270,28 +273,32 @@ impl StoreRenderer {
             },
         );
         sy += (23.0 * s).round() as i32;
-        let app_sub = vexel_i18n::t("store.header_subtitle");
-        text.draw_text(
-            canvas,
-            &app_sub,
-            pad,
-            sy,
-            side_w - pad * 2,
-            (18.0 * s).round() as i32,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: tiny_sz,
-                bold: false,
-                color: text_mut,
-                align: TextAlign::Left,
-            },
-        );
-        sy += (26.0 * s).round() as i32;
+        if short {
+            sy += px(6.);
+        } else {
+            let app_sub = vexel_i18n::t("store.header_subtitle");
+            text.draw_text(
+                canvas,
+                &app_sub,
+                pad,
+                sy,
+                side_w - pad * 2,
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: tiny_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+            sy += (26.0 * s).round() as i32;
+        }
 
         // Navigation Tabs
-        let tab_h = (32.0 * s).round() as i32;
-        let tab_gap = (4.0 * s).round() as i32;
+        let tab_h = px(if short { 26. } else { 32. });
+        let tab_gap = px(if short { 2. } else { 4. });
         for &tab in StoreTab::ALL {
             let rect = HitRect {
                 x: (10.0 * s).round() as i32,
@@ -397,7 +404,9 @@ impl StoreRenderer {
             sy += tab_h + tab_gap;
         }
 
-        // Category filter pills (Discover tab)
+        let badge_h = px(44.);
+        let badge_y = h - badge_h - px(10.);
+        // All categories must stay above the status badge at minimum window height.
         if view.tab == StoreTab::Discover {
             sy += (10.0 * s).round() as i32;
             canvas.fill_rect(
@@ -427,7 +436,9 @@ impl StoreRenderer {
             );
             sy += (22.0 * s).round() as i32;
 
-            let cat_h = (27.0 * s).round() as i32;
+            let cat_gap = px(if short { 2. } else { 3. });
+            let slot_h = (badge_y - sy - px(6.)) / Category::ALL.len() as i32;
+            let cat_h = (slot_h - cat_gap).clamp(px(16.), px(27.));
             for &cat in Category::ALL {
                 let rect = HitRect {
                     x: (10.0 * s).round() as i32,
@@ -484,15 +495,14 @@ impl StoreRenderer {
                     },
                 );
                 self.hit_zones.push((rect, hit));
-                sy += cat_h + (3.0 * s).round() as i32;
+                sy += cat_h + cat_gap;
             }
         }
 
         // Bottom Nix status badge in sidebar
-        let badge_h = (44.0 * s).round() as i32;
         let badge_rect = HitRect {
             x: (10.0 * s).round() as i32,
-            y: h - badge_h - (10.0 * s).round() as i32,
+            y: badge_y,
             w: side_w - (20.0 * s).round() as i32,
             h: badge_h,
         };
@@ -579,8 +589,8 @@ impl StoreRenderer {
         // -----------------------------------------------------------------
         let main_x = side_w;
         let main_w = (w - side_w).max(200);
-        let top_h = (56.0 * s).round() as i32;
-        let footer_h = (32.0 * s).round() as i32;
+        let top_h = px(if short { 44. } else { 56. });
+        let footer_h = px(if short { 28. } else { 32. });
 
         canvas.fill_rect(main_x as f32, 0.0, main_w as f32, top_h as f32, sidebar_bg);
         canvas.fill_rect(
@@ -991,8 +1001,10 @@ impl StoreRenderer {
                 let measured_h =
                     text.measure_wrapped_height(&desc_txt, desc_inner_w, 1.32, desc_style);
                 let min_desc_h = (52.0 * s).round() as i32;
-                let max_desc_h =
-                    ((156.0 * s).round() as i32).min((body_h / 3).max((84.0 * s).round() as i32));
+                // Keep both action buttons above the footer even for long descriptions.
+                let max_desc_h = px(156.)
+                    .min((body_h / 3).max(px(84.)))
+                    .min(body_y + body_h - dy - px(168.));
                 let desc_h =
                     (measured_h + desc_pad_y * 2).clamp(min_desc_h, max_desc_h.max(min_desc_h));
                 canvas.fill_rounded_rect(
@@ -1025,8 +1037,12 @@ impl StoreRenderer {
                 dy += desc_h + (12.0 * s).round() as i32;
 
                 // Declarative Nix snippet card (`pkgs.<attr>`)
-                let snip_lbl = vexel_i18n::t("store.detail.declarative_label");
-                text.draw_text(
+                let snip_lbl = vexel_i18n::t(if dw < px(200.) {
+                    "store.detail.declarative_short"
+                } else {
+                    "store.detail.declarative_label"
+                });
+                text.draw_text_ellipsized(
                     canvas,
                     &snip_lbl,
                     dx,
@@ -1527,18 +1543,24 @@ impl StoreRenderer {
                 view.status_msg.to_string(),
                 if view.status_is_err { err_col } else { ok_col },
             )
+        } else if view.tab == StoreTab::System {
+            (vexel_i18n::t("store.sys.footer_hint"), text_mut)
         } else if view.last_search_fallback && view.tab == StoreTab::Search {
             (vexel_i18n::t("store.status.search_fallback"), text_sec)
         } else {
             (
                 vexel_i18n::tf(
-                    "store.footer_hint",
+                    if narrow {
+                        "store.footer_short"
+                    } else {
+                        "store.footer_hint"
+                    },
                     &[("count", &view.packages.len().to_string())],
                 ),
                 text_mut,
             )
         };
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &foot_txt,
             text_x,
@@ -2707,6 +2729,96 @@ mod tests {
     use super::*;
     use crate::firmware::FirmwareUpdate;
 
+    fn test_view<'a>(
+        theme: &'a Theme,
+        sys_info: &'a NixSystemInfo,
+        firmware: &'a FirmwareStatus,
+    ) -> RenderView<'a> {
+        RenderView {
+            theme,
+            tab: StoreTab::System,
+            category: Category::All,
+            packages: &[],
+            installed: &[],
+            selected: None,
+            scroll_row: 0,
+            hovered: None,
+            focused: None,
+            sys_info,
+            update_report: None,
+            firmware,
+            busy_label: None,
+            busy_elapsed_secs: 0.0,
+            logs: &[],
+            log_scroll: None,
+            status_msg: "",
+            status_is_err: false,
+            last_search_fallback: false,
+            list_sb_hovered: false,
+            list_sb_dragging: false,
+            log_sb_hovered: false,
+            log_sb_dragging: false,
+            modal: None,
+        }
+    }
+
+    #[test]
+    fn minimum_window_keeps_category_and_package_actions_above_the_footer() {
+        vexel_i18n::init();
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml")).unwrap();
+        let sys = NixSystemInfo {
+            install_target: InstallTarget::ManagedSystem,
+            ..Default::default()
+        };
+        let mut packages = crate::backend::curated_catalog();
+        packages[0].description = "long description ".repeat(120);
+        let view = RenderView {
+            tab: StoreTab::Discover,
+            selected: Some(0),
+            packages: &packages,
+            ..test_view(&theme, &sys, &FirmwareStatus::Unknown)
+        };
+        let mut text = TextEngine::new();
+        let mut search = TextInput::new();
+        let mut renderer = StoreRenderer::new();
+        for scale in [1.0, 1.25, 2.0] {
+            let mut canvas = Canvas::new((680. * scale) as u32, (440. * scale) as u32).unwrap();
+            renderer.render(&mut canvas, &mut text, &mut search, &view, scale);
+            let px = |value: f32| (value * vexel_ui::ui_layout_scale(scale)).round() as i32;
+            let bottom = canvas.height() as i32;
+            for expected in Category::ALL
+                .iter()
+                .copied()
+                .map(StoreHit::SelectCategory)
+                .chain([
+                    StoreHit::InstallPkg(InstallTarget::ManagedSystem),
+                    StoreHit::RunOncePkg,
+                    StoreHit::CopySnippet,
+                ])
+            {
+                let (r, _) = renderer
+                    .hit_zones
+                    .iter()
+                    .find(|(_, hit)| *hit == expected)
+                    .unwrap();
+                let reserve = if matches!(expected, StoreHit::SelectCategory(_)) {
+                    px(44.) + px(10.)
+                } else {
+                    px(28.)
+                };
+                assert!(r.y + r.h <= bottom - reserve, "{expected:?} {r:?}");
+                assert_eq!(
+                    renderer.hit_test(
+                        f64::from(r.x + r.w / 2) / f64::from(scale),
+                        f64::from(r.y + r.h / 2) / f64::from(scale)
+                    ),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
     #[test]
     fn tab_reaches_every_button_of_the_system_page() {
         vexel_i18n::init();
@@ -2733,30 +2845,10 @@ mod tests {
         let mut renderer = StoreRenderer::new();
         let mut draw = |focused: Option<&StoreHit>, busy_label| {
             let view = RenderView {
-                theme: &theme,
-                tab: StoreTab::System,
-                category: Category::All,
-                packages: &[],
-                installed: &[],
-                selected: None,
-                scroll_row: 0,
-                hovered: None,
                 focused,
-                sys_info: &sys_info,
-                update_report: None,
-                firmware: &firmware,
                 busy_label,
-                busy_elapsed_secs: 0.0,
                 logs: &logs,
-                log_scroll: None,
-                status_msg: "",
-                status_is_err: false,
-                last_search_fallback: false,
-                list_sb_hovered: false,
-                list_sb_dragging: false,
-                log_sb_hovered: false,
-                log_sb_dragging: false,
-                modal: None,
+                ..test_view(&theme, &sys_info, &firmware)
             };
             renderer.render(&mut canvas, &mut text, &mut search, &view, 1.0);
             let zones = renderer.hit_zones.clone();
