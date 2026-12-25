@@ -543,6 +543,9 @@ impl SettingsApp {
     }
 
     fn select_page(&mut self, p: SettingsPage) {
+        if self.page == SettingsPage::Backup && p != SettingsPage::Backup {
+            self.backup_worker.pause();
+        }
         self.page = p;
         self.page_scroll = 0.0;
         self.scroll.reset();

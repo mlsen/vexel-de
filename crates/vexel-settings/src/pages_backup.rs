@@ -129,11 +129,12 @@ enum BackupCmd {
     /// Reports only what has changed.
     Look,
     Refresh,
+    Pause,
     SetUp(Target, String),
     Schedule(bool, Interval),
-    Run,
+    Run(Sender<BackupCmd>),
     /// The backup started by `Run` has ended.
-    RunDone,
+    RunDone(Result<(), String>),
     Browse,
 }
 
@@ -152,7 +153,6 @@ impl BackupWorker {
     pub fn spawn() -> Self {
         let (tx, cmds) = mpsc::channel();
         let (events, rx) = crate::waker::channel();
-        let own = tx.clone();
         let _ = thread::Builder::new()
             .name("vexel-settings-backup".into())
             .spawn(move || {
@@ -160,11 +160,12 @@ impl BackupWorker {
                     return;
                 };
                 let mut run_started = false;
+                let mut visible = false;
                 let mut shown: Option<BackupSnapshot> = None;
                 loop {
                     // Nothing to do before the page is opened. Then it follows the backup, also
                     // one the timer has started.
-                    let cmd = match &shown {
+                    let cmd = match shown.as_ref().filter(|_| visible) {
                         None => cmds.recv().map_err(|_| ()),
                         Some(snap) => {
                             let running = snap.progress.is_some();
@@ -178,7 +179,15 @@ impl BackupWorker {
                     let Ok(cmd) = cmd else { return };
                     let looked = matches!(cmd, BackupCmd::Look);
                     let failed = match cmd {
-                        BackupCmd::Look | BackupCmd::Refresh => None,
+                        BackupCmd::Look => None,
+                        BackupCmd::Refresh => {
+                            visible = true;
+                            None
+                        }
+                        BackupCmd::Pause => {
+                            visible = false;
+                            continue;
+                        }
                         BackupCmd::SetUp(target, password) => {
                             let result = vexel_backup::set_up(&paths, target, &password);
                             // The page shows the new target right after the form.
@@ -196,30 +205,30 @@ impl BackupWorker {
                                 .save(&paths)
                             })
                             .err(),
-                        BackupCmd::Run => {
+                        BackupCmd::Run(_) if run_started => continue,
+                        BackupCmd::Run(done) => {
                             run_started = true;
-                            let done = own.clone();
-                            // Goes on if the window is closed. Why it failed is in the state.
-                            start("run", move |_| {
-                                let _ = done.send(BackupCmd::RunDone);
+                            // Early failures (e.g. a busy repository) need not reach the state file.
+                            start("run", move |result| {
+                                let _ = done.send(BackupCmd::RunDone(result));
                             })
                             .err()
                             .inspect(|_| run_started = false)
                         }
-                        BackupCmd::RunDone => {
+                        BackupCmd::RunDone(result) => {
                             run_started = false;
-                            None
+                            result.err()
                         }
                         BackupCmd::Browse => {
-                            let (failed, errors) = mpsc::channel();
-                            let started = start("browse", move |result| {
-                                let _ = failed.send(result.err());
-                            });
-                            // It ends at once only if something is wrong; otherwise it
-                            // stays as long as the window with the files.
-                            started.err().or_else(|| {
-                                errors.recv_timeout(Duration::from_secs(20)).ok().flatten()
+                            // The process lives as long as the Files window. Keep processing
+                            // schedule changes and progress, even while the mount starts.
+                            let events = events.clone();
+                            start("browse", move |result| {
+                                if let Err(error) = result {
+                                    let _ = events.send(BackupEvent::Error(error));
+                                }
                             })
+                            .err()
                         }
                     };
                     if let Some(error) = failed {
@@ -245,6 +254,10 @@ impl BackupWorker {
         let _ = self.tx.send(BackupCmd::Refresh);
     }
 
+    pub fn pause(&self) {
+        let _ = self.tx.send(BackupCmd::Pause);
+    }
+
     pub fn set_up(&self, target: Target, password: String) {
         let _ = self.tx.send(BackupCmd::SetUp(target, password));
     }
@@ -254,7 +267,7 @@ impl BackupWorker {
     }
 
     pub fn run(&self) {
-        let _ = self.tx.send(BackupCmd::Run);
+        let _ = self.tx.send(BackupCmd::Run(self.tx.clone()));
     }
 
     pub fn browse(&self) {
@@ -279,17 +292,28 @@ fn start(
         .spawn()
         .map_err(|e| format!("vexel-backup: {e}"))?;
     thread::spawn(move || {
-        done(match child.wait_with_output() {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stderr);
-                let last = text.lines().last().unwrap_or_default();
-                Err(last.trim_start_matches("vexel-backup: ").to_string())
-            }
-            Err(e) => Err(e.to_string()),
-        })
+        done(
+            child
+                .wait_with_output()
+                .map_err(|e| e.to_string())
+                .and_then(command_result),
+        )
     });
     Ok(())
+}
+
+fn command_result(out: std::process::Output) -> Result<(), String> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    let last = text.trim_end().lines().next_back().unwrap_or_default();
+    let detail = last.trim_start_matches("vexel-backup: ");
+    Err(if detail.is_empty() {
+        format!("vexel-backup: {}", out.status)
+    } else {
+        detail.to_string()
+    })
 }
 
 fn read(paths: &Paths) -> BackupSnapshot {
@@ -732,6 +756,24 @@ impl Page<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_failures_always_have_a_visible_message() {
+        use std::os::unix::process::ExitStatusExt;
+        let result = |status, stderr: &str| {
+            command_result(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: vec![],
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        assert_eq!(result(0, "info"), Ok(()));
+        assert_eq!(
+            result(256, "info\nvexel-backup: busy\n\n"),
+            Err("busy".into())
+        );
+        assert!(result(9, "").unwrap_err().contains("vexel-backup"));
+    }
 
     #[test]
     fn a_target_is_only_set_up_with_the_same_password_twice() {
