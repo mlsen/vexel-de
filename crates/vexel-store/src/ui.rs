@@ -1714,19 +1714,13 @@ impl StoreRenderer {
             }
         }
 
-        let (status, status_col) = match view.firmware {
-            FirmwareStatus::Unknown => (vexel_i18n::t("store.fw.not_checked"), text_sec),
-            FirmwareStatus::Unavailable => (vexel_i18n::t("store.fw.unavailable"), text_mut),
-            FirmwareStatus::Error(e) => {
-                (vexel_i18n::tf("store.fw.error", &[("error", e)]), err_col)
-            }
-            FirmwareStatus::Ready(list) if list.is_empty() => {
-                (vexel_i18n::t("store.fw.none"), ok_col)
-            }
-            FirmwareStatus::Ready(list) => (
-                vexel_i18n::tf("store.fw.found", &[("count", &list.len().to_string())]),
-                accent,
-            ),
+        let status = view.firmware.message();
+        let status_col = match view.firmware {
+            FirmwareStatus::Unknown => text_sec,
+            FirmwareStatus::Unavailable => text_mut,
+            FirmwareStatus::Error(_) => err_col,
+            FirmwareStatus::Ready(list) if list.is_empty() => ok_col,
+            FirmwareStatus::Ready(_) => accent,
         };
         let status_x = ix + title_w + px(8.0);
         let status_right = if matches!(view.firmware, FirmwareStatus::Unavailable) {

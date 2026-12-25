@@ -746,25 +746,8 @@ impl StoreWorker {
                             );
                             let res = crate::firmware::refresh_metadata(&evt_tx);
                             let status = crate::firmware::check_firmware_updates();
-                            let count = status.updates().len();
+                            let (ok, message) = status.refresh_result(res);
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::FirmwareChecked(status));
-                            let (ok, message) = match res {
-                                Ok(()) => (
-                                    true,
-                                    if count == 0 {
-                                        vexel_i18n::t("store.fw.none")
-                                    } else {
-                                        vexel_i18n::tf(
-                                            "store.fw.found",
-                                            &[("count", &count.to_string())],
-                                        )
-                                    },
-                                ),
-                                Err(err) => (
-                                    false,
-                                    vexel_i18n::tf("store.status.action_err", &[("error", &err)]),
-                                ),
-                            };
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
                         }
                         WorkerCmd::InstallFirmware {
@@ -800,10 +783,9 @@ impl StoreWorker {
                                     true,
                                     vexel_i18n::tf("store.fw.install_ok", &[("device", &name)]),
                                 ),
-                                Err(err) => (
-                                    false,
-                                    vexel_i18n::tf("store.status.action_err", &[("error", &err)]),
-                                ),
+                                Err(err) => {
+                                    (false, vexel_i18n::tf("store.fw.error", &[("error", &err)]))
+                                }
                             };
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
                         }

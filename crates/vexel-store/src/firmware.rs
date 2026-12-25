@@ -45,6 +45,28 @@ pub enum FirmwareStatus {
 }
 
 impl FirmwareStatus {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unknown => vexel_i18n::t("store.fw.not_checked"),
+            Self::Unavailable => vexel_i18n::t("store.fw.unavailable"),
+            Self::Error(error) => vexel_i18n::tf("store.fw.error", &[("error", error)]),
+            Self::Ready(list) if list.is_empty() => vexel_i18n::t("store.fw.none"),
+            Self::Ready(list) => {
+                vexel_i18n::tf("store.fw.found", &[("count", &list.len().to_string())])
+            }
+        }
+    }
+
+    pub fn refresh_result(&self, refresh: Result<(), String>) -> (bool, String) {
+        match refresh {
+            Err(error) => (
+                false,
+                vexel_i18n::tf("store.fw.error", &[("error", &error)]),
+            ),
+            Ok(()) => (matches!(self, Self::Ready(_)), self.message()),
+        }
+    }
+
     pub fn updates(&self) -> &[FirmwareUpdate] {
         match self {
             FirmwareStatus::Ready(list) => list,
@@ -161,26 +183,30 @@ pub fn check_firmware_updates() -> FirmwareStatus {
     let Some(bin) = find_fwupdmgr() else {
         return FirmwareStatus::Unavailable;
     };
-    let out = match fwupdmgr(&bin)
-        .arg("get-updates")
-        .arg("--json")
-        .args(QUIET_FLAGS)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return FirmwareStatus::Error(e.to_string()),
+    // This probe also runs at startup, ahead of the first package request.
+    // A stalled daemon must not block every queued Store action indefinitely.
+    let mut args = vec!["get-updates", "--json"];
+    args.extend_from_slice(QUIET_FLAGS);
+    let Some(out) = vexel_protocol::sys::run_cmd_timeout(
+        &bin.to_string_lossy(),
+        &args,
+        std::time::Duration::from_secs(15),
+    ) else {
+        return FirmwareStatus::Unavailable;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if stdout.trim_start().starts_with('{') {
-        if let Ok(list) = parse_get_updates_json(&stdout) {
-            return FirmwareStatus::Ready(list);
-        }
+    check_result(out.status.code(), &stdout, &stderr)
+}
+
+fn check_result(code: Option<i32>, stdout: &str, stderr: &str) -> FirmwareStatus {
+    if code != Some(0) {
+        return classify_failure(code, stdout, stderr);
     }
-    if out.status.success() {
-        return FirmwareStatus::Ready(Vec::new());
+    match parse_get_updates_json(stdout) {
+        Ok(list) => FirmwareStatus::Ready(list),
+        Err(error) => FirmwareStatus::Error(error),
     }
-    classify_failure(out.status.code(), &stdout, &stderr)
 }
 
 /// Downloads fresh metadata from the enabled remotes (LVFS).
@@ -304,6 +330,26 @@ mod tests {
         );
         assert!(parse_get_updates_json("No updatable devices").is_err());
         assert!(parse_get_updates_json("{}").is_err());
+    }
+
+    #[test]
+    fn a_failed_check_never_reports_up_to_date_after_a_refresh() {
+        let current = check_result(Some(0), r#"{"Devices":[]}"#, "");
+        assert_eq!(
+            current.refresh_result(Ok(())),
+            (true, vexel_i18n::t("store.fw.none"))
+        );
+        assert!(!current.refresh_result(Err("offline".into())).0);
+        for status in [
+            check_result(Some(0), "{", ""),
+            check_result(Some(0), "{}", ""),
+            check_result(Some(1), r#"{"Devices":[]}"#, "offline"),
+            FirmwareStatus::Unavailable,
+        ] {
+            let (ok, message) = status.refresh_result(Ok(()));
+            assert!(!ok);
+            assert_ne!(message, vexel_i18n::t("store.fw.none"));
+        }
     }
 
     #[test]
