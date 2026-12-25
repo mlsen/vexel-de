@@ -1589,43 +1589,38 @@ pub fn query_wm_locale() -> Option<LocaleStateInfo> {
 /// Copies plain UTF-8 text to the Wayland clipboard via `vexel-wm` native IPC first,
 /// falling back to `wl-copy`.
 pub fn write_clipboard_text(text: &str) -> bool {
-    if let Ok(mut stream) = UnixStream::connect(default_socket_path()) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
-        let req = IpcRequest::new(
-            1,
-            IpcMethod::SetClipboard {
-                text: Some(text.to_string()),
-                png_path: None,
-            },
-        );
-        if let Ok(mut line) = serde_json::to_string(&req) {
-            line.push('\n');
-            if stream.write_all(line.as_bytes()).is_ok() {
-                let mut reader = BufReader::new(stream);
-                let mut resp = String::new();
-                if reader.read_line(&mut resp).is_ok()
-                    && serde_json::from_str::<IpcResponse>(&resp)
-                        .map(|r| r.error.is_none())
-                        .unwrap_or(false)
-                {
-                    return true;
-                }
-            }
-        }
+    set_wm_clipboard(Some(text), None) || vexel_protocol::sys::wl_copy(text.as_bytes(), None)
+}
+
+/// Wait for the compositor to accept the selection. In particular, a successful
+/// socket write does not mean the WM could read the PNG or accepted its size.
+pub fn set_wm_clipboard(text: Option<&str>, png: Option<&std::path::Path>) -> bool {
+    let Ok(mut stream) = UnixStream::connect(default_socket_path()) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(300));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let req = IpcRequest::new(
+        1,
+        IpcMethod::SetClipboard {
+            text: text.map(str::to_owned),
+            png_path: png.and_then(|path| path.to_str()).map(str::to_owned),
+        },
+    );
+    let Ok(line) = serde_json::to_string(&req) else {
+        return false;
+    };
+    if writeln!(stream, "{line}").is_err() {
+        return false;
     }
-    if let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        return child.wait().map(|s| s.success()).unwrap_or(false);
-    }
-    false
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).is_ok() && clipboard_accepted(&reply)
+}
+
+fn clipboard_accepted(reply: &str) -> bool {
+    serde_json::from_str::<IpcResponse>(reply)
+        .is_ok_and(|r| r.id == 1 && r.error.is_none() && r.result.is_some_and(|v| v["ok"] == true))
 }
 
 fn run_wl_paste_with_timeout(args: &[&str], timeout: Duration) -> Option<String> {
@@ -1787,6 +1782,25 @@ mod tests {
         for key in [InputKey::Return, InputKey::Escape, InputKey::Other] {
             assert!(!key.repeats_in_text(false, false));
         }
+    }
+
+    #[test]
+    fn copying_requires_an_acknowledgement_from_the_wm() {
+        let reply = |r| serde_json::to_string(&r).unwrap();
+        assert!(clipboard_accepted(&reply(IpcResponse::ok(
+            1,
+            serde_json::json!({"ok":true})
+        ))));
+        assert!(!clipboard_accepted(&reply(IpcResponse::err(
+            1,
+            -32602,
+            "image too large"
+        ))));
+        assert!(!clipboard_accepted(&reply(IpcResponse::ok(
+            1,
+            serde_json::json!({"ok":false})
+        ))));
+        assert!(!clipboard_accepted(""));
     }
 
     #[test]

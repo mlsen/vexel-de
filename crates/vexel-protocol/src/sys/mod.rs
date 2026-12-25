@@ -55,7 +55,7 @@ fn drain_pipe(pipe: &mut impl Read, buf: &mut Vec<u8>) -> bool {
 /// even if a grandchild keeps the pipes open.
 fn wait_child_with_timeout(
     mut child: Child,
-    stdin_data: Option<Vec<u8>>,
+    stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<Output> {
     let mut stdout = child.stdout.take()?;
@@ -65,7 +65,8 @@ fn wait_child_with_timeout(
     } else {
         None
     };
-    let mut data = stdin_data.unwrap_or_default();
+    // Borrow even large inputs. Avoid an extra copy of passwords and clipboard data.
+    let data = stdin_data.unwrap_or_default();
     let mut written = 0usize;
 
     set_nonblocking(stdout.as_raw_fd());
@@ -172,14 +173,6 @@ fn wait_child_with_timeout(
         }
     };
 
-    // Scrub secrets (e.g. passwords fed via stdin) from memory.
-    for b in &mut data {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-
     // If only a background grandchild still holds the pipes (the child itself exited),
     // return what was collected instead of waiting for it.
     if !finished && exited.is_none() {
@@ -187,8 +180,13 @@ fn wait_child_with_timeout(
         let _ = child.wait();
         return None;
     }
+    let status = exited?;
+    if status.success() && written != data.len() {
+        // The helper closed stdin early. A cut must not remove the original.
+        return None;
+    }
     Some(Output {
-        status: exited?,
+        status,
         stdout: out_buf,
         stderr: err_buf,
     })
@@ -236,7 +234,26 @@ pub fn run_cmd_with_stdin_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    wait_child_with_timeout(child, Some(stdin_data.as_bytes().to_vec()), timeout)
+    wait_child_with_timeout(child, Some(stdin_data.as_bytes()), timeout)
+}
+
+/// The normal wl-copy parent exits once the clipboard has an owner. Check that
+/// status as well as the pipe write before announcing a successful copy.
+pub fn wl_copy(data: &[u8], mime: Option<&str>) -> bool {
+    let mut cmd = Command::new("wl-copy");
+    if let Some(mime) = mime {
+        cmd.args(["--type", mime]);
+    }
+    let Ok(child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    wait_child_with_timeout(child, Some(data), Duration::from_secs(2))
+        .is_some_and(|out| out.status.success())
 }
 
 /// How long a privileged command may take, including the user typing a password into the
@@ -271,11 +288,7 @@ pub fn run_privileged_msg(
             )
         })?;
     cmd_result_msg(
-        wait_child_with_timeout(
-            child,
-            stdin_data.map(|d| d.as_bytes().to_vec()),
-            PRIV_TIMEOUT,
-        ),
+        wait_child_with_timeout(child, stdin_data.map(str::as_bytes), PRIV_TIMEOUT),
         ok_msg,
     )
 }
@@ -386,6 +399,15 @@ mod runner_tests {
             .expect("cat runs");
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), input.len());
+    }
+
+    #[test]
+    fn closing_stdin_early_does_not_count_as_a_successful_transfer() {
+        let input = "x".repeat(4 * 1024 * 1024);
+        assert!(run_cmd_with_stdin_timeout("true", &[], &input, Duration::from_secs(2)).is_none());
+        let out = run_cmd_with_stdin_timeout("false", &[], &input, Duration::from_secs(2))
+            .expect("preserve actual failure status");
+        assert!(!out.status.success());
     }
 
     #[test]
