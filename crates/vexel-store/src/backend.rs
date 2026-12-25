@@ -14,8 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
-use vexel_protocol::{IpcMethod, IpcRequest};
+use vexel_protocol::ipc::default_shell_socket_path;
 
 /// Best-effort ping to `vexel-shell` so newly installed/removed `.desktop` entries and icons
 /// appear immediately in Start Menu, Quick Launcher, and Taskbar without needing a reload.
@@ -1695,39 +1694,6 @@ fn run_nix_once(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> 
         in_terminal(&run)
     };
     start_detached(run, Duration::from_secs(3))
-}
-
-pub fn copy_to_clipboard(text: &str) -> bool {
-    // 1. Prefer VEXEL compositor IPC clipboard (works seamlessly without external tools)
-    let sock = default_socket_path();
-    if let Ok(mut stream) = UnixStream::connect(&sock) {
-        let req = IpcRequest::new(
-            1,
-            IpcMethod::SetClipboard {
-                text: Some(text.to_string()),
-                png_path: None,
-            },
-        );
-        if let Ok(payload) = serde_json::to_string(&req) {
-            if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
-                return true;
-            }
-        }
-    }
-
-    // 2. Fallback to wl-copy
-    if let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        return true;
-    }
-    false
 }
 
 /// Normalizes a Nixpkgs search key such as `legacyPackages.x86_64-linux.ripgrep` -> `ripgrep`.

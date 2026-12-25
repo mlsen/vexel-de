@@ -43,9 +43,8 @@ use wayland_client::{
 };
 
 use crate::backend::{
-    apply_install_state, copy_to_clipboard, curated_catalog, detect_system_binaries,
-    infer_category, Category, InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker,
-    WorkerCmd, WorkerEvent,
+    apply_install_state, curated_catalog, detect_system_binaries, infer_category, Category,
+    InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker, WorkerCmd, WorkerEvent,
 };
 use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
@@ -497,7 +496,7 @@ impl StoreApp {
             StoreHit::CopySnippet => {
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let snip = pkg.nix_snippet();
-                    if copy_to_clipboard(&snip) {
+                    if write_clipboard_text(&snip) {
                         self.set_status(
                             vexel_i18n::tf("store.status.copied", &[("snippet", &snip)]),
                             false,
@@ -510,7 +509,7 @@ impl StoreApp {
             StoreHit::CopyLogs => {
                 if !self.logs.is_empty() {
                     let joined = self.logs.join("\n");
-                    if write_clipboard_text(&joined) || copy_to_clipboard(&joined) {
+                    if write_clipboard_text(&joined) {
                         self.set_status(vexel_i18n::t("ux.copied_toast"), false);
                     } else {
                         self.set_status(vexel_i18n::t("ux.copy_failed"), true);
