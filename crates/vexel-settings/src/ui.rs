@@ -2123,6 +2123,25 @@ mod tests {
             );
             assert!(!drawn(&window, SettingsHit::BackupSetUp));
         }
+        // An incomplete snapshot needs a warning of its own. Appending it to
+        // the size label used to hide it behind an ellipsis at this width.
+        let target_y = |window: &Window| {
+            window
+                .renderer
+                .hit_rect_for(&SettingsHit::BackupChangeTarget)
+                .unwrap()
+                .1
+        };
+        let before = target_y(&window);
+        window.backup.snap.state.incomplete = true;
+        window.draw(
+            "backup-incomplete",
+            (720, 740, 1.0),
+            SettingsPage::Backup,
+            |_| {},
+        );
+        assert!(target_y(&window) > before);
+        window.backup.snap.state.incomplete = false;
         window.backup.snap.progress = Some(Progress { percent: 43 });
         let size = (1040, 740, 1.0);
         window.draw("backup-running", size, SettingsPage::Backup, |_| {});

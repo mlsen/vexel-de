@@ -338,19 +338,16 @@ fn last_backup(state: &State, now: u64) -> String {
     let Some(at) = state.last_success else {
         return vexel_i18n::t("settings.backup.never");
     };
+    // Keep numbers together with their units when the row wraps.
+    let bytes = |n| format_bytes_human(n).replace(' ', "\u{a0}");
     let size = vexel_i18n::tf(
         "settings.backup.size",
         &[
-            ("total", &format_bytes_human(state.last_total)),
-            ("added", &format_bytes_human(state.last_added)),
+            ("total", &bytes(state.last_total)),
+            ("added", &bytes(state.last_added)),
         ],
     );
-    let mut text = format!("{} · {size}", time_ago(now.saturating_sub(at)));
-    if state.incomplete {
-        text += " · ";
-        text += &vexel_i18n::t("settings.backup.incomplete");
-    }
-    text
+    format!("{} · {size}", time_ago(now.saturating_sub(at)))
 }
 
 const ROW: f32 = 54.0;
@@ -524,7 +521,7 @@ impl SettingsRenderer {
                 let row_y = cy;
                 cy = self.backup_row(page, cy, &title, Some(&running), None);
                 let (bar_w, bar_h) = (170.0 * s, 6.0 * s);
-                let (bar_x, bar_y) = (x + w - bar_w, row_y + (ROW * s - bar_h) * 0.5);
+                let (bar_x, bar_y) = (x + w - bar_w, row_y + (cy - row_y - bar_h) * 0.5);
                 let done = bar_w * f32::from(percent) / 100.0;
                 let r = bar_h * 0.5;
                 page.canvas
@@ -548,6 +545,13 @@ impl SettingsRenderer {
                     SettingsHit::BackupRun,
                 );
                 cy = self.backup_row(page, cy, &title, Some(&last), Some(run));
+                if snap.state.incomplete {
+                    cy = page.paragraph(
+                        cy + 8.0 * s,
+                        &vexel_i18n::t("backup.err_incomplete"),
+                        p.err,
+                    );
+                }
                 if !snap.state.error.is_empty() {
                     cy = page.paragraph(cy + 8.0 * s, &snap.state.error, p.err);
                 }
@@ -673,12 +677,56 @@ impl SettingsRenderer {
         let (s, x, w) = (page.s, page.x, page.w);
         // The progress bar takes the place of the button.
         let btn_w = 150.0 * s;
-        page.label(self, y, w - btn_w - 34.0 * s, title, desc);
+        let label_w = (w - btn_w - 34.0 * s).round() as i32;
+        let heading = TextStyle {
+            font_family: Some(page.st.theme.typography.ui_font.as_str()),
+            size: 12.8 * s,
+            bold: true,
+            color: page.p.text,
+            align: TextAlign::Left,
+            ..Default::default()
+        };
+        let detail = TextStyle {
+            size: 11.0 * s,
+            bold: false,
+            color: page.p.muted,
+            ..heading
+        };
+        let desc = desc.unwrap_or_default();
+        let title_h = page
+            .text
+            .measure_wrapped_height(title, label_w, 1.35, heading);
+        let desc_h = page
+            .text
+            .measure_wrapped_height(desc, label_w, 1.35, detail);
+        let content_h = (title_h + desc_h) as f32;
+        let row_h = (content_h + 16.0 * s).max(ROW * s);
+        let top = (y + (row_h - content_h) * 0.5).round() as i32;
+        page.text.draw_text_wrapped(
+            page.canvas,
+            title,
+            x.round() as i32,
+            top,
+            label_w,
+            title_h,
+            1.35,
+            heading,
+        );
+        page.text.draw_text_wrapped(
+            page.canvas,
+            desc,
+            x.round() as i32,
+            top + title_h,
+            label_w,
+            desc_h,
+            1.35,
+            detail,
+        );
         if let Some(action) = action {
-            let by = y + (ROW - BTN_H) * 0.5 * s;
+            let by = y + (row_h - BTN_H * s) * 0.5;
             self.backup_btn(page, (x + w - btn_w, by, btn_w), action);
         }
-        let below = y + ROW * s;
+        let below = y + row_h;
         self.draw_row_divider(page.canvas, x, below - 1.0, w, page.p.border);
         below
     }
