@@ -871,20 +871,40 @@ impl TerminalGrid {
 
     pub fn normalized_selection(&self) -> Option<(GridPos, GridPos)> {
         let (a, b) = self.selection?;
-        if a <= b {
-            Some((a, b))
-        } else {
-            Some((b, a))
+        let (mut start, mut end) = if a <= b { (a, b) } else { (b, a) };
+        // A wide glyph is one selectable character, even if a drag starts on
+        // the trailing cell or ends on the leading cell.
+        let spacer = |row: usize, col: usize| {
+            self.row_at_abs(row)
+                .and_then(|line| line.get(col))
+                .is_some_and(|cell| cell.ch == WIDE_SPACER)
+        };
+        if start.col > 0 && spacer(start.row, start.col) {
+            start.col -= 1;
         }
+        if spacer(end.row, end.col.saturating_add(1)) {
+            end.col += 1;
+        }
+        Some((start, end))
     }
 
-    /// Is the cell at screen row `vis_row` (of the current view) selected?
+    /// Selected columns of `row`, as an inclusive range.
+    pub fn row_selection(&self, row: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.normalized_selection()?;
+        // Selection rows are absolute lines; `row` is a row of the current view.
+        let line = self.abs_line_for_visible_row(row);
+        if line < start.row || line > end.row {
+            return None;
+        }
+        let c0 = if line == start.row { start.col } else { 0 };
+        let c1 = if line == end.row { end.col } else { usize::MAX };
+        Some((c0, c1))
+    }
+
+    #[cfg(test)]
     pub fn is_selected(&self, vis_row: usize, col: usize) -> bool {
-        let Some((start, end)) = self.normalized_selection() else {
-            return false;
-        };
-        let pos = self.abs_pos(GridPos { row: vis_row, col });
-        pos >= start && pos <= end
+        self.row_selection(vis_row)
+            .is_some_and(|(first, last)| first <= col && col <= last)
     }
 
     /// Converts a position in the current view into a selection position.
@@ -2023,6 +2043,18 @@ mod tests {
         feed(&mut grid, b"\x1b[1;3HX");
         assert_eq!(grid.cells[0][1].ch, ' ');
         assert_eq!(grid.cells[0][2].ch, 'X');
+    }
+
+    #[test]
+    fn selecting_either_half_keeps_the_whole_wide_glyph() {
+        let mut grid = TerminalGrid::new(10, 3);
+        feed(&mut grid, "a日b".as_bytes());
+        let at = |col| GridPos { row: 0, col };
+        for (start, end, text) in [(2, 3, "日b"), (3, 2, "日b"), (0, 1, "a日"), (2, 2, "日")] {
+            grid.selection = Some((at(start), at(end)));
+            assert_eq!(grid.extract_selected_text().as_deref(), Some(text));
+            assert!(grid.is_selected(0, 1) && grid.is_selected(0, 2));
+        }
     }
 
     #[test]

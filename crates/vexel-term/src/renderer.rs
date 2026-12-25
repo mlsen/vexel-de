@@ -1929,23 +1929,10 @@ fn row_key(grid: &TerminalGrid, row: usize, cursor_vis: bool) -> RowKey {
             // One cell past the last column: the wide-glyph check peeks at it.
             let end = line.len().min(grid.cols + 1);
             let cursor = (cursor_vis && grid.cursor_row == row).then_some(grid.cursor_col);
-            RowKey::new(true, &line[..end], cursor, row_selection(grid, row))
+            RowKey::new(true, &line[..end], cursor, grid.row_selection(row))
         }
         None => RowKey::new(false, &[], None, None),
     }
-}
-
-/// Columns of `row` that `TerminalGrid::is_selected` reports, as an inclusive range.
-fn row_selection(grid: &TerminalGrid, row: usize) -> Option<(usize, usize)> {
-    let (start, end) = grid.normalized_selection()?;
-    // Selection rows are absolute lines; `row` is a row of the current view.
-    let line = grid.abs_line_for_visible_row(row);
-    if line < start.row || line > end.row {
-        return None;
-    }
-    let c0 = if line == start.row { start.col } else { 0 };
-    let c1 = if line == end.row { end.col } else { usize::MAX };
-    Some((c0, c1))
 }
 
 /// Marks whether any glyph of the row inks outside its cell vertically.
@@ -2087,6 +2074,7 @@ fn draw_row(
         }
     }
 
+    let selection = grid.row_selection(row);
     for (col, &cell) in line.iter().enumerate().take(grid.cols) {
         let cell_x = ox + (col as i32) * cw;
         if cell_x + cw > slot_right {
@@ -2107,7 +2095,7 @@ fn draw_row(
             && line.get(col + 1).is_some_and(|n| n.ch == WIDE_SPACER)
             && cell_x + 2 * cw <= slot_right;
         let fill_w = if is_wide { 2 * cw } else { cw };
-        let is_sel = grid.is_selected(row, col);
+        let is_sel = selection.is_some_and(|(first, last)| first <= col && col <= last);
 
         let mut match_kind: u8 = 0; // 1 = match, 2 = active match
         for &(c0, c1, is_act) in &row_matches {
