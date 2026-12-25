@@ -168,10 +168,8 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
                 &[("path", &folder.display().to_string())],
             ));
         }
-        if folder.starts_with(&paths.home) {
-            return Err(vexel_i18n::t("backup.err_inside_home"));
-        }
     }
+    target.check_location(&paths.home)?;
     // Kept beside the current one until everything worked.
     let key = paths.key.with_extension("key.new");
     config::write_private(&key, password)?;

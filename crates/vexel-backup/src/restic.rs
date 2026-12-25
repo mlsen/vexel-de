@@ -136,6 +136,9 @@ impl<'a> Restic<'a> {
     }
 
     pub fn backup(&self, config: &Config, progress: impl Fn(u8)) -> Result<Summary, Failure> {
+        self.target
+            .check_location(&self.paths.home)
+            .map_err(Failure::Other)?;
         let mut cmd = self.command();
         cmd.args(["backup", "--json", "--tag", TAG])
             // Mounted shares and drives below the home folder are not part of it.

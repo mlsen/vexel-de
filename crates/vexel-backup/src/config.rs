@@ -97,6 +97,22 @@ pub enum Target {
 }
 
 impl Target {
+    /// A link (including the repository directory itself) may start pointing below HOME
+    /// after setup. Restic would then back up its own growing data on every run.
+    pub(crate) fn check_location(&self, home: &Path) -> Result<(), String> {
+        let Self::Folder(folder) = self else {
+            return Ok(());
+        };
+        let resolve = |p: &Path| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
+        let home = resolve(home)?;
+        let folder = resolve(folder)?;
+        let repo = folder.join(REPO_DIR);
+        if folder.starts_with(&home) || (repo.is_symlink() && resolve(&repo)?.starts_with(&home)) {
+            return Err(vexel_i18n::t("backup.err_inside_home"));
+        }
+        Ok(())
+    }
+
     /// Understands an absolute path and `[user@]host:path`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();

@@ -58,6 +58,34 @@ fn targets_are_folders_or_ssh() {
 }
 
 #[test]
+fn links_cannot_make_a_backup_include_itself() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new("links");
+    let paths = &sandbox.paths;
+    let alias = sandbox.root.join("alias");
+    let target = Target::Folder(alias.clone());
+    symlink(sandbox.drive(), &alias).unwrap();
+    target.check_location(&paths.home).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(&paths.home, &alias).unwrap();
+
+    let inside = vexel_i18n::t("backup.err_inside_home");
+    assert_eq!(
+        set_up(paths, target.clone(), "ein Passwort"),
+        Err(inside.clone())
+    );
+    assert!(!paths.key.exists());
+    let err = Restic::new(paths, &target, &paths.key)
+        .backup(&Config::default(), |_| {})
+        .err();
+    assert_eq!(err, Some(Failure::Other(inside.clone())));
+
+    symlink(&paths.home, sandbox.drive().join("vexel-backup")).unwrap();
+    let target = Target::Folder(sandbox.drive());
+    assert_eq!(target.check_location(&paths.home), Err(inside));
+}
+
+#[test]
 fn a_backup_is_due_after_the_chosen_time() {
     let at = |last| State {
         last_success: last,
@@ -166,6 +194,8 @@ fn files_come_back_from_a_backup() {
     assert!(state.last_success.is_some() && state.last_tidy.is_some());
     assert!(state.last_total >= 4 && state.error.is_empty());
 
+    // Restore only the test user's home. Its ancestors (e.g. /tmp) may be owned by
+    // users that cannot be represented in a container's UID namespace.
     let back = sandbox.root.join("back");
     let repo = sandbox.drive().join("vexel-backup");
     let out = restic(&[
@@ -174,18 +204,21 @@ fn files_come_back_from_a_backup() {
         "--password-file",
         paths.key.to_str().unwrap(),
         "restore",
-        "latest",
+        &format!("latest:{}", paths.home.display()),
         "--target",
         back.to_str().unwrap(),
     ])
     .unwrap();
-    assert!(out.status.success());
-    let home = back.join(paths.home.strip_prefix("/").unwrap());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
-        fs::read_to_string(home.join("Dokumente/brief.txt")).unwrap(),
+        fs::read_to_string(back.join("Dokumente/brief.txt")).unwrap(),
         "Moin"
     );
-    assert!(!home.join(".cache").exists());
+    assert!(!back.join(".cache").exists());
 
     // What is not in any backup any more takes up no space once it is tidied up.
     let size = || {
