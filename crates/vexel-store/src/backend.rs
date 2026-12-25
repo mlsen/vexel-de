@@ -100,6 +100,22 @@ pub struct InstalledProfilePkg {
     pub active: bool,
 }
 
+impl InstalledProfilePkg {
+    pub fn managed(&self) -> bool {
+        self.store_path == vexel_protocol::VEXEL_MANAGED_NIX_PATH
+            && self.element_key.strip_prefix("managed:") == Some(self.attr.as_str())
+    }
+
+    pub fn removing_message(&self) -> String {
+        let key = if self.managed() {
+            "store.status.removing_managed"
+        } else {
+            "store.status.removing"
+        };
+        vexel_i18n::tf(key, &[("pkg", &self.attr)])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NixOsConfigMode {
     #[default]
@@ -143,10 +159,7 @@ pub enum WorkerCmd {
     },
     Search(String),
     Install(String),
-    Remove {
-        element_key: String,
-        attr: String,
-    },
+    Remove(InstalledProfilePkg),
     RunOnce(String),
     UpgradeAll,
     GarbageCollect,
@@ -188,7 +201,7 @@ impl WorkerCmd {
     fn changes_something(&self) -> bool {
         match self {
             WorkerCmd::Install(_)
-            | WorkerCmd::Remove { .. }
+            | WorkerCmd::Remove(_)
             | WorkerCmd::UpgradeAll
             | WorkerCmd::GarbageCollect
             | WorkerCmd::SystemUpdate { .. }
@@ -481,17 +494,21 @@ impl StoreWorker {
                                 WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
                             );
                         }
-                        WorkerCmd::Remove { element_key, attr } => {
-                            let label = vexel_i18n::tf("store.status.removing", &[("pkg", &attr)]);
+                        WorkerCmd::Remove(package) => {
+                            let label = package.removing_message();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
-                            let (res, list) = run_nix_profile_remove(&element_key, &attr, &evt_tx);
+                            let (res, list) = run_nix_profile_remove(&package, &evt_tx);
                             let count = list.len();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(trouble) => {
                                     notify_shell_apps_changed();
-                                    let done =
-                                        vexel_i18n::tf("store.status.remove_ok", &[("pkg", &attr)]);
+                                    let key = if package.managed() {
+                                        "store.status.remove_managed_ok"
+                                    } else {
+                                        "store.status.remove_ok"
+                                    };
+                                    let done = vexel_i18n::tf(key, &[("pkg", &package.attr)]);
                                     send_evt(&evt_tx, &wake_tx, finished_change(done, trouble));
                                 }
                                 Err(err) => {
@@ -1486,56 +1503,54 @@ fn run_nix_profile_add(
 
 /// Removes a package from the user's Nix profile (or declaratively from `/etc/nixos/vexel-managed.nix` on VEXEL OS).
 fn run_nix_profile_remove(
-    element_key: &str,
-    attr: &str,
+    package: &InstalledProfilePkg,
     evt_tx: &Sender<WorkerEvent>,
 ) -> (
     Result<Option<SwitchTrouble>, String>,
     Vec<InstalledProfilePkg>,
 ) {
-    if element_key.starts_with("managed:")
-        || (vexel_protocol::is_vexel_os_managed_available()
-            && vexel_protocol::VexelManagedConfig::load_default().has_package(attr))
-    {
+    // The same package can be installed both system-wide and in the user profile.
+    // Only the explicit managed row authorizes a system rebuild.
+    if package.managed() {
+        let attr = &package.attr;
         let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
             "Declarative VEXEL OS mode: removing '{attr}' from /etc/nixos/vexel-managed.nix…"
         )));
         let res = update_managed_nix_streaming(
             |cfg| {
-                cfg.remove_package(attr);
-                Ok(())
+                cfg.remove_package(attr)
+                    .then_some(())
+                    .ok_or_else(|| vexel_i18n::t("store.err.profile_changed"))
             },
             evt_tx,
         );
         let list = query_profile_list();
         return (res, list);
     }
-    let mut res = run_nix_streaming(&["profile", "remove", element_key], evt_tx);
-    let mut list = query_profile_list();
-    let is_still_there = |pkgs: &[InstalledProfilePkg]| -> Option<InstalledProfilePkg> {
-        pkgs.iter()
-            .find(|p| {
-                p.element_key.eq_ignore_ascii_case(element_key) || p.attr.eq_ignore_ascii_case(attr)
-            })
-            .cloned()
-    };
-    if let Some(rem) = is_still_there(&list) {
-        let fallback_key = if !rem.element_key.eq_ignore_ascii_case(element_key) {
-            rem.element_key.as_str()
-        } else {
-            attr
-        };
-        if !fallback_key.is_empty() && fallback_key != element_key {
-            res = run_nix_streaming(&["profile", "remove", fallback_key], evt_tx);
-            list = query_profile_list();
-        }
-    }
-    if res.is_ok() && is_still_there(&list).is_some() {
-        res = Err(format!(
-            "Package '{attr}' is still present in nix profile after removal attempt"
-        ));
-    }
+    let (res, list) = remove_profile_entry(package, query_profile_list, |key| {
+        run_nix_streaming(&["profile", "remove", "--", key], evt_tx)
+    });
     (res.map(|()| None), list)
+}
+
+/// Re-check the exact entry after confirmation. A legacy index or modern
+/// element name can have been reused. Never retry by attribute: that can
+/// remove a second, unrelated entry from another flake.
+fn remove_profile_entry(
+    package: &InstalledProfilePkg,
+    mut query: impl FnMut() -> Vec<InstalledProfilePkg>,
+    remove: impl FnOnce(&str) -> Result<(), String>,
+) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
+    let before = query();
+    if !before.contains(package) {
+        return (Err(vexel_i18n::t("store.err.profile_changed")), before);
+    }
+    let result = remove(&package.element_key);
+    let after = query();
+    if result.is_ok() && after.contains(package) {
+        return (Err(vexel_i18n::t("store.err.remove_failed")), after);
+    }
+    (result, after)
 }
 
 fn is_unfree_err(err: &str) -> bool {
@@ -2146,14 +2161,12 @@ fn query_profile_list() -> Vec<InstalledProfilePkg> {
     if vexel_protocol::is_vexel_os_managed_available() {
         let managed = vexel_protocol::VexelManagedConfig::load_default();
         for attr in managed.packages {
-            if !list.iter().any(|p| p.attr.eq_ignore_ascii_case(&attr)) {
-                list.push(InstalledProfilePkg {
-                    element_key: format!("managed:{attr}"),
-                    attr,
-                    store_path: "/etc/nixos/vexel-managed.nix".to_string(),
-                    active: true,
-                });
-            }
+            list.push(InstalledProfilePkg {
+                element_key: format!("managed:{attr}"),
+                attr,
+                store_path: vexel_protocol::VEXEL_MANAGED_NIX_PATH.to_string(),
+                active: true,
+            });
         }
     }
     list
@@ -3039,6 +3052,43 @@ mod tests {
         assert_eq!(rows[1].profile_element.as_deref(), Some("second"));
         assert_eq!(rows[2].profile_element.as_deref(), Some("other"));
         assert_eq!(rows[3].profile_element, None);
+    }
+
+    #[test]
+    fn removing_one_profile_entry_never_retries_with_a_sibling_or_a_reused_key() {
+        let list = parse_nix_profile_list_json(
+            r#"{"elements":{
+            "first":{"attrPath":"packages.x86_64-linux.note","storePaths":["/first"]},
+            "second":{"attrPath":"packages.x86_64-linux.note","storePaths":["/second"]}
+        }}"#,
+        );
+        let first = &list[0];
+        let mut queries = [list.clone(), vec![list[1].clone()]].into_iter();
+        let (result, remaining) = remove_profile_entry(
+            first,
+            || queries.next().unwrap(),
+            |id| {
+                assert_eq!(id, "first");
+                Ok(())
+            },
+        );
+        result.unwrap();
+        assert_eq!(remaining, list[1..]);
+        let mut changed = first.clone();
+        changed.store_path = "/different".into();
+        assert!(
+            remove_profile_entry(first, || vec![changed.clone()], |_| panic!("stale key"))
+                .0
+                .is_err()
+        );
+        assert!(remove_profile_entry(first, || list.clone(), |_| Ok(()))
+            .0
+            .is_err());
+        let mut managed = first.clone();
+        managed.element_key = "managed:note".into();
+        assert!(!managed.managed());
+        managed.store_path = vexel_protocol::VEXEL_MANAGED_NIX_PATH.to_string();
+        assert!(managed.managed());
     }
 
     #[test]

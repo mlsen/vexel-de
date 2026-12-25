@@ -58,8 +58,7 @@ const IDLE_BLOCK_MS: i32 = 60_000;
 #[derive(Debug, Clone)]
 enum PendingConfirm {
     RemovePkg {
-        element_key: String,
-        attr: String,
+        package: InstalledProfilePkg,
         name: String,
     },
     GarbageCollect,
@@ -242,7 +241,9 @@ impl StoreApp {
                             in_system: self.sys_bins.contains(&ip.attr.to_ascii_lowercase()),
                         }
                     };
-                    if ip.element_key != ip.attr && !ip.element_key.starts_with("managed:") {
+                    if ip.managed() {
+                        row.name = format!("{} (VEXEL OS)", row.name);
+                    } else if ip.element_key != ip.attr {
                         row.name = format!("{} ({})", row.name, ip.element_key);
                     }
                     row
@@ -353,14 +354,12 @@ impl StoreApp {
         self.clear_status();
         self.clear_logs();
         match pending {
-            PendingConfirm::RemovePkg {
-                element_key, attr, ..
-            } => {
-                self.busy_label = Some(vexel_i18n::tf("store.status.removing", &[("pkg", &attr)]));
+            PendingConfirm::RemovePkg { package, .. } => {
+                self.busy_label = Some(package.removing_message());
                 self.busy_started = Some(Instant::now());
                 self.last_spinner_tick = Instant::now();
                 self.hovered = None;
-                self.worker.send(WorkerCmd::Remove { element_key, attr });
+                self.worker.send(WorkerCmd::Remove(package));
             }
             PendingConfirm::GarbageCollect => {
                 self.worker.send(WorkerCmd::GarbageCollect);
@@ -471,10 +470,11 @@ impl StoreApp {
                     return;
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
-                    if let Some(el) = pkg.profile_element.clone() {
+                    if let Some(package) = self.installed_profile.iter().find(|p| {
+                        pkg.profile_element.as_ref() == Some(&p.element_key) && pkg.attr == p.attr
+                    }) {
                         self.ask(PendingConfirm::RemovePkg {
-                            element_key: el,
-                            attr: pkg.attr.clone(),
+                            package: package.clone(),
                             name: pkg.name.clone(),
                         });
                     }
@@ -861,9 +861,16 @@ impl StoreApp {
 
         let modal_strings: Option<(String, String, String, String, bool)> =
             self.pending_confirm.as_ref().map(|p| match p {
-                PendingConfirm::RemovePkg { name, .. } => (
+                PendingConfirm::RemovePkg { name, package } => (
                     vexel_i18n::t("ux.confirm_remove_pkg_title"),
-                    vexel_i18n::tf("ux.confirm_remove_pkg_msg", &[("pkg", name)]),
+                    vexel_i18n::tf(
+                        if package.managed() {
+                            "ux.confirm_remove_managed_pkg_msg"
+                        } else {
+                            "ux.confirm_remove_pkg_msg"
+                        },
+                        &[("pkg", name)],
+                    ),
                     vexel_i18n::t("ux.btn_remove"),
                     vexel_i18n::t("ux.btn_cancel"),
                     true,
