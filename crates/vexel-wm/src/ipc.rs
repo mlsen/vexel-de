@@ -296,19 +296,22 @@ mod tests {
     #[test]
     fn idle_clients_expire_without_having_to_write_again() {
         let mut events = EventLoop::<'static, ()>::try_new().unwrap();
-        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        // Check that the event source releases the actual reader. A process
+        // being spawned by a concurrent test can briefly inherit a pipe end
+        // before exec, so EPIPE is not a reliable signal of that release.
+        let reader = Rc::new(reader);
+        let watched = Rc::downgrade(&reader);
         watch_client(
             &events.handle(),
             Generic::new(reader, Interest::READ, Mode::Level),
             Duration::ZERO,
             |_, _| panic!("the client never wrote anything"),
         );
-        events
-            .dispatch(Duration::from_millis(100), &mut ())
-            .unwrap();
-        assert_eq!(
-            writer.write_all(b"late").unwrap_err().kind(),
-            ErrorKind::BrokenPipe
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watched.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "idle reader still registered");
+            events.dispatch(Duration::from_millis(10), &mut ()).unwrap();
+        }
     }
 }
