@@ -108,6 +108,27 @@ impl Row {
         self.wrap_pad = false;
     }
 
+    /// An edit boundary between the two cells of a wide glyph erases both.
+    fn clear_split_glyph(&mut self, boundary: usize, blank: Cell) {
+        if boundary > 0
+            && self
+                .cells
+                .get(boundary)
+                .is_some_and(|c| c.ch == WIDE_SPACER)
+        {
+            self.cells[boundary - 1..=boundary].fill(blank);
+        }
+    }
+
+    fn erase(&mut self, range: std::ops::Range<usize>, blank: Cell) {
+        self.clear_split_glyph(range.start, blank);
+        self.clear_split_glyph(range.end, blank);
+        if range.end == self.cells.len() {
+            self.end_line();
+        }
+        self.cells[range].fill(blank);
+    }
+
     /// Nothing was ever written here.
     fn is_blank(&self) -> bool {
         !self.wrapped && self.cells.iter().all(|c| *c == Cell::default())
@@ -683,6 +704,7 @@ impl TerminalGrid {
             (self.cursor_row, self.cursor_col) = (row, col);
             self.wrap_pending = pending && new_cols == old_cols;
             for row in &mut self.cells {
+                row.clear_split_glyph(new_cols, Cell::default());
                 row.resize(new_cols, Cell::default());
                 row.end_line();
             }
@@ -1714,9 +1736,7 @@ impl Perform for TerminalGrid {
                 let blank = self.blank_cell();
                 match mode {
                     0 => {
-                        let row = &mut self.cells[self.cursor_row];
-                        row[self.cursor_col..].fill(blank);
-                        row.end_line();
+                        self.cells[self.cursor_row].erase(self.cursor_col..self.cols, blank);
                         for row in &mut self.cells[(self.cursor_row + 1)..] {
                             row.reset(self.cols, blank);
                         }
@@ -1725,12 +1745,7 @@ impl Perform for TerminalGrid {
                         for row in &mut self.cells[..self.cursor_row] {
                             row.reset(self.cols, blank);
                         }
-                        let end = self.cursor_col.min(self.cols - 1);
-                        let row = &mut self.cells[self.cursor_row];
-                        row[..=end].fill(blank);
-                        if end == self.cols - 1 {
-                            row.end_line();
-                        }
+                        self.cells[self.cursor_row].erase(0..self.cursor_col + 1, blank);
                     }
                     2 => {
                         for row in &mut self.cells {
@@ -1754,17 +1769,8 @@ impl Perform for TerminalGrid {
                 let row = &mut self.cells[self.cursor_row];
                 // Erasing the end of the row ends the line there.
                 match mode {
-                    0 => {
-                        row[self.cursor_col..self.cols].fill(blank);
-                        row.end_line();
-                    }
-                    1 => {
-                        let end = self.cursor_col.min(self.cols - 1);
-                        row[..=end].fill(blank);
-                        if end == self.cols - 1 {
-                            row.end_line();
-                        }
-                    }
+                    0 => row.erase(self.cursor_col..self.cols, blank),
+                    1 => row.erase(0..self.cursor_col + 1, blank),
                     2 => row.reset(self.cols, blank),
                     _ => {}
                 }
@@ -1785,30 +1791,27 @@ impl Perform for TerminalGrid {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
-                for _ in 0..n {
-                    row.pop();
-                    row.insert(self.cursor_col, blank);
-                }
+                row.clear_split_glyph(self.cursor_col, blank);
+                row.clear_split_glyph(self.cols - n, blank);
+                row.copy_within(self.cursor_col..self.cols - n, self.cursor_col + n);
+                row[self.cursor_col..self.cursor_col + n].fill(blank);
                 row.end_line();
             }
             'P' => {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
-                for _ in 0..n {
-                    row.remove(self.cursor_col);
-                    row.push(blank);
-                }
+                row.clear_split_glyph(self.cursor_col, blank);
+                row.clear_split_glyph(self.cursor_col + n, blank);
+                row.copy_within(self.cursor_col + n.., self.cursor_col);
+                row[self.cols - n..].fill(blank);
                 row.end_line();
             }
             'X' => {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
-                row[self.cursor_col..(self.cursor_col + n)].fill(blank);
-                if self.cursor_col + n == self.cols {
-                    row.end_line();
-                }
+                row.erase(self.cursor_col..self.cursor_col + n, blank);
             }
             'S' => {
                 let n = param_or(params, 0, 1);
@@ -2055,6 +2058,39 @@ mod tests {
             assert_eq!(grid.extract_selected_text().as_deref(), Some(text));
             assert!(grid.is_selected(0, 1) && grid.is_selected(0, 2));
         }
+    }
+
+    #[test]
+    fn editing_a_row_never_leaves_half_a_wide_glyph() {
+        for edit in [
+            "3G\x1b[K",
+            "2G\x1b[1K",
+            "3G\x1b[J",
+            "2G\x1b[1J",
+            "2G\x1b[X",
+            "3G\x1b[X",
+            "2G\x1b[P",
+            "3G\x1b[P",
+            "3G\x1b[@",
+        ] {
+            let mut grid = TerminalGrid::new(10, 3);
+            feed(&mut grid, format!("a日b\x1b[{edit}").as_bytes());
+            assert!(
+                grid.cells[0]
+                    .iter()
+                    .all(|c| !matches!(c.ch, '日' | WIDE_SPACER)),
+                "{edit:?}"
+            );
+        }
+        let mut grid = TerminalGrid::new(10, 3);
+        feed(&mut grid, "12345678日\r\x1b[@".as_bytes());
+        assert_eq!(grid.cells[0][9].ch, ' ');
+        feed(&mut grid, b"\r\x1b[2P");
+        assert_eq!(row_text(&grid, 0).trim_end(), "2345678");
+        grid.resize(11, 3);
+        feed(&mut grid, "\x1b[?1049h123456789日".as_bytes());
+        grid.resize(10, 3);
+        assert_eq!(grid.cells[0][9].ch, ' ');
     }
 
     #[test]
