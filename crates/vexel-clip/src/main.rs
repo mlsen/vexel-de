@@ -89,6 +89,8 @@ struct ClipApp {
     app_cfg: ClipAppConfig,
     settings_modal: SettingsModalState,
     store: ClipStore,
+    matches: Vec<usize>,
+    previews: HashMap<u64, (String, String)>,
     search_input: TextInput,
     search_clear_rect: Option<UiRect>,
     thumb_cache: HashMap<u64, Option<(IconPixmap, u32, u32)>>,
@@ -182,6 +184,8 @@ impl ClipApp {
         }) {
             Ok(store) => {
                 self.store = store;
+                self.previews.clear();
+                self.refresh_matches();
                 self.error_banner = None;
                 true
             }
@@ -194,19 +198,24 @@ impl ClipApp {
         }
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.search_input.text();
-        self.store
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, e)| e.matches_query(q).then_some(idx))
-            .collect()
+    fn refresh_matches(&mut self) {
+        self.matches = self.store.matching_indices(self.search_input.text());
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+        self.scroll = self
+            .scroll
+            .min(self.matches.len().saturating_sub(self.visible_rows));
+        self.dirty = true;
+    }
+
+    fn search_changed(&mut self) {
+        self.selected = 0;
+        self.scroll = 0;
+        self.refresh_matches();
     }
 
     fn toggle_pin_preserving_selection(&mut self, id: u64) {
         self.mutate_store(|store| store.toggle_pin(id));
-        let indices = self.filtered_indices();
+        let indices = &self.matches;
         if let Some(pos) = indices.iter().position(|&i| self.store.entries[i].id == id) {
             self.selected = pos;
             let vis = self.visible_rows.max(1);
@@ -232,8 +241,6 @@ impl ClipApp {
             return;
         }
         self.last_deleted = removed;
-        let new_len = self.filtered_indices().len();
-        self.selected = self.selected.min(new_len.saturating_sub(1));
         self.dirty = true;
     }
 
@@ -274,7 +281,7 @@ impl ClipApp {
     }
 
     fn move_sel(&mut self, delta: isize) {
-        let total = self.filtered_indices().len();
+        let total = self.matches.len();
         if total == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -306,12 +313,10 @@ impl ClipApp {
     }
 
     fn activate_selected(&mut self) {
-        let indices = self.filtered_indices();
+        let indices = &self.matches;
         if let Some(&idx) = indices.get(self.selected) {
             let entry = self.store.entries[idx].clone();
             self.activate_entry(&entry);
-        } else {
-            self.exit = true;
         }
     }
 
@@ -355,9 +360,7 @@ impl ClipApp {
             self.modifiers.alt,
         ) {
             TextInputEvent::Changed => {
-                self.selected = 0;
-                self.scroll = 0;
-                self.dirty = true;
+                self.search_changed();
                 true
             }
             TextInputEvent::Moved => {
@@ -389,7 +392,7 @@ impl ClipApp {
         let w = phys_w as f32;
         let h = phys_h as f32;
 
-        let list = self.filtered_indices();
+        let list = &self.matches;
         let need_new = self
             .canvas
             .as_ref()
@@ -595,7 +598,11 @@ impl ClipApp {
         let sb_pad = if has_sb { 10.0 * s } else { 0.0 };
 
         if list.is_empty() {
-            let empty_lbl = vexel_i18n::t("clip.empty");
+            let empty_lbl = vexel_i18n::t(if self.store.entries.is_empty() {
+                "clip.empty"
+            } else {
+                "clip.no_matches"
+            });
             self.text_engine.draw_text(
                 canvas,
                 &empty_lbl,
@@ -726,18 +733,21 @@ impl ClipApp {
                 let del_x = pad + rw - del_w - 8.0 * s;
                 let pin_x = del_x - pin_w - 4.0 * s;
 
-                let (l1, l2_raw) = entry.preview_lines();
+                let (l1, l2_raw) = self
+                    .previews
+                    .entry(entry.id)
+                    .or_insert_with(|| entry.preview_lines());
                 let l2 = if let Some((ow, oh)) = img_dims {
                     format!("{ow}×{oh} px · {l2_raw}")
                 } else {
-                    l2_raw
+                    l2_raw.clone()
                 };
                 let txt_x = bx + left_used_w + 10.0 * s;
                 let txt_w = (pin_x - txt_x - 8.0 * s).max(40.0);
 
                 self.text_engine.draw_text_ellipsized(
                     canvas,
-                    &l1,
+                    l1,
                     txt_x as i32,
                     (ry + 8.0 * s) as i32,
                     txt_w as i32,
@@ -1137,9 +1147,7 @@ impl KeyboardHandler for ClipApp {
             Keysym::Escape => {
                 if !self.search_input.is_empty() {
                     self.search_input.clear();
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.dirty = true;
+                    self.search_changed();
                 } else {
                     self.exit = true;
                 }
@@ -1154,7 +1162,7 @@ impl KeyboardHandler for ClipApp {
                 return;
             }
             Keysym::p | Keysym::P if ctrl => {
-                let list = self.filtered_indices();
+                let list = &self.matches;
                 if let Some(&idx) = list.get(self.selected) {
                     let id = self.store.entries[idx].id;
                     self.toggle_pin_preserving_selection(id);
@@ -1166,7 +1174,7 @@ impl KeyboardHandler for ClipApp {
                 return;
             }
             Keysym::Delete if self.search_input.is_empty() => {
-                let list = self.filtered_indices();
+                let list = &self.matches;
                 if let Some(&idx) = list.get(self.selected) {
                     let id = self.store.entries[idx].id;
                     self.delete_entry_with_undo(id);
@@ -1180,7 +1188,7 @@ impl KeyboardHandler for ClipApp {
                         if let Some(d) = ch.to_digit(10) {
                             if d >= 1 {
                                 let idx = (d - 1) as usize;
-                                let list = self.filtered_indices();
+                                let list = &self.matches;
                                 if let Some(&entry_idx) = list.get(idx) {
                                     let entry = self.store.entries[entry_idx].clone();
                                     self.activate_entry(&entry);
@@ -1271,9 +1279,7 @@ impl PointerHandler for ClipApp {
                     if let Some(clr) = self.search_clear_rect {
                         if clr.contains(px, py) {
                             self.search_input.clear();
-                            self.selected = 0;
-                            self.scroll = 0;
-                            self.dirty = true;
+                            self.search_changed();
                             continue;
                         }
                     }
@@ -1330,7 +1336,7 @@ impl PointerHandler for ClipApp {
                         0
                     };
                     if delta != 0 {
-                        let total = self.filtered_indices().len();
+                        let total = self.matches.len();
                         let max_scroll = total.saturating_sub(self.visible_rows.max(1));
                         self.scroll = (self.scroll as isize + delta as isize)
                             .clamp(0, max_scroll as isize)
@@ -1448,6 +1454,8 @@ fn main() {
         theme,
         app_cfg: ClipAppConfig::load(),
         settings_modal: SettingsModalState::new(),
+        matches: store.matching_indices(""),
+        previews: HashMap::new(),
         store,
         search_input: TextInput::new(),
         search_clear_rect: None,

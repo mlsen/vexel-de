@@ -1515,6 +1515,7 @@ nothing_selected = "Nothing selected."
 read_only = "Snapshots are read-only – use \"Restore\" to get files back."
 
 [clip]
+no_matches = "No matching entries found."
 history_failed = "Could not load or save clipboard history."
 title = "Clipboard"
 clear = "Clear"

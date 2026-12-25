@@ -48,14 +48,23 @@ pub struct ClipEntry {
     pub content: ClipContent,
 }
 
+/// Keep long clipboard lines out of the shaper and notification arguments.
+/// The stored text and the searchable text remain complete.
+fn preview(text: &str) -> String {
+    let Some((end, _)) = text.char_indices().nth(160) else {
+        return text.to_owned();
+    };
+    format!("{}…", &text[..end])
+}
+
 impl ClipEntry {
     pub fn preview_lines(&self) -> (String, String) {
         match &self.content {
             ClipContent::Text { text } => {
                 let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
                 let empty_lbl = vexel_i18n::t("ux.clip_empty_entry");
-                let l1 = lines.next().unwrap_or(&empty_lbl).to_string();
-                let l2 = lines.next().unwrap_or("").to_string();
+                let l1 = preview(lines.next().unwrap_or(&empty_lbl));
+                let l2 = preview(lines.next().unwrap_or(""));
                 let line_count = text.lines().count();
                 let chars_lbl = vexel_i18n::t("ux.clip_chars");
                 let lines_lbl = vexel_i18n::t("ux.clip_lines");
@@ -80,22 +89,22 @@ impl ClipEntry {
         }
     }
 
-    pub fn matches_query(&self, q: &str) -> bool {
-        // Full Unicode lowercasing: "äpfel" has to find "Äpfel".
-        let q = q.trim().to_lowercase();
-        if q.is_empty() {
+    fn matches_query(&self, query: &str) -> bool {
+        if query.is_empty() {
             return true;
         }
         match &self.content {
-            ClipContent::Text { text } => text.to_lowercase().contains(&q),
+            ClipContent::Text { text } => text.to_lowercase().contains(query),
             ClipContent::Image { path, .. } => {
-                // Only match whole image keywords (or prefixes >= 3 chars) so single letters like "a"/"e"
-                // don't pollute normal text searches with every screenshot in history!
-                let kw_match = q.len() >= 3
-                    && ["bild", "image", "png", "screenshot"]
+                // A short text search shouldn't find every screenshot just because
+                // its hidden parent directory contains the typed letter.
+                query.len() >= 3
+                    && (["bild", "image", "png", "screenshot"]
                         .iter()
-                        .any(|kw| kw.starts_with(&q));
-                kw_match || path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                        .any(|kw| kw.starts_with(query))
+                        || path.file_name().is_some_and(|name| {
+                            name.to_string_lossy().to_lowercase().contains(query)
+                        }))
             }
         }
     }
@@ -273,6 +282,15 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 impl ClipStore {
+    pub fn matching_indices(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.matches_query(&query).then_some(i))
+            .collect()
+    }
+
     pub fn load() -> io::Result<Self> {
         let (here, other) = Location::current_and_other();
         Self::load_from(&here, &other)
@@ -723,11 +741,33 @@ mod tests {
             entries: Vec::new(),
         };
         assert!(store.push_text("Äpfel und Öl kaufen".into()));
-        let entry = &store.entries[0];
-        assert!(entry.matches_query("äpfel"));
-        assert!(entry.matches_query("ÖL"));
-        assert!(entry.matches_query("  Kaufen "));
-        assert!(!entry.matches_query("birnen"));
+        for query in ["äpfel", "ÖL", "  Kaufen "] {
+            assert_eq!(store.matching_indices(query), [0]);
+        }
+        assert!(store.matching_indices("birnen").is_empty());
+    }
+
+    #[test]
+    fn large_text_is_searchable_beyond_the_short_preview() {
+        let mut store = ClipStore::default();
+        let text = format!("{}€\n{}Treffer", "ä".repeat(120_000), "x".repeat(120_000));
+        assert!(store.push_text(text));
+        let (first, second) = store.entries[0].preview_lines();
+        assert_eq!(first, format!("{}…", "ä".repeat(160)));
+        assert_eq!(second, format!("{}…", "x".repeat(160)));
+        assert_eq!(store.matching_indices("treffer"), [0]);
+    }
+
+    #[test]
+    fn image_search_ignores_hidden_path_components() {
+        let places = TwoPlaces::new("hidden");
+        let entry = image_entry(&places.disk, 1, b"example");
+        for query in ["e", "p", "vexel", "hidden"] {
+            assert!(!entry.matches_query(query));
+        }
+        for query in ["bil", "scr", "png", "clip-1"] {
+            assert!(entry.matches_query(query));
+        }
     }
 
     #[test]
