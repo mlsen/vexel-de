@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -127,11 +128,17 @@ fn find_frame_output(
         .cloned()
 }
 
-pub fn request_wm_capture() -> Result<CapturedFrame, String> {
+pub fn staging_dir() -> io::Result<tempfile::TempDir> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map_or_else(env::temp_dir, PathBuf::from);
-    let dir = tempfile::tempdir_in(runtime).map_err(|e| e.to_string())?;
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(runtime)
+}
+
+pub fn request_wm_capture() -> Result<CapturedFrame, String> {
+    let dir = staging_dir().map_err(|e| e.to_string())?;
     let dump_path = dir.path().join("frame.vxsh");
 
     let sock = default_socket_path();
@@ -981,7 +988,6 @@ pub fn stop_active_recording() -> Result<Option<String>, String> {
 }
 
 fn command_in_path(bin: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     env::var_os("PATH").is_some_and(|paths| {
         env::split_paths(&paths).any(|dir| {
             fs::metadata(dir.join(bin))
@@ -1079,6 +1085,15 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_and_picker_previews_have_private_directories() {
+        let dir = staging_dir().unwrap();
+        assert_eq!(
+            dir.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     #[test]
     fn clipboard_images_are_distinct_and_removed_after_the_reply() {

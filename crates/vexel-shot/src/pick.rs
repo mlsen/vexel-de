@@ -40,7 +40,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::capture::{call_wm, capture_to_file, query_wm_theme};
+use crate::capture::{call_wm, capture_to_file, query_wm_theme, staging_dir};
 
 const BTN_LEFT: u32 = 0x110;
 const DIALOG_W: f32 = 760.0;
@@ -560,7 +560,7 @@ wayland_client::delegate_noop!(PickApp: ignore wayland_client::protocol::wl_call
 pub fn run() -> Result<(), String> {
     // Keep ownership here: closing the dialog removes the directory even if the
     // worker is still waiting for the compositor to finish a capture.
-    let temp = std::env::var_os("XDG_RUNTIME_DIR").and_then(|d| tempfile::tempdir_in(d).ok());
+    let temp = staging_dir().ok();
     let dir = temp.as_ref().map(tempfile::TempDir::path);
     let sources = collect_sources(dir);
     if sources.all.is_empty() {

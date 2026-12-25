@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -177,7 +178,10 @@ fn fetch_thumbnail(
         return None;
     }
     // A late frame cannot reappear in another hover, even for the same window id.
-    let dir = tempfile::tempdir_in(runtime).ok()?;
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(runtime)
+        .ok()?;
     let path = dir.path().join("frame.vxsh");
     request(path.to_str()?.to_owned())?;
     while Instant::now() < deadline {
@@ -234,6 +238,8 @@ mod tests {
         let result = fetch_thumbnail(runtime, expiry, rx, |path| {
             assert_ne!(old, path);
             assert!(fs::write(&old, b"late").is_err());
+            let dir = std::path::Path::new(&path).parent().unwrap();
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
             fs::write(
                 &path,
                 [

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,11 @@ fn staging_dir() -> Result<tempfile::TempDir, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map_or_else(std::env::temp_dir, PathBuf::from);
-    tempfile::tempdir_in(runtime).map_err(|e| format!("cannot prepare screenshot directory: {e}"))
+    // QEMU creates the dump itself and can have a permissive umask.
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(runtime)
+        .map_err(|e| format!("cannot prepare screenshot directory: {e}"))
 }
 
 fn save_png(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -123,7 +128,7 @@ pub fn capture_vm_png(socket: &Path, dest: &Path) -> Result<(Vec<u8>, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn failed_capture_preserves_existing_destination_and_cleans_up_late_replies() {
@@ -181,6 +186,10 @@ mod tests {
         let mut staging = PathBuf::new();
         let (png, mode) = capture_qmp(|path, format| {
             staging = path.parent().unwrap().to_owned();
+            assert_eq!(
+                fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
             if format == "png" {
                 fs::write(path, "incomplete").unwrap();
                 return Err("unsupported".into());
