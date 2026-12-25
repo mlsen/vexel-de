@@ -1505,6 +1505,7 @@ pub fn run_drm_backend(
         }
         // Taskbar hover previews request single thumbnails outside Alt+Tab.
         fulfill_pending_window_thumb(&mut renderer, state);
+        state.expire_screenshots();
 
         // Render each output that is ready for a new frame
         let clear_color = state.bg_clear_color();
@@ -1555,6 +1556,7 @@ pub fn run_drm_backend(
             }
 
             let out_name = s.output.name();
+            let shot_path = state.take_screenshot_for(&out_name);
             let out_gen = state.output_damage_generation(&out_name);
             let has_screencopy = state.pending_screencopies.iter().any(|r| {
                 !r.send_damage && (r.output_name == out_name || r.output_name == "unknown")
@@ -1567,7 +1569,7 @@ pub fn run_drm_backend(
                     && s.last_full_redraw.elapsed() >= Duration::from_millis(500));
             if out_gen == s.last_rendered_gen
                 && !animating
-                && state.pending_screenshot.is_none()
+                && shot_path.is_none()
                 && !has_screencopy
                 && !need_full_refresh
             {
@@ -1586,11 +1588,6 @@ pub fn run_drm_backend(
             let scale = Scale::from(cur_scale_f64);
             let mut elements = collect_output_elements(&mut renderer, state, &s.output);
 
-            let shot_path = if state.screenshot_wants_output(&s.output) {
-                state.pending_screenshot.take()
-            } else {
-                None
-            };
             if let Some(shot_path) = shot_path {
                 // Upright, as the user sees it (the mode size is that of an unrotated monitor).
                 crate::winit::capture_offscreen_elements(
@@ -1747,9 +1744,13 @@ pub fn run_drm_backend(
             .iter()
             .any(|s| s.waiting_vblank && !s.dpms_powered_off);
         let any_pending_frame = surfaces.iter().any(|s| {
-            !s.dpms_powered_off
-                && (state.output_damage_generation(&s.output.name()) != s.last_frame_sent_gen
-                    || s.force_full_frames > 0)
+            if s.dpms_powered_off {
+                return false;
+            }
+            let name = s.output.name();
+            state.output_damage_generation(&name) != s.last_frame_sent_gen
+                || s.force_full_frames > 0
+                || state.screenshot_index_for(&name).is_some()
         });
         let sleep_ms = if animating {
             // Pace animations to the fastest active display refresh rate
@@ -1764,7 +1765,7 @@ pub fn run_drm_backend(
                 .max()
                 .unwrap_or(60);
             (1000 / max_hz.max(24)).clamp(4, 16)
-        } else if any_pending_frame {
+        } else if any_pending_frame || !state.pending_window_thumbs.is_empty() {
             8
         } else if any_waiting_vblank {
             // VBlank IRQ wakes calloop in 0ms; 100ms is only the safety watchdog for virtual GPUs

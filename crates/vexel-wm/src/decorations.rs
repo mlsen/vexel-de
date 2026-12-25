@@ -1406,9 +1406,13 @@ pub fn capture_window_rgba_thumb(
 
 /// Fulfills a queued `CaptureWindowThumbnail` IPC request by writing a `VXSH` file atomically.
 pub fn fulfill_pending_window_thumb(renderer: &mut GlesRenderer, state: &mut VexelState) {
-    let Some((id, path)) = state.pending_window_thumb.take() else {
+    let Some((id, path)) = state.pending_window_thumbs.pop_front() else {
         return;
     };
+    if state.is_screen_locked() {
+        state.pending_window_thumbs.clear();
+        return;
+    }
     let Some((tw, th, rgba)) = capture_window_rgba_thumb(renderer, state, id, 224.0, 132.0) else {
         return;
     };

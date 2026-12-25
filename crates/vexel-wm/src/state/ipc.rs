@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_PENDING_CAPTURES: usize = 8;
+
 /// Of `windows`, the one shown on `output` that comes first in `mru`. A visible window that
 /// never had the focus counts only when there is no other.
 fn last_used_window(
@@ -196,6 +198,8 @@ impl VexelState {
                 | IpcMethod::GetKeyboardLayout
                 | IpcMethod::GetNightLight
                 | IpcMethod::GetLocale
+                | IpcMethod::CaptureScreen { .. }
+                | IpcMethod::CaptureWindowThumbnail { .. }
                 | IpcMethod::DebugDump
         ) {
             self.mark_dirty();
@@ -459,6 +463,10 @@ impl VexelState {
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
             IpcMethod::CaptureScreen { path, output } => {
+                self.expire_screenshots();
+                if self.pending_screenshots.len() >= MAX_PENDING_CAPTURES {
+                    return IpcResponse::err(req.id, -32000, "screenshot queue is full");
+                }
                 // The output under the pointer. A layer surface without an output is mapped
                 // there too, so vexel-shot's overlay shows the monitor it covers (it used to
                 // get whichever output rendered first).
@@ -474,17 +482,25 @@ impl VexelState {
                 let window = output
                     .as_deref()
                     .and_then(|name| self.last_used_window_on_output(name));
-                self.pending_screenshot_output = output.clone();
-                self.pending_screenshot = Some(PathBuf::from(&path));
-                self.mark_dirty();
+                self.pending_screenshots.push_back(PendingScreenshot {
+                    output: output.clone(),
+                    path: PathBuf::from(&path),
+                    requested: Instant::now(),
+                });
                 IpcResponse::ok(
                     req.id,
                     json!({ "queued": path, "output": output, "window": window }),
                 )
             }
             IpcMethod::CaptureWindowThumbnail { id, path } => {
-                self.pending_window_thumb = Some((id, PathBuf::from(&path)));
-                self.mark_dirty();
+                if self.is_screen_locked() {
+                    return IpcResponse::err(req.id, -32003, "session locked");
+                }
+                if self.pending_window_thumbs.len() >= MAX_PENDING_CAPTURES {
+                    return IpcResponse::err(req.id, -32000, "thumbnail queue is full");
+                }
+                self.pending_window_thumbs
+                    .push_back((id, PathBuf::from(&path)));
                 IpcResponse::ok(req.id, json!({ "queued": path, "id": id }))
             }
             IpcMethod::SetClipboard { text, png_path } => {
@@ -677,14 +693,77 @@ mod tests {
             let resp = state.handle_ipc_request(IpcRequest::new(
                 1,
                 IpcMethod::CaptureScreen {
-                    path: "/nonexistent/shot.rgba".into(),
+                    path: format!("/nonexistent/{name}.rgba"),
                     output: None,
                 },
             ));
             let result = resp.result.unwrap();
             assert_eq!(result["output"], name);
             assert!(result["window"].is_null());
-            assert_eq!(state.pending_screenshot_output.as_deref(), Some(name));
         }
+        for name in ["TEST-2", "TEST-1"] {
+            assert_eq!(
+                state.take_screenshot_for(name),
+                Some(PathBuf::from(format!("/nonexistent/{name}.rgba")))
+            );
+        }
+        assert!(state.pending_screenshots.is_empty());
+    }
+
+    #[test]
+    fn overlapping_captures_preserve_order_and_reject_overflow() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        let generation = state.damage_generation;
+        for i in 0..=MAX_PENDING_CAPTURES {
+            for call in [
+                IpcMethod::CaptureScreen {
+                    path: i.to_string(),
+                    output: None,
+                },
+                IpcMethod::CaptureWindowThumbnail {
+                    path: i.to_string(),
+                    id: i as u64,
+                },
+            ] {
+                let reply = state.handle_ipc_request(IpcRequest::new(1, call));
+                assert_eq!(reply.error.is_some(), i == MAX_PENDING_CAPTURES);
+            }
+        }
+        assert_eq!(state.damage_generation, generation);
+        for i in 0..MAX_PENDING_CAPTURES {
+            let path = PathBuf::from(i.to_string());
+            assert_eq!(
+                state.pending_window_thumbs.pop_front(),
+                Some((i as u64, path.clone()))
+            );
+            assert_eq!(state.take_screenshot_for("TEST-1"), Some(path));
+        }
+    }
+
+    #[test]
+    fn a_stale_capture_does_not_run_on_wake() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        state.pending_screenshots.push_back(PendingScreenshot {
+            output: Some("TEST-1".into()),
+            path: "expired".into(),
+            requested: Instant::now() - Duration::from_secs(10),
+        });
+        state.expire_screenshots();
+        assert!(state.take_screenshot_for("TEST-1").is_none());
+    }
+
+    #[test]
+    fn a_locked_session_rejects_window_previews() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        state.session_lock = Some(ActiveSessionLock::default());
+        let reply = state.handle_ipc_request(IpcRequest::new(
+            1,
+            IpcMethod::CaptureWindowThumbnail {
+                path: "test".into(),
+                id: 3,
+            },
+        ));
+        assert!(reply.error.is_some());
+        assert!(state.pending_window_thumbs.is_empty());
     }
 }

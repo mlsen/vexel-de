@@ -601,10 +601,12 @@ pub fn run_winit_backend(
 
         let animating = state.prune_finished_animations();
         fulfill_image_captures(backend.renderer(), state, &mut cursor_atlas, animating);
+        state.expire_screenshots();
+        fulfill_pending_window_thumb(backend.renderer(), state);
         let needs_render = force_redraw
             || state.damage_generation != last_rendered_gen
             || animating
-            || state.pending_screenshot.is_some()
+            || !state.pending_screenshots.is_empty()
             || state.pending_screencopies.iter().any(|r| !r.send_damage);
 
         if needs_render {
@@ -614,9 +616,6 @@ pub fn run_winit_backend(
             if state.alt_tab.is_some() {
                 capture_missing_alt_tab_thumbs(backend.renderer(), state);
             }
-            // Taskbar hover previews request single thumbnails outside Alt+Tab.
-            fulfill_pending_window_thumb(backend.renderer(), state);
-
             let mut submitted_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = None;
             {
                 let age = if force_redraw {
@@ -637,10 +636,9 @@ pub fn run_winit_backend(
                         ) {
                             Ok(render_res) => {
                                 submitted_damage = render_res.damage.map(|d| d.to_vec());
-                                if let Some(shot_path) = state.pending_screenshot.take() {
-                                    let target = state
-                                        .pending_screenshot_output
-                                        .take()
+                                if let Some(shot) = state.pending_screenshots.pop_front() {
+                                    let target = shot
+                                        .output
                                         .and_then(|name| state.output_by_name(&name))
                                         .or_else(|| state.primary_output());
                                     if let Some(region) = target
@@ -652,7 +650,7 @@ pub fn run_winit_backend(
                                             &framebuffer,
                                             region,
                                             true,
-                                            &shot_path,
+                                            &shot.path,
                                         );
                                     }
                                 }

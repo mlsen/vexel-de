@@ -5,7 +5,7 @@ mod outputs;
 pub(crate) mod placement;
 pub(crate) mod session;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -249,6 +249,12 @@ pub struct ActiveSessionLock {
     /// The `ext_session_lock_v1` holding the lock. It is dead once its client is gone
     /// (lock screen crashed): the session stays locked, but a new locker may take over.
     pub locker: Option<ExtSessionLockV1>,
+}
+
+pub struct PendingScreenshot {
+    pub output: Option<String>,
+    pub path: PathBuf,
+    requested: Instant,
 }
 
 /// `candidate` is the output to capture: the wanted one, or any if the wanted output is not
@@ -539,12 +545,10 @@ pub struct VexelState {
     pub idle_since: Instant,
     /// Last time ext-idle-notify was told about activity (throttled, see `touch_activity`).
     pub last_idle_notify: Option<Instant>,
-    /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
-    pub pending_screenshot: Option<PathBuf>,
-    /// Name of the output the pending screenshot is taken from (see `CaptureScreen`).
-    pub pending_screenshot_output: Option<String>,
-    /// When set via `CaptureWindowThumbnail` IPC, next render pass writes a downscaled `VXSH` thumbnail.
-    pub pending_window_thumb: Option<(u64, PathBuf)>,
+    /// Outstanding IPC captures. Limit GPU readback to one frame per output and one
+    /// window preview per pass, even when several clients request pictures at once.
+    pub pending_screenshots: VecDeque<PendingScreenshot>,
+    pub pending_window_thumbs: VecDeque<(u64, PathBuf)>,
     /// Queued VT switch (1..=12) triggered by Ctrl+Alt+F1..F12 on bare-metal DRM/KMS.
     pub pending_vt_switch: Option<i32>,
     /// Active XWayland DISPLAY (e.g. `:0`) managed by `xwayland-satellite` on DRM sessions.
@@ -847,9 +851,8 @@ impl VexelState {
             last_user_activity: Instant::now(),
             idle_since: Instant::now(),
             last_idle_notify: None,
-            pending_screenshot: None,
-            pending_screenshot_output: None,
-            pending_window_thumb: None,
+            pending_screenshots: VecDeque::new(),
+            pending_window_thumbs: VecDeque::new(),
             pending_vt_switch: None,
             xwayland_display: None,
             shell: Default::default(),
@@ -991,14 +994,26 @@ impl VexelState {
         format!("{} {} {name}", at.x, at.y).trim_end().to_string()
     }
 
-    /// Whether the pending screenshot is to be taken while rendering `output`: the output
-    /// that was under the pointer when it was requested, or any output if that one is gone.
-    pub fn screenshot_wants_output(&self, output: &Output) -> bool {
-        screenshot_target_matches(
-            self.pending_screenshot_output.as_deref(),
-            self.outputs.iter().map(|o| o.name()),
-            &output.name(),
-        )
+    /// A powered-down monitor may remain connected indefinitely. Never service stale
+    /// requests on its first frame when it wakes back up.
+    pub fn expire_screenshots(&mut self) {
+        self.pending_screenshots
+            .retain(|shot| shot.requested.elapsed() < Duration::from_secs(5));
+    }
+
+    pub fn screenshot_index_for(&self, output: &str) -> Option<usize> {
+        self.pending_screenshots.iter().position(|shot| {
+            screenshot_target_matches(
+                shot.output.as_deref(),
+                self.outputs.iter().map(|o| o.name()),
+                output,
+            )
+        })
+    }
+
+    pub fn take_screenshot_for(&mut self, output: &str) -> Option<PathBuf> {
+        let index = self.screenshot_index_for(output)?;
+        self.pending_screenshots.remove(index).map(|shot| shot.path)
     }
 
     pub fn output_for_window(&self, window: &Window) -> Option<Output> {
