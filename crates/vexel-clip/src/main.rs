@@ -165,7 +165,7 @@ impl ClipApp {
                     self.app_cfg.persist_history = !self.app_cfg.persist_history;
                 }
                 // Saving moves the history to where the setting wants it.
-                self.mutate_store(ClipStore::save);
+                self.mutate_store(|_| {});
                 self.dirty = true;
             }
             _ => {}
@@ -175,11 +175,23 @@ impl ClipApp {
     /// Runs a history change against the history as it is on disk now, under the store
     /// lock. The popup's copy is from when it opened: saving it as-is would drop every
     /// entry a `--ingest-*` process added since then (or race with one that is running).
-    /// `op` must save; afterwards the popup shows the fresh history.
-    fn mutate_store(&mut self, op: impl FnOnce(&mut ClipStore)) {
-        let _lock = store::lock_store();
-        self.store = ClipStore::load();
-        op(&mut self.store);
+    fn mutate_store(&mut self, op: impl FnOnce(&mut ClipStore)) -> bool {
+        match ClipStore::update(|store| {
+            op(store);
+            true
+        }) {
+            Ok(store) => {
+                self.store = store;
+                self.error_banner = None;
+                true
+            }
+            Err(error) => {
+                error!(%error, "cannot update clipboard history");
+                self.error_banner = Some(vexel_i18n::t("clip.history_failed"));
+                self.dirty = true;
+                false
+            }
+        }
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
@@ -208,12 +220,18 @@ impl ClipApp {
     }
 
     fn delete_entry_with_undo(&mut self, id: u64) {
-        if let Some(entry) = self.store.entries.iter().find(|e| e.id == id).cloned() {
-            if matches!(entry.content, ClipContent::Text { .. }) {
-                self.last_deleted = Some(entry);
-            }
+        let mut removed = None;
+        if !self.mutate_store(|store| {
+            removed = store
+                .entries
+                .iter()
+                .find(|e| e.id == id && matches!(e.content, ClipContent::Text { .. }))
+                .cloned();
+            store.delete(id);
+        }) {
+            return;
         }
-        self.mutate_store(|store| store.delete(id));
+        self.last_deleted = removed;
         let new_len = self.filtered_indices().len();
         self.selected = self.selected.min(new_len.saturating_sub(1));
         self.dirty = true;
@@ -221,11 +239,12 @@ impl ClipApp {
 
     fn undo_last_delete(&mut self) {
         if let Some(entry) = self.last_deleted.take() {
-            if let ClipContent::Text { text } = entry.content {
-                self.mutate_store(|store| {
-                    store.push_text(text);
-                    store.save();
-                });
+            if let ClipContent::Text { text } = &entry.content {
+                if !self.mutate_store(|store| {
+                    store.push_text(text.clone());
+                }) {
+                    self.last_deleted = Some(entry);
+                }
                 self.dirty = true;
             }
         }
@@ -240,7 +259,10 @@ impl ClipApp {
         if let Some(at) = self.confirm_clear_at {
             if at.elapsed() <= Duration::from_secs(4) {
                 self.confirm_clear_at = None;
-                self.mutate_store(ClipStore::clear_unpinned);
+                if !self.mutate_store(ClipStore::clear_unpinned) {
+                    return;
+                }
+                self.last_deleted = None;
                 self.selected = 0;
                 self.scroll = 0;
                 self.dirty = true;
@@ -944,16 +966,14 @@ fn ingest_from_stdin(is_png: bool) {
     if read.is_err() || buf.is_empty() || buf.len() > limit {
         return;
     }
-    let _lock = store::lock_store();
-    let mut store = ClipStore::load();
-    let changed = if is_png {
-        store.push_png(&buf)
-    } else {
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        store.push_text(text)
-    };
-    if changed {
-        store.save();
+    if let Err(error) = ClipStore::update(|store| {
+        if is_png {
+            store.push_png(&buf)
+        } else {
+            store.push_text(String::from_utf8_lossy(&buf).into_owned())
+        }
+    }) {
+        error!(%error, "cannot update clipboard history");
     }
 }
 
@@ -1372,7 +1392,16 @@ fn main() {
         return;
     }
 
-    let store = ClipStore::load();
+    let (store, error_banner) = match ClipStore::load() {
+        Ok(store) => (store, None),
+        Err(error) => {
+            error!(%error, "cannot load clipboard history");
+            (
+                ClipStore::default(),
+                Some(vexel_i18n::t("clip.history_failed")),
+            )
+        }
+    };
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -1425,7 +1454,7 @@ fn main() {
         thumb_cache: HashMap::new(),
         confirm_clear_at: None,
         last_deleted: None,
-        error_banner: None,
+        error_banner,
         selected: 0,
         scroll: 0,
         scroll_accum: 0.0,

@@ -1515,6 +1515,7 @@ nothing_selected = "Nichts ausgewählt."
 read_only = "Snapshots sind schreibgeschützt – zum Zurückholen „Wiederherstellen“ verwenden."
 
 [clip]
+history_failed = "Zwischenablageverlauf konnte nicht geladen oder gespeichert werden."
 title = "Zwischenablage"
 clear = "Leeren"
 search_placeholder = "Verlauf durchsuchen..."

@@ -246,20 +246,17 @@ fn clip_cfg() -> ClipAppConfig {
 /// The WM may run several `vexel-clip --ingest-*` processes concurrently; without the lock
 /// they could each load the same old history and the last writer would drop the others'
 /// entries. Released when the returned file is dropped.
-pub fn lock_store() -> Option<fs::File> {
-    use std::os::fd::AsRawFd;
+fn lock_store() -> io::Result<fs::File> {
     let path = Location::volatile().file.with_extension("lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(path)
-        .ok()?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return None;
-    }
-    Some(file)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn unix_now() -> u64 {
@@ -276,52 +273,107 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 impl ClipStore {
-    pub fn load() -> Self {
+    pub fn load() -> io::Result<Self> {
         let (here, other) = Location::current_and_other();
         Self::load_from(&here, &other)
     }
 
-    /// The history in `here`. When there is none, the setting was changed since the last
-    /// save and the history still is in `other`; the next save brings it over.
-    fn load_from(here: &Location, other: &Location) -> Self {
-        let raw = match fs::read_to_string(&here.file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(&other.file),
-            read => read,
-        };
-        if let Some(mut store) = raw
-            .ok()
-            .and_then(|raw| serde_json::from_str::<ClipStore>(&raw).ok())
-        {
+    /// Missing history is normal. An unreadable or damaged history must never turn
+    /// into an empty one that the next copy could silently overwrite.
+    fn load_from(here: &Location, other: &Location) -> io::Result<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        for location in [here, other] {
+            let mut file = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&location.file)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)?;
+            let mut store: Self = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            let mut ids = std::collections::HashSet::new();
+            for entry in &store.entries {
+                if !ids.insert(entry.id) || entry.id >= store.next_id {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if let ClipContent::Image { path, .. } = &entry.content {
+                    let name = format!("clip-{}.png", entry.id);
+                    if ![here, other]
+                        .iter()
+                        .any(|place| place.images.join(&name) == *path)
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+            }
+            if store.next_id == u64::MAX {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             store.sort_entries();
-            return store;
+            return Ok(store);
         }
-        Self {
+        Ok(Self {
             next_id: 1,
             entries: Vec::new(),
-        }
+        })
     }
 
-    pub fn save(&mut self) {
+    pub fn update(op: impl FnOnce(&mut Self) -> bool) -> io::Result<Self> {
+        let _lock = lock_store()?;
         let (here, other) = Location::current_and_other();
-        if here == Location::persistent() && create_private_dir(&state_dir()).is_err() {
-            return;
+        if here == Location::persistent() {
+            create_private_dir(&state_dir())?;
         }
-        self.save_to(&here, &other);
+        Self::update_at(&here, &other, op)
     }
 
-    /// Writes the history and its images to `here`. `other` is emptied afterwards, and only
-    /// if that worked.
-    fn save_to(&mut self, here: &Location, other: &Location) {
-        self.bring_images_to(&here.images);
-        // Compact JSON: the file is rewritten on every copy and can hold up to
-        // 500 x 512 KiB of text, so pretty-printing only cost time and disk.
-        let Ok(json) = serde_json::to_string(self) else {
-            return;
-        };
-        if write_private_file(&here.file, json.as_bytes()).is_err() {
-            return;
+    fn image_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.content {
+                ClipContent::Image { path, .. } => Some(path),
+                ClipContent::Text { .. } => None,
+            })
+    }
+
+    fn update_at(
+        here: &Location,
+        other: &Location,
+        op: impl FnOnce(&mut Self) -> bool,
+    ) -> io::Result<Self> {
+        let mut store = Self::load_from(here, other)?;
+        let mut removed: std::collections::HashSet<_> = store.image_paths().cloned().collect();
+        if op(&mut store) {
+            store.save_to(here, other)?;
+            // Only retire images after the new JSON is visible. On failure the
+            // previous history must still have all its pictures and thumbnails.
+            for path in store.image_paths() {
+                removed.remove(path);
+            }
+            for path in removed {
+                if path.parent().is_some_and(owned_directory) {
+                    remove_image_files(&path);
+                }
+            }
         }
+        Ok(store)
+    }
+
+    fn save_to(&mut self, here: &Location, other: &Location) -> io::Result<()> {
+        self.bring_images_to(&here.images);
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        write_private_file(&here.file, &json)?;
         other.clear_leftovers(&self.entries);
+        Ok(())
     }
 
     /// Copies images that lie elsewhere into `dir`. An image that cannot be copied keeps its
@@ -358,17 +410,11 @@ impl ClipStore {
     pub fn apply_history_limit(&mut self, max_history: usize) {
         let limit = max_history.clamp(10, 500);
         self.sort_entries();
-        while self.entries.len() > limit {
-            if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
-                let removed = self.entries.remove(idx);
-                if let ClipContent::Image { path, .. } = removed.content {
-                    remove_image_files(&path);
-                }
-            } else {
-                break;
-            }
-        }
-        self.save();
+        let mut kept = 0;
+        self.entries.retain(|entry| {
+            kept += 1;
+            entry.pinned || kept <= limit
+        });
     }
 
     pub fn sort_entries(&mut self) {
@@ -461,45 +507,18 @@ impl ClipStore {
             e.pinned = !e.pinned;
         }
         self.sort_entries();
-        self.save();
     }
 
     pub fn delete(&mut self, id: u64) {
-        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
-            let removed = self.entries.remove(pos);
-            if let ClipContent::Image { path, .. } = removed.content {
-                remove_image_files(&path);
-            }
-            self.save();
-        }
+        self.entries.retain(|entry| entry.id != id);
     }
 
     pub fn clear_unpinned(&mut self) {
-        let mut keep = Vec::new();
-        for e in self.entries.drain(..) {
-            if e.pinned {
-                keep.push(e);
-            } else if let ClipContent::Image { path, .. } = e.content {
-                remove_image_files(&path);
-            }
-        }
-        self.entries = keep;
-        self.save();
+        self.entries.retain(|entry| entry.pinned);
     }
 
     fn trim_and_sort(&mut self) {
-        let limit = clip_cfg().max_history.clamp(10, 500);
-        self.sort_entries();
-        while self.entries.len() > limit {
-            if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
-                let removed = self.entries.remove(idx);
-                if let ClipContent::Image { path, .. } = removed.content {
-                    remove_image_files(&path);
-                }
-            } else {
-                break;
-            }
-        }
+        self.apply_history_limit(clip_cfg().max_history);
     }
 }
 
@@ -608,16 +627,16 @@ mod tests {
                 next_id: 8,
                 entries: vec![image_entry(from, 7, b"picture")],
             };
-            store.save_to(from, to);
+            store.save_to(from, to).unwrap();
             // Left behind by an earlier version that did not move images.
             fs::write(from.images.join("clip-3.png"), b"old").unwrap();
 
             // The setting was changed: the history is found and brought over.
-            let mut store = ClipStore::load_from(to, from);
+            let mut store = ClipStore::load_from(to, from).unwrap();
             assert_eq!(store.entries.len(), 1);
-            store.save_to(to, from);
+            store.save_to(to, from).unwrap();
 
-            let store = ClipStore::load_from(to, from);
+            let store = ClipStore::load_from(to, from).unwrap();
             assert_eq!(store.next_id, 8);
             let path = image_path(&store.entries[0]);
             assert_eq!(path, to.images.join("clip-7.png"));
@@ -638,23 +657,63 @@ mod tests {
             next_id: 8,
             entries: vec![image_entry(other, 7, b"picture")],
         };
-        store.save_to(other, here);
+        store.save_to(other, here).unwrap();
 
         // The images can't be copied: they stay in use where they are.
         fs::write(&here.images, b"in the way").unwrap();
-        let mut store = ClipStore::load_from(here, other);
-        store.save_to(here, other);
+        let mut store = ClipStore::load_from(here, other).unwrap();
+        store.save_to(here, other).unwrap();
         let path = image_path(&store.entries[0]).to_path_buf();
         assert_eq!(path, other.images.join("clip-7.png"));
         assert_eq!(fs::read(&path).unwrap(), b"picture");
-        assert_eq!(ClipStore::load_from(here, other).entries.len(), 1);
+        assert_eq!(ClipStore::load_from(here, other).unwrap().entries.len(), 1);
 
         // The list itself can't be written: the old one stays.
-        store.save_to(other, here);
+        store.save_to(other, here).unwrap();
         fs::create_dir(&here.file).unwrap();
-        store.save_to(here, other);
+        assert!(store.save_to(here, other).is_err());
         assert!(other.file.exists());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_damaged_history_is_never_replaced_by_a_new_copy() {
+        let places = TwoPlaces::new("bad");
+        let (here, other) = (&places.disk, &places.session);
+        fs::write(&here.file, b"broken json").unwrap();
+        assert!(ClipStore::update_at(here, other, |s| s.push_text("new".into())).is_err());
+        assert_eq!(fs::read(&here.file).unwrap(), b"broken json");
+    }
+
+    #[test]
+    fn failed_edits_leave_old_images_intact_until_the_json_is_published() {
+        let places = TwoPlaces::new("rollback");
+        let (here, other) = (&places.disk, &places.session);
+        let mut store = ClipStore {
+            next_id: 8,
+            entries: vec![image_entry(here, 7, b"keep")],
+        };
+        store.save_to(here, other).unwrap();
+        let image = image_path(&store.entries[0]);
+        let original = here.file.with_extension("previous");
+        let result = ClipStore::update_at(here, other, |s| {
+            fs::rename(&here.file, &original).unwrap();
+            fs::create_dir(&here.file).unwrap();
+            s.delete(7);
+            true
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(image).unwrap(), b"keep");
+        assert!(crate::thumb::thumb_path(image).exists());
+        fs::remove_dir(&here.file).unwrap();
+        fs::rename(original, &here.file).unwrap();
+        ClipStore::update_at(here, other, |s| {
+            s.delete(7);
+            true
+        })
+        .unwrap();
+        assert!(!image.exists());
+        assert!(!crate::thumb::thumb_path(image).exists());
     }
 
     #[test]
