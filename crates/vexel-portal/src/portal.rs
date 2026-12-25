@@ -111,13 +111,14 @@ pub struct FileChooser {
 }
 
 impl FileChooser {
-    /// Runs the picker while `Request` is exported at `handle`.
+    /// Keep the request cancellable until both picker and result processing finish.
     async fn pick(
         &self,
         server: &ObjectServer,
         handle: &OwnedObjectPath,
-        argv: Vec<OsString>,
-    ) -> PickerResult {
+        start: impl AsyncFnOnce(&AtomicU32) -> PickerResult,
+        finish: impl AsyncFnOnce(ChooserOutput, async_channel::Receiver<()>) -> Option<Results>,
+    ) -> (u32, Results) {
         let (close_tx, close_rx) = async_channel::bounded(1);
         match server.at(handle, Request { close: close_tx }).await {
             Ok(true) => {}
@@ -125,22 +126,39 @@ impl FileChooser {
                 // This path belongs to a different picker. In particular, its Request
                 // object must stay registered so the caller can still close it.
                 warn!(handle = %handle.as_str(), "duplicate picker request");
-                return PickerResult::Failed;
+                return (RESPONSE_OTHER, Results::new());
             }
             Err(e) => {
                 warn!(handle = %handle.as_str(), error = %e, "cannot export Request object");
-                return PickerResult::Failed;
+                return (RESPONSE_OTHER, Results::new());
             }
         }
         let pid = AtomicU32::new(0);
-        let result = future::or(run_picker(argv, &pid), wait_for_close(close_rx, &pid)).await;
+        let cancelled = wait_for_close(close_rx.clone(), &pid);
+        let response = async {
+            let result = start(&pid).await;
+            // Once reaped, the process group ID may be re-used during a slow export.
+            pid.store(0, Ordering::SeqCst);
+            match result {
+                PickerResult::Done(out) => match finish(out, close_rx).await {
+                    Some(results) => (RESPONSE_SUCCESS, results),
+                    None => (RESPONSE_OTHER, Results::new()),
+                },
+                PickerResult::Cancelled => (RESPONSE_CANCELLED, Results::new()),
+                PickerResult::Failed => (RESPONSE_OTHER, Results::new()),
+            }
+        };
+        let result = future::or(cancelled, response).await;
         let _ = server.remove::<Request, _>(handle).await;
         result
     }
 }
 
-async fn wait_for_close(close: async_channel::Receiver<()>, pid: &AtomicU32) -> PickerResult {
+async fn wait_for_close(close: async_channel::Receiver<()>, pid: &AtomicU32) -> (u32, Results) {
     let closed = close.recv().await.is_ok();
+    // Dropping a blocking task does not interrupt an ongoing filesystem call.
+    // Signal that no further filenames should be checked when that call returns.
+    close.close();
     // The picker runs in its own process group. Dropping the losing future reaps
     // the picker itself (kill_on_drop).
     let pid = pid.load(Ordering::SeqCst);
@@ -149,9 +167,9 @@ async fn wait_for_close(close: async_channel::Receiver<()>, pid: &AtomicU32) -> 
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     }
     if closed {
-        PickerResult::Cancelled
+        (RESPONSE_CANCELLED, Results::new())
     } else {
-        PickerResult::Failed
+        (RESPONSE_OTHER, Results::new())
     }
 }
 
@@ -309,18 +327,42 @@ fn file_results(args: &ChooserArgs, mut out: ChooserOutput, writable: bool) -> R
     results
 }
 
-fn respond(
-    result: PickerResult,
-    make: impl FnOnce(ChooserOutput) -> Option<Results>,
-) -> (u32, Results) {
-    match result {
-        PickerResult::Done(out) => match make(out) {
-            Some(results) => (RESPONSE_SUCCESS, results),
-            None => (RESPONSE_OTHER, Results::new()),
-        },
-        PickerResult::Cancelled => (RESPONSE_CANCELLED, Results::new()),
-        PickerResult::Failed => (RESPONSE_OTHER, Results::new()),
+fn export_results(
+    out: ChooserOutput,
+    choices: &[Choice],
+    names: &[OsString],
+    closed: &async_channel::Receiver<()>,
+) -> Option<Results> {
+    if closed.is_closed() {
+        return None;
     }
+    let folder = uri_to_path(out.uris.first()?)?;
+    let mut results = Results::new();
+    insert_choices(&mut results, choices, &out);
+    let dir = CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: dir is a NUL-terminated directory path.
+    let max = usize::try_from(unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) })
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(255);
+    let uris = save_files_uris(&folder, names, max, |p| {
+        if closed.is_closed() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        match p.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    })
+    .map_err(|e| {
+        if !closed.is_closed() {
+            warn!(error = %e, "cannot check export names");
+        }
+    })
+    .ok()?;
+    results.insert("uris".into(), value(uris));
+    Some(results)
 }
 
 #[interface(name = "org.freedesktop.impl.portal.FileChooser")]
@@ -337,8 +379,13 @@ impl FileChooser {
         let _guard = self.activity.begin();
         info!(app_id, "OpenFile");
         let args = chooser_args(Mode::Open, parent_window, title, &options);
-        let result = self.pick(server, &handle, args.to_argv()).await;
-        respond(result, |out| Some(file_results(&args, out, true)))
+        self.pick(
+            server,
+            &handle,
+            async |pid| run_picker(args.to_argv(), pid).await,
+            async |out, _| Some(file_results(&args, out, true)),
+        )
+        .await
     }
 
     async fn save_file(
@@ -353,8 +400,13 @@ impl FileChooser {
         let _guard = self.activity.begin();
         info!(app_id, "SaveFile");
         let args = chooser_args(Mode::Save, parent_window, title, &options);
-        let result = self.pick(server, &handle, args.to_argv()).await;
-        respond(result, |out| Some(file_results(&args, out, false)))
+        self.pick(
+            server,
+            &handle,
+            async |pid| run_picker(args.to_argv(), pid).await,
+            async |out, _| Some(file_results(&args, out, false)),
+        )
+        .await
     }
 
     /// The user picks a folder; the result is `folder/<name>` for every proposed name.
@@ -381,32 +433,17 @@ impl FileChooser {
             parent_window,
             ..Default::default()
         };
-        let result = self.pick(server, &handle, args.to_argv()).await;
-        // Checking thousands of names on a network mount must not stop D-Bus
-        // dispatch for other dialogs. Keep the activity guard until the result is ready.
-        blocking::unblock(move || {
-            respond(result, |out| {
-                let folder = uri_to_path(out.uris.first()?)?;
-                let mut results = Results::new();
-                insert_choices(&mut results, &args.choices, &out);
-                let dir = CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
-                // SAFETY: dir is a NUL-terminated directory path.
-                let max =
-                    usize::try_from(unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) })
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .unwrap_or(255);
-                let uris = save_files_uris(&folder, &names, max, |p| match p.symlink_metadata() {
-                    Ok(_) => Ok(true),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(e),
-                })
-                .map_err(|e| warn!(error = %e, "cannot check export names"))
-                .ok()?;
-                results.insert("uris".into(), value(uris));
-                Some(results)
-            })
-        })
+        let argv = args.to_argv();
+        self.pick(
+            server,
+            &handle,
+            async move |pid| run_picker(argv, pid).await,
+            // Checking thousands of names on a network mount must not stop D-Bus
+            // dispatch for other dialogs.
+            async move |out, closed| {
+                blocking::unblock(move || export_results(out, &args.choices, &names, &closed)).await
+            },
+        )
         .await
     }
 }
@@ -432,12 +469,64 @@ mod tests {
             let chooser = FileChooser {
                 activity: Arc::new(Activity::new()),
             };
-            let result = chooser.pick(server, &handle, vec!["--help".into()]).await;
-            assert!(matches!(result, PickerResult::Failed));
+            let result = chooser
+                .pick(
+                    server,
+                    &handle,
+                    async |_| unreachable!(),
+                    async |_, _| unreachable!(),
+                )
+                .await;
+            assert_eq!(result.0, RESPONSE_OTHER);
             let original = server.interface::<_, Request>(&handle).await.unwrap();
             original.get().await.close();
             let closed = wait_for_close(waiting, &AtomicU32::new(0)).await;
-            assert_eq!(respond(closed, |_| unreachable!()).0, RESPONSE_CANCELLED);
+            assert_eq!(closed.0, RESPONSE_CANCELLED);
+        });
+    }
+
+    #[test]
+    fn save_files_remains_cancellable_while_checking_output_names() {
+        future::block_on(async {
+            let (end, _peer) = zbus::connection::socket::Channel::pair();
+            let conn = zbus::connection::Builder::authenticated_socket(end, zbus::Guid::generate())
+                .unwrap()
+                .p2p()
+                .build()
+                .await
+                .unwrap();
+            let server = conn.object_server();
+            let handle = OwnedObjectPath::try_from("/desktop/request/2").unwrap();
+            let chooser = FileChooser {
+                activity: Arc::new(Activity::new()),
+            };
+            let (response, results) = chooser
+                .pick(
+                    server,
+                    &handle,
+                    async |_| PickerResult::Done(parse_output("file:///tmp")),
+                    async |_, _| {
+                        let request = server.interface::<_, Request>(&handle).await.unwrap();
+                        request.get().await.close();
+                        future::yield_now().await;
+                        Some(Results::new())
+                    },
+                )
+                .await;
+            assert_eq!(response, RESPONSE_CANCELLED);
+            assert!(results.is_empty());
+            assert!(server.interface::<_, Request>(&handle).await.is_err());
+
+            let (response, results) = chooser
+                .pick(
+                    server,
+                    &handle,
+                    async |_| PickerResult::Done(parse_output("file:///tmp")),
+                    async |out, closed| export_results(out, &[], &["report".into()], &closed),
+                )
+                .await;
+            assert_eq!(response, RESPONSE_SUCCESS);
+            assert!(results.contains_key("uris"));
         });
     }
 
