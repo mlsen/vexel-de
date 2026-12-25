@@ -69,38 +69,41 @@ pub enum Annotation {
     },
 }
 
-pub fn decode_vxsh(bytes: &[u8]) -> Result<CapturedFrame, String> {
-    if bytes.len() < 12 || &bytes[0..4] != b"VXSH" {
-        return Err(vexel_i18n::t("shot.err_invalid_format"));
-    }
-    let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let expected = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    if bytes.len() < 12 + expected || width == 0 || height == 0 {
-        return Err(vexel_i18n::t("shot.err_incomplete_buffer"));
-    }
+fn decode_vxsh(mut bytes: Vec<u8>) -> Result<CapturedFrame, String> {
+    let (width, height, rgba) = vexel_protocol::decode_vxsh_rgba(&bytes).map_err(|_| {
+        vexel_i18n::t(if bytes.len() < 12 || !bytes.starts_with(b"VXSH") {
+            "shot.err_invalid_format"
+        } else {
+            "shot.err_incomplete_buffer"
+        })
+    })?;
+    // Reuse the read buffer instead of allocating a second full screen of pixels.
+    bytes.truncate(12 + rgba.len());
+    bytes.drain(..12);
     Ok(CapturedFrame {
         width,
         height,
-        rgba: bytes[12..12 + expected].to_vec(),
+        rgba: bytes,
         output: None,
         window: None,
     })
 }
 
-/// Monitor name and window from the reply to `CaptureScreen`.
-fn parse_capture_reply(line: &str) -> (Option<String>, Option<WindowInfo>) {
-    let Some(mut result) = serde_json::from_str::<IpcResponse>(line)
-        .ok()
-        .and_then(|resp| resp.result)
-    else {
-        return (None, None);
+/// Older compositors can deliver the dump without providing the monitor and window names.
+/// A definite rejection, on the other hand, must not be reported as a timeout.
+fn parse_capture_reply(line: &str) -> Result<(Option<String>, Option<WindowInfo>), String> {
+    let Ok(reply) = serde_json::from_str::<IpcResponse>(line) else {
+        return Ok((None, None));
+    };
+    if let Some(error) = reply.error {
+        return Err(error.message);
+    }
+    let Some(mut result) = reply.result else {
+        return Ok((None, None));
     };
     let output = result["output"].as_str().map(str::to_string);
     let window = serde_json::from_value(result["window"].take()).ok();
-    (output, window)
+    Ok((output, window))
 }
 
 /// The monitor a `frame_w` x `frame_h` picture was taken from. `name` is what the compositor
@@ -124,9 +127,11 @@ fn find_frame_output(
 }
 
 pub fn request_wm_capture() -> Result<CapturedFrame, String> {
-    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let dump_path = PathBuf::from(runtime).join(format!("vexel-shot-{}.rgba", std::process::id()));
-    let _ = fs::remove_file(&dump_path);
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map_or_else(env::temp_dir, PathBuf::from);
+    let dir = tempfile::tempdir_in(runtime).map_err(|e| e.to_string())?;
+    let dump_path = dir.path().join("frame.vxsh");
 
     let sock = default_socket_path();
     let mut stream = UnixStream::connect(&sock)
@@ -148,7 +153,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
     let _ = reader.read_line(&mut resp_line);
-    let (output_name, window) = parse_capture_reply(&resp_line);
+    let (output_name, window) = parse_capture_reply(&resp_line)?;
 
     // Wait up to 800ms for vexel-wm's next rendered frame to atomically land the dump
     let deadline = Instant::now() + Duration::from_millis(800);
@@ -156,7 +161,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
         if dump_path.exists() {
             let data = fs::read(&dump_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&dump_path);
-            let mut frame = decode_vxsh(&data)?;
+            let mut frame = decode_vxsh(data)?;
             frame.output = find_frame_output(
                 &query_wm_outputs(),
                 output_name.as_deref(),
@@ -184,7 +189,7 @@ pub fn capture_to_file(
         // Renamed into place, so it is complete once it is there.
         if let Ok(data) = fs::read(path) {
             let _ = fs::remove_file(path);
-            return decode_vxsh(&data).ok();
+            return decode_vxsh(data).ok();
         }
         thread::sleep(Duration::from_millis(4));
     }
@@ -1152,7 +1157,7 @@ mod tests {
                 "jsonrpc": "2.0", "id": 1,
                 "result": { "queued": "/run/x", "output": "DP-2", "window": window }
             });
-            parse_capture_reply(&line.to_string())
+            parse_capture_reply(&line.to_string()).unwrap()
         };
         // As sent by vexel-wm: the overlay is about to take the focus, so `focused` says nothing.
         let win = serde_json::json!({
@@ -1176,7 +1181,7 @@ mod tests {
         frame.window = reply(serde_json::Value::Null).1;
         assert_eq!(frame.window_selection(), None);
         // An answer without the names (or none at all) is no error.
-        assert!(parse_capture_reply("").0.is_none());
+        assert!(parse_capture_reply("").unwrap().0.is_none());
     }
 
     #[test]
@@ -1199,6 +1204,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bogus_frame_dimensions_and_explicit_capture_errors() {
+        for (w, h) in [(0u32, 1u32), (1, 0), (1, 1), (u32::MAX, u32::MAX)] {
+            let bytes = [*b"VXSH", w.to_le_bytes(), h.to_le_bytes()].concat();
+            assert!(decode_vxsh(bytes).is_err());
+        }
+        let reply = IpcResponse::err(1, -32000, "queue full");
+        assert_eq!(
+            parse_capture_reply(&serde_json::to_string(&reply).unwrap()).unwrap_err(),
+            "queue full"
+        );
+    }
+
+    #[test]
     fn decodes_vxsh_and_exports_annotated_png() {
         let mut raw = Vec::new();
         raw.extend_from_slice(b"VXSH");
@@ -1206,7 +1224,9 @@ mod tests {
         raw.extend_from_slice(&16u32.to_le_bytes());
         raw.extend(std::iter::repeat_n(120u8, 16 * 16 * 4));
 
-        let frame = decode_vxsh(&raw).expect("valid VXSH");
+        let allocation = raw.as_ptr();
+        let frame = decode_vxsh(raw).expect("valid VXSH");
+        assert_eq!(frame.rgba.as_ptr(), allocation);
         assert_eq!(frame.width, 16);
         assert_eq!(frame.height, 16);
 
