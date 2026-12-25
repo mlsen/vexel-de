@@ -79,6 +79,26 @@ enum PendingAction {
     Save,
 }
 
+/// A queued Ctrl+S must run before leaving, even when the clipboard is busy.
+#[derive(Default)]
+struct AfterSave {
+    save: bool,
+    leave: Option<PendingAction>,
+}
+
+impl AfterSave {
+    fn next(&mut self, modified: bool, overwrite_failed: bool) -> Option<PendingAction> {
+        if overwrite_failed {
+            *self = Self::default();
+            return None;
+        }
+        if std::mem::take(&mut self.save) && modified {
+            return Some(PendingAction::Save);
+        }
+        self.leave.take()
+    }
+}
+
 /// A question the user has to answer before anything else happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialog {
@@ -152,8 +172,7 @@ struct ViewApp {
     loading: bool,
     error_msg: Option<String>,
     saver: Saver,
-    /// What the user asked for while a save was running; done once it has succeeded.
-    after_save: Option<PendingAction>,
+    after_save: AfterSave,
     dialog: Option<Dialog>,
     fullscreen: bool,
 
@@ -390,7 +409,7 @@ impl ViewApp {
     fn request(&mut self, action: PendingAction) {
         let saving = self.saver.running().is_some();
         if saving && (self.unsaved() || action == PendingAction::Close) {
-            self.after_save = Some(action);
+            self.after_save.leave = Some(action);
             self.held_nav = None;
         } else if self.unsaved() {
             self.ask(Dialog::Discard(action));
@@ -879,7 +898,7 @@ impl ViewApp {
         }
         if self.saver.running().is_some() {
             // One at a time: these edits are written once the running one is done.
-            self.after_save.get_or_insert(PendingAction::Save);
+            self.after_save.save = true;
             return;
         }
         self.start_save(SaveJob::Overwrite { force: false });
@@ -902,10 +921,11 @@ impl ViewApp {
     }
 
     fn drain_saver(&mut self) {
+        let overwriting = self.overwriting();
         let Some(SaveDone { mut img, result }) = self.saver.poll() else {
             return;
         };
-        let next = self.after_save.take();
+        let overwrite_failed = overwriting && result.is_err();
         match result {
             Ok(Saved::Original(file)) => {
                 self.session.mark_saved(&img, file);
@@ -931,12 +951,14 @@ impl ViewApp {
                 }
             }
             Ok(Saved::Clipboard) => self.set_status(vexel_i18n::t("ux.copied_toast")),
-            Err(SaveError::Changed) => return self.ask(Dialog::ReplaceChanged),
-            Err(SaveError::ManyImages) => return self.ask(Dialog::CopyInstead),
-            Err(SaveError::Failed(msg)) => return self.set_status(msg),
+            Err(SaveError::Changed) => self.ask(Dialog::ReplaceChanged),
+            Err(SaveError::ManyImages) => self.ask(Dialog::CopyInstead),
+            Err(SaveError::Failed(msg)) => self.set_status(msg),
         }
-        match next {
-            Some(PendingAction::Save) if !self.session.modified() => {}
+        match self
+            .after_save
+            .next(self.session.modified(), overwrite_failed)
+        {
             Some(PendingAction::Save) => self.save_overwrite(),
             Some(action) => self.request(action),
             None => {}
@@ -1995,7 +2017,7 @@ fn main() {
             let w = decode_waker.clone();
             move || w.wake()
         }),
-        after_save: None,
+        after_save: AfterSave::default(),
         dialog: None,
         fullscreen: false,
         zoom: 1.0,
@@ -2185,5 +2207,23 @@ mod tests {
         let photo = fit_zoom((1000.0, 600.0), (6000, 4000));
         assert_eq!(manual_zoom(0.001, photo), 0.05);
         assert_eq!(manual_zoom(100.0, photo), 32.0);
+    }
+
+    #[test]
+    fn queued_save_survives_a_clipboard_failure_and_precedes_close() {
+        let queued = || AfterSave {
+            save: true,
+            leave: Some(PendingAction::Close),
+        };
+        let mut next = queued();
+        assert_eq!(next.next(true, false), Some(PendingAction::Save));
+        assert_eq!(next.next(false, false), Some(PendingAction::Close));
+        assert_eq!(next.next(false, false), None);
+        // A successful original save already includes the queued changes.
+        assert_eq!(queued().next(false, false), Some(PendingAction::Close));
+        // A failed original save must never retry by itself or close the window.
+        let mut next = queued();
+        assert_eq!(next.next(true, true), None);
+        assert_eq!(next.next(true, false), None);
     }
 }
