@@ -1,11 +1,7 @@
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use vexel_protocol::ipc::{
-    default_socket_path, IpcMethod, IpcRequest, IpcResponse, LocaleStateInfo,
-};
+use vexel_protocol::ipc::{IpcMethod, IpcRequest, IpcResponse, LocaleStateInfo};
 use vexel_protocol::theme::Theme;
 
 use crate::canvas::Canvas;
@@ -1564,33 +1560,17 @@ fn draw_modal(
 
 /// Queries the active [`Theme`] from `vexel-wm` over its Unix JSON-RPC socket.
 pub fn query_wm_theme() -> Option<Theme> {
-    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let mut line = serde_json::to_string(&req).ok()?;
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let resp = IpcRequest::new(1, IpcMethod::GetTheme)
+        .send(Duration::from_millis(120))
+        .ok()?;
     serde_json::from_value(resp.result?).ok()
 }
 
 /// Queries the active locale from `vexel-wm` over its Unix JSON-RPC socket.
 pub fn query_wm_locale() -> Option<LocaleStateInfo> {
-    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(2, IpcMethod::GetLocale);
-    let mut line = serde_json::to_string(&req).ok()?;
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let resp = IpcRequest::new(2, IpcMethod::GetLocale)
+        .send(Duration::from_millis(120))
+        .ok()?;
     serde_json::from_value(resp.result?).ok()
 }
 
@@ -1603,12 +1583,11 @@ pub fn write_clipboard_text(text: &str) -> bool {
 /// Wait for the compositor to accept the selection. In particular, a successful
 /// socket write does not mean the WM could read the PNG or accepted its size.
 pub fn set_wm_clipboard(text: Option<&str>, png: Option<&std::path::Path>) -> bool {
-    let Ok(mut stream) = UnixStream::connect(default_socket_path()) else {
+    // Larger selections go directly to wl-copy, without cloning the
+    // entire string just to find out its JSON could not fit in the socket request.
+    if text.is_some_and(|s| s.len() >= vexel_protocol::ipc::MAX_IPC_REQUEST_BYTES) {
         return false;
-    };
-    let timeout = Some(Duration::from_millis(300));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    }
     let req = IpcRequest::new(
         1,
         IpcMethod::SetClipboard {
@@ -1616,19 +1595,12 @@ pub fn set_wm_clipboard(text: Option<&str>, png: Option<&std::path::Path>) -> bo
             png_path: png.and_then(|path| path.to_str()).map(str::to_owned),
         },
     );
-    let Ok(line) = serde_json::to_string(&req) else {
-        return false;
-    };
-    if writeln!(stream, "{line}").is_err() {
-        return false;
-    }
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && clipboard_accepted(&reply)
+    req.send(Duration::from_millis(300))
+        .is_ok_and(clipboard_accepted)
 }
 
-fn clipboard_accepted(reply: &str) -> bool {
-    serde_json::from_str::<IpcResponse>(reply)
-        .is_ok_and(|r| r.id == 1 && r.error.is_none() && r.result.is_some_and(|v| v["ok"] == true))
+fn clipboard_accepted(reply: IpcResponse) -> bool {
+    reply.error.is_none() && reply.result.is_some_and(|v| v["ok"] == true)
 }
 
 fn run_wl_paste_with_timeout(args: &[&str], timeout: Duration) -> Option<String> {
@@ -1794,21 +1766,27 @@ mod tests {
 
     #[test]
     fn copying_requires_an_acknowledgement_from_the_wm() {
-        let reply = |r| serde_json::to_string(&r).unwrap();
-        assert!(clipboard_accepted(&reply(IpcResponse::ok(
+        assert!(clipboard_accepted(IpcResponse::ok(
             1,
             serde_json::json!({"ok":true})
-        ))));
-        assert!(!clipboard_accepted(&reply(IpcResponse::err(
+        )));
+        assert!(!clipboard_accepted(IpcResponse::err(
             1,
             -32602,
             "image too large"
-        ))));
-        assert!(!clipboard_accepted(&reply(IpcResponse::ok(
+        )));
+        assert!(!clipboard_accepted(IpcResponse::ok(
             1,
             serde_json::json!({"ok":false})
-        ))));
-        assert!(!clipboard_accepted(""));
+        )));
+        assert!(!clipboard_accepted(IpcResponse::ok(
+            1,
+            serde_json::Value::Null
+        )));
+        assert!(!set_wm_clipboard(
+            Some(&"a".repeat(vexel_protocol::ipc::MAX_IPC_REQUEST_BYTES)),
+            None
+        ));
     }
 
     #[test]

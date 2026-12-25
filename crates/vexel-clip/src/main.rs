@@ -2,9 +2,8 @@ mod store;
 mod thumb;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -30,10 +29,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{
-    app_config_display_path, ClipAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
-};
+use vexel_protocol::{app_config_display_path, ClipAppConfig, Theme};
 use vexel_ui::{
     send_desktop_notification, ui_layout_scale, Canvas, Color, IconPixmap, InputKey, KeyRepeater,
     ScrollbarMetrics, SettingRow, SettingsModalHit, SettingsModalState, TextAlign, TextEngine,
@@ -947,21 +943,6 @@ impl ClipApp {
     }
 }
 
-fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let line = serde_json::to_string(&req).ok()?;
-    writeln!(stream, "{line}").ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    resp.result.and_then(|v| serde_json::from_value(v).ok())
-}
-
 fn ingest_from_stdin(is_png: bool) {
     // Read one byte past the limit at most: a huge selection (a whole log file, a raw
     // photo) is rejected by the store anyway and must not be buffered in full first.
@@ -1435,7 +1416,7 @@ fn main() {
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
     layer.commit();
 
-    let theme = query_wm_theme().unwrap_or_else(|| {
+    let theme = vexel_ui::query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
 

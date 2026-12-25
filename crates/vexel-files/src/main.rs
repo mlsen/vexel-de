@@ -34,9 +34,8 @@ mod xdg_thumbs;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -72,10 +71,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{
-    app_config_display_path, FilesAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
-};
+use vexel_protocol::{app_config_display_path, FilesAppConfig, Theme};
 use vexel_ui::{
     query_wm_locale, ui_layout_scale, AxisInput, Canvas, InputKey, KeyRepeater, ModalFocus,
     ModalKey, ScrollAccumulator, ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState,
@@ -4323,7 +4319,7 @@ impl FilesApp {
     }
 
     fn sync_theme_from_wm(&mut self) {
-        if let Some(theme) = fetch_theme_from_wm() {
+        if let Some(theme) = vexel_ui::query_wm_theme() {
             if theme.meta.id != self.theme.meta.id
                 || theme.typography.ui_font != self.theme.typography.ui_font
                 || theme.typography.mono_font != self.theme.typography.mono_font
@@ -6094,22 +6090,8 @@ pub(crate) fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
     }
 }
 
-fn fetch_theme_from_wm() -> Option<Theme> {
-    let socket = default_socket_path();
-    let mut stream = UnixStream::connect(socket).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let payload = serde_json::to_string(&IpcRequest::new(1, IpcMethod::GetTheme)).ok()?;
-    writeln!(stream, "{payload}").ok()?;
-    stream.flush().ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&line).ok()?;
-    serde_json::from_value(resp.result?).ok()
-}
-
 fn load_initial_theme() -> Theme {
-    if let Some(t) = fetch_theme_from_wm() {
+    if let Some(t) = vexel_ui::query_wm_theme() {
         return t;
     }
     Theme::from_file("themes/catppuccin-frappe.toml").unwrap_or_else(|_| {

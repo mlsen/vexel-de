@@ -11,9 +11,7 @@ mod toolbar;
 mod ui;
 mod waker;
 
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,10 +44,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{
-    app_config_display_path, IpcMethod, IpcRequest, IpcResponse, Theme, ViewAppConfig,
-};
+use vexel_protocol::{app_config_display_path, Theme, ViewAppConfig};
 use vexel_ui::{
     query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, SettingRow, SettingsModalHit,
     SettingsModalState, TextEngine,
@@ -995,7 +990,7 @@ impl ViewApp {
     }
 
     fn sync_theme_from_wm(&mut self) {
-        if let Some(theme) = fetch_theme_from_wm() {
+        if let Some(theme) = vexel_ui::query_wm_theme() {
             if theme.meta.id != self.theme.meta.id
                 || theme.typography.ui_font != self.theme.typography.ui_font
                 || theme.typography.mono_font != self.theme.typography.mono_font
@@ -1885,22 +1880,8 @@ fn next_slide_at(shown: Instant, secs: u64, loading: bool) -> Option<Instant> {
     (!loading).then(|| shown + Duration::from_secs(secs.clamp(1, 60)))
 }
 
-fn fetch_theme_from_wm() -> Option<Theme> {
-    let socket = default_socket_path();
-    let mut stream = UnixStream::connect(socket).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let payload = serde_json::to_string(&IpcRequest::new(1, IpcMethod::GetTheme)).ok()?;
-    writeln!(stream, "{payload}").ok()?;
-    stream.flush().ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&line).ok()?;
-    serde_json::from_value(resp.result?).ok()
-}
-
 fn load_initial_theme() -> Theme {
-    if let Some(t) = fetch_theme_from_wm() {
+    if let Some(t) = vexel_ui::query_wm_theme() {
         return t;
     }
     Theme::from_file("themes/catppuccin-frappe.toml").unwrap_or_else(|_| {

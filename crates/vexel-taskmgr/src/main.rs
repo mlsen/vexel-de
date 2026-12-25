@@ -1,9 +1,7 @@
 mod metrics;
 mod ui;
 
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -29,8 +27,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
+use vexel_protocol::Theme;
 use vexel_ui::{
     query_wm_locale, Canvas, InputKey, KeyRepeater, ModalFocus, ModalKey, ScrollbarHit, TextEngine,
     TextInput, TextInputEvent,
@@ -665,7 +662,7 @@ impl TaskMgrApp {
         if !self.appearance.changed() {
             return;
         }
-        if let Some(theme) = query_wm_theme() {
+        if let Some(theme) = vexel_ui::query_wm_theme() {
             if theme.meta.id != self.theme.meta.id
                 || theme.typography.ui_font != self.theme.typography.ui_font
                 || theme.typography.mono_font != self.theme.typography.mono_font
@@ -834,21 +831,6 @@ fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
             }
         }
     }
-}
-
-fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let line = serde_json::to_string(&req).ok()?;
-    writeln!(stream, "{line}").ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    resp.result.and_then(|v| serde_json::from_value(v).ok())
 }
 
 impl CompositorHandler for TaskMgrApp {
@@ -1363,7 +1345,7 @@ fn main() {
     window.set_min_size(Some((580, 380)));
     window.commit();
 
-    let theme = query_wm_theme().unwrap_or_else(|| {
+    let theme = vexel_ui::query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
     let mut sampler = MetricsSampler::new();

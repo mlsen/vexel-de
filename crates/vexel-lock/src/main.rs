@@ -4,9 +4,7 @@ mod throttle;
 mod tz;
 mod waker;
 
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,8 +36,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{Appearance, IpcMethod, IpcRequest, IpcResponse, Theme};
+use vexel_protocol::{Appearance, IpcMethod, IpcRequest, Theme};
 use vexel_ui::{
     draw_spinner, render_theme_wallpaper, Canvas, Color, InputKey, KeyRepeater, TextAlign,
     TextEngine, TextInput, TextInputEvent, TextStyle, UiRect,
@@ -1019,21 +1016,6 @@ fn render_background(
     Some(canvas)
 }
 
-fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let line = serde_json::to_string(&req).ok()?;
-    writeln!(stream, "{line}").ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    resp.result.and_then(|v| serde_json::from_value(v).ok())
-}
-
 /// Precise wall-clock seconds (`time()` is coarse and can lag a few ms behind the
 /// `CLOCK_REALTIME` timerfd, which would show the old minute right at the boundary).
 fn unix_now() -> i64 {
@@ -1537,7 +1519,7 @@ fn main() {
     // Bind shm and load theme BEFORE acquiring ext-session-lock-v1 so any startup error
     // cannot leave the compositor permanently locked!
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
-    let theme = query_wm_theme().unwrap_or_else(|| {
+    let theme = vexel_ui::query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
     let session_lock_state = SessionLockState::new(&globals, &qh);
@@ -1874,33 +1856,17 @@ fn main() {
 }
 
 fn query_wm_keyboard_layout() -> Option<String> {
-    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(2, IpcMethod::GetKeyboardLayout);
-    let mut line = serde_json::to_string(&req).ok()?;
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
-    Some(info.active_short)
+    wm_keyboard_layout(IpcMethod::GetKeyboardLayout)
 }
 
 fn switch_wm_keyboard_layout() -> Option<String> {
-    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(3, IpcMethod::SwitchKeyboardLayout);
-    let mut line = serde_json::to_string(&req).ok()?;
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    wm_keyboard_layout(IpcMethod::SwitchKeyboardLayout)
+}
+
+fn wm_keyboard_layout(method: IpcMethod) -> Option<String> {
+    let resp = IpcRequest::new(2, method)
+        .send(Duration::from_millis(120))
+        .ok()?;
     let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
     Some(info.active_short)
 }

@@ -6,9 +6,7 @@ mod tabs;
 mod ui;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -35,10 +33,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{
-    app_config_display_path, EditAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
-};
+use vexel_protocol::{app_config_display_path, EditAppConfig, Theme};
 use vexel_ui::{
     query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
     ScrollAccumulator, ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine,
@@ -1462,21 +1457,6 @@ impl EditApp {
     }
 }
 
-fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let line = serde_json::to_string(&req).ok()?;
-    writeln!(stream, "{line}").ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    resp.result.and_then(|v| serde_json::from_value(v).ok())
-}
-
 impl CompositorHandler for EditApp {
     fn scale_factor_changed(
         &mut self,
@@ -2153,7 +2133,7 @@ fn main() {
     window.set_min_size(Some((520, 340)));
     window.commit();
 
-    let theme = query_wm_theme().unwrap_or_else(|| {
+    let theme = vexel_ui::query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
 
@@ -2278,7 +2258,7 @@ fn main() {
         }
 
         if app.appearance.changed() {
-            if let Some(t) = query_wm_theme() {
+            if let Some(t) = vexel_ui::query_wm_theme() {
                 if t.meta.id != app.theme.meta.id
                     || (t.typography.ui_scale - app.theme.typography.ui_scale).abs() > 0.01
                 {

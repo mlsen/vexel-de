@@ -7,9 +7,8 @@ mod renderer;
 mod settings;
 mod split;
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -47,10 +46,9 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
-    app_config_display_path, CursorStyle, FontConfig, IpcMethod, IpcRequest, IpcResponse,
-    PaneFocusKeys, PaneResizeKeys, TermAppConfig, TerminalConfig, Theme, VexelConfig,
+    app_config_display_path, CursorStyle, FontConfig, PaneFocusKeys, PaneResizeKeys, TermAppConfig,
+    TerminalConfig, Theme, VexelConfig,
 };
 use vexel_ui::{
     query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
@@ -1305,7 +1303,7 @@ impl TermApp {
         let mut metrics_changed = false;
         let mut palette_changed = false;
 
-        if let Some(mut theme) = fetch_theme_from_wm() {
+        if let Some(mut theme) = vexel_ui::query_wm_theme() {
             apply_fonts_override(&mut theme, &self.fonts_cfg);
             let font_changed = theme.typography.mono_font != self.theme.typography.mono_font
                 || theme.typography.ui_font != self.theme.typography.ui_font;
@@ -1328,7 +1326,7 @@ impl TermApp {
                 self.fonts_cfg = new_fonts;
                 let prev_mono = self.theme.typography.mono_font.clone();
                 let prev_ui = self.theme.typography.ui_font.clone();
-                if let Some(mut fresh) = fetch_theme_from_wm() {
+                if let Some(mut fresh) = vexel_ui::query_wm_theme() {
                     apply_fonts_override(&mut fresh, &self.fonts_cfg);
                     self.theme = fresh;
                 } else {
@@ -3447,20 +3445,6 @@ fn open_url(url: &str) {
     }
 }
 
-fn fetch_theme_from_wm() -> Option<Theme> {
-    let socket = default_socket_path();
-    let mut stream = UnixStream::connect(socket).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let payload = serde_json::to_string(&IpcRequest::new(1, IpcMethod::GetTheme)).ok()?;
-    writeln!(stream, "{payload}").ok()?;
-    stream.flush().ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&line).ok()?;
-    serde_json::from_value(resp.result?).ok()
-}
-
 fn user_config_path() -> Option<PathBuf> {
     vexel_protocol::user_config_path()
 }
@@ -3524,7 +3508,7 @@ fn load_user_config_if_modified(
 }
 
 fn load_initial_theme() -> Theme {
-    if let Some(t) = fetch_theme_from_wm() {
+    if let Some(t) = vexel_ui::query_wm_theme() {
         return t;
     }
     Theme::from_file("themes/catppuccin-frappe.toml").unwrap_or_else(|_| {
