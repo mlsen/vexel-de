@@ -294,6 +294,19 @@ impl TextInput {
         self.text.get(s..e)
     }
 
+    fn erase_range(&mut self, start: usize, end: usize) {
+        // Deleting or replacing the entire password starts a new value. Clear
+        // the old bytes and reset visibility just like an explicit reset.
+        if self.masked && start == 0 && end == self.text.len() {
+            self.clear();
+            return;
+        }
+        self.text.replace_range(start..end, "");
+        self.cursor = start;
+        self.anchor = None;
+        self.touch();
+    }
+
     /// Deletes the selected text. Every edit goes through here first, and the anchor is
     /// gone afterwards even if nothing was selected (Shift+Right at the end of the text):
     /// it would point into text the edit is about to change.
@@ -301,9 +314,7 @@ impl TextInput {
         let selected = self.selected_range();
         self.anchor = None;
         if let Some((start, end)) = selected {
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            self.touch();
+            self.erase_range(start, end);
             true
         } else {
             false
@@ -336,9 +347,7 @@ impl TextInput {
             return false;
         }
         let prev = self.prev_char_boundary(self.cursor);
-        self.text.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
-        self.touch();
+        self.erase_range(prev, self.cursor);
         true
     }
 
@@ -350,8 +359,7 @@ impl TextInput {
             return false;
         }
         let next = self.next_char_boundary(self.cursor);
-        self.text.replace_range(self.cursor..next, "");
-        self.touch();
+        self.erase_range(self.cursor, next);
         true
     }
 
@@ -363,9 +371,7 @@ impl TextInput {
             return false;
         }
         let target = self.prev_word_boundary(self.cursor);
-        self.text.replace_range(target..self.cursor, "");
-        self.cursor = target;
-        self.touch();
+        self.erase_range(target, self.cursor);
         true
     }
 
@@ -377,8 +383,7 @@ impl TextInput {
             return false;
         }
         let target = self.next_word_boundary(self.cursor);
-        self.text.replace_range(self.cursor..target, "");
-        self.touch();
+        self.erase_range(self.cursor, target);
         true
     }
 
@@ -393,10 +398,7 @@ impl TextInput {
         if self.cursor == 0 {
             return false;
         }
-        self.text.replace_range(0..self.cursor, "");
-        self.cursor = 0;
-        self.anchor = None;
-        self.touch();
+        self.erase_range(0, self.cursor);
         true
     }
 
@@ -404,9 +406,7 @@ impl TextInput {
         if self.cursor >= self.text.len() {
             return false;
         }
-        self.text.truncate(self.cursor);
-        self.anchor = None;
-        self.touch();
+        self.erase_range(self.cursor, self.text.len());
         true
     }
 
@@ -1845,6 +1845,45 @@ mod tests {
         password.set_text("replacement");
         assert!(!password.revealed);
         assert!(!format!("{password:?}").contains("replacement"));
+    }
+
+    #[test]
+    fn deleting_the_whole_password_hides_the_next_value() {
+        let revealed = || {
+            let mut password = TextInput::new_password();
+            password.set_text("ä");
+            password.toggle_reveal();
+            password
+        };
+        for edit in [
+            TextInput::backspace,
+            TextInput::delete_word_backward,
+            TextInput::delete_forward,
+            TextInput::delete_word_forward,
+            TextInput::delete_to_end,
+        ] {
+            let mut password = revealed();
+            if !edit(&mut password) {
+                password.move_home(false);
+                assert!(edit(&mut password));
+            }
+            assert!(password.is_empty());
+            password.insert_str("new");
+            password.select_all();
+            assert!(!password.revealed);
+            assert!(!password.can_copy());
+        }
+
+        let mut password = revealed();
+        password.insert_str("x");
+        password.backspace();
+        assert!(
+            password.revealed,
+            "a partial edit keeps the chosen visibility"
+        );
+        password.select_all();
+        assert!(password.paste_text("replacement"));
+        assert!(!password.revealed);
     }
 
     #[test]
