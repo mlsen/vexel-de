@@ -195,16 +195,9 @@ impl BackupWorker {
                             let _ = events.send(BackupEvent::SetUp(result));
                             None
                         }
-                        BackupCmd::Schedule(enabled, interval) => Config::load(&paths)
-                            .and_then(|config| {
-                                Config {
-                                    enabled,
-                                    interval,
-                                    ..config
-                                }
-                                .save(&paths)
-                            })
-                            .err(),
+                        BackupCmd::Schedule(enabled, interval) => {
+                            vexel_backup::schedule(&paths, enabled, interval).err()
+                        }
                         BackupCmd::Run(_) if run_started => continue,
                         BackupCmd::Run(done) => {
                             run_started = true;
