@@ -454,6 +454,19 @@ impl ClipStore {
         let store = Self::load_from(here, other)?;
         let moving = previous.persist_history != next.persist_history;
         let (target, old) = if moving { (other, here) } else { (here, other) };
+        // Check before publishing or deleting anything. Once the first old PNG
+        // has been removed a failed migration can no longer be rolled back.
+        if moving
+            && store
+                .image_paths()
+                .any(|path| path.parent() == Some(&old.images))
+        {
+            let dir = std::ffi::CString::new(old.images.as_os_str().as_encoded_bytes())?;
+            // SAFETY: dir is a NUL-terminated path, valid for the duration of access(2).
+            if unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         save(next)?;
         let result = store.edit(target, old, moving, |s| {
             s.apply_history_limit(next.max_history);
@@ -969,6 +982,32 @@ mod tests {
         assert!(ClipStore::configure_at(from, to, &previous, &next, |_| Ok(())).is_err());
         assert!(!to.file.exists());
         assert!(from.file.exists());
+    }
+
+    #[test]
+    fn disabling_persistence_cannot_leave_pictures_in_a_read_only_directory() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can still remove files here
+        }
+        let places = TwoPlaces::new("readonly-images");
+        let (from, to) = (&places.disk, &places.session);
+        let mut store = ClipStore {
+            next_id: 8,
+            entries: vec![image_entry(from, 7, b"private")],
+        };
+        store.save_to(from, to, false).unwrap();
+        let next = ClipAppConfig {
+            persist_history: false,
+            ..Default::default()
+        };
+        fs::set_permissions(&from.images, fs::Permissions::from_mode(0o500)).unwrap();
+        let result =
+            ClipStore::configure_at(from, to, &ClipAppConfig::default(), &next, |_| Ok(()));
+        fs::set_permissions(&from.images, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert!(from.file.exists());
+        assert!(from.images.join("clip-7.png").exists());
+        assert!(!to.file.exists());
     }
 
     #[test]
