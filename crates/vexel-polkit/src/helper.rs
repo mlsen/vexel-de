@@ -415,7 +415,8 @@ mod tests {
     #[test]
     fn the_time_limit_counts_the_silence_not_the_whole_conversation() {
         use std::os::fd::AsRawFd;
-        let (client, mut server) = UnixStream::pair().expect("unix socket pair");
+        // TimeoutPipeReader wraps the helper process's stdout pipe.
+        let (client, mut server) = std::io::pipe().expect("helper pipe");
         let mut reader = TimeoutPipeReader {
             fd: client.as_raw_fd(),
             inner: client,
