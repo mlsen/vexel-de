@@ -60,9 +60,45 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(fail)?;
-    file.write_all(text.as_bytes()).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    fs::rename(&tmp, path).map_err(fail)
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+        .map_err(fail)
+}
+
+/// Keep the old inode alongside a file replaced by rename, until the other setup
+/// files have also been saved. Rolling back must work even when the drive is full.
+pub(crate) fn with_rollback(
+    path: &Path,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let old = path.with_added_extension(format!("previous-{}", std::process::id()));
+    let existed = match fs::hard_link(path, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let result = change();
+    if let Err(error) = &result {
+        let restore = if existed {
+            fs::rename(&old, path)
+        } else {
+            fs::remove_file(path)
+        };
+        if let Err(e) = restore {
+            if existed || e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("{error}\n{}: {e}", old.display()));
+            }
+        }
+    }
+    if existed {
+        // Also after a no-op rename when the original was never replaced.
+        let _ = fs::remove_file(old);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -160,6 +160,53 @@ fn a_broken_config_is_not_taken_for_none() {
 }
 
 #[test]
+fn failed_target_change_preserves_password_config_and_history() {
+    let sandbox = Sandbox::new("target-change");
+    let paths = &sandbox.paths;
+    let old = Config {
+        target: Some(Target::Folder(sandbox.drive())),
+        ..Config::default()
+    };
+    let history = State {
+        last_success: Some(123),
+        ..State::default()
+    };
+    let new = Target::parse("nas:backups").unwrap();
+    let key = paths.key.with_extension("key.new");
+    for existing in [false, true] {
+        if existing {
+            old.save(paths).unwrap();
+            history.save(paths).unwrap();
+            config::write_private(&paths.key, "old password").unwrap();
+        }
+        for fail in [&paths.config, &paths.state] {
+            // Simulate a failure writing the second or third file.
+            let tmp = fail.with_added_extension("tmp");
+            fs::create_dir_all(&tmp).unwrap();
+            config::write_private(&key, "new password").unwrap();
+            assert!(remember_target(paths, new.clone(), &key).is_err());
+            fs::remove_dir(&tmp).unwrap();
+            if existing {
+                assert_eq!(Config::load(paths).unwrap(), old);
+                assert_eq!(fs::read_to_string(&paths.key).unwrap(), "old password");
+                assert_eq!(State::load(paths), history);
+            } else {
+                assert!(!paths.key.exists() && !paths.config.exists() && !paths.state.exists());
+            }
+        }
+    }
+    config::write_private(&key, "new password").unwrap();
+    remember_target(paths, new.clone(), &key).unwrap();
+    assert_eq!(Config::load(paths).unwrap().target, Some(new));
+    assert_eq!(fs::read_to_string(&paths.key).unwrap(), "new password");
+    assert_eq!(State::load(paths).last_success, None);
+    assert_eq!(
+        fs::read_dir(paths.key.parent().unwrap()).unwrap().count(),
+        2
+    );
+}
+
+#[test]
 fn an_unusable_lock_is_not_a_running_backup() {
     let sandbox = Sandbox::new("bad-lock");
     let paths = &sandbox.paths;

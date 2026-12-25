@@ -203,24 +203,34 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
     // Kept beside the current one until everything worked.
     let key = paths.key.with_extension("key.new");
     config::write_private(&key, password)?;
-    let result = Restic::new(paths, &target, &key).open_or_create();
-    if let Err(failure) = result {
+    let result = Restic::new(paths, &target, &key)
+        .open_or_create()
+        .map_err(|failure| failure.message(&target))
+        .and_then(|()| remember_target(paths, target, &key));
+    if result.is_err() {
         let _ = fs::remove_file(&key);
-        return Err(failure.message(&target));
     }
+    result
+}
+
+fn remember_target(paths: &Paths, target: Target, key: &Path) -> Result<(), String> {
     let _changes = config_lock(paths)?;
     let config = Config {
         enabled: true,
         target: Some(target),
         ..Config::load(paths)?
     };
-    fs::rename(&key, &paths.key).map_err(|e| e.to_string())?;
-    config.save(paths)?;
-    State {
-        set_up: Some(now()),
-        ..State::default()
-    }
-    .save(paths)
+    config::with_rollback(&paths.key, || {
+        fs::rename(key, &paths.key).map_err(|e| e.to_string())?;
+        config::with_rollback(&paths.config, || {
+            config.save(paths)?;
+            State {
+                set_up: Some(now()),
+                ..State::default()
+            }
+            .save(paths)
+        })
+    })
 }
 
 /// Makes a backup; with `if_due` only when the chosen time has passed.
