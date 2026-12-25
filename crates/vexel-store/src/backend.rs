@@ -559,8 +559,11 @@ impl StoreWorker {
                         }
                         WorkerCmd::Remove(package) => {
                             let (res, list) = run_nix_profile_remove(&package, &evt_tx);
-                            let count = list.len();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
+                            let count = list.map(|list| {
+                                let count = list.len();
+                                send_evt(&evt_tx, &wake_tx, WorkerEvent::installed(list));
+                                count
+                            });
                             match res {
                                 Ok(trouble) => {
                                     notify_shell_apps_changed();
@@ -586,11 +589,13 @@ impl StoreWorker {
                                     );
                                 }
                             }
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
-                            );
+                            if let Some(count) = count {
+                                send_evt(
+                                    &evt_tx,
+                                    &wake_tx,
+                                    WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                                );
+                            }
                         }
                         WorkerCmd::RunOnce(attr) => match run_nix_once(&attr, &evt_tx) {
                             Ok(()) => {
@@ -1519,7 +1524,7 @@ fn run_nix_profile_remove(
     evt_tx: &Sender<WorkerEvent>,
 ) -> (
     Result<Option<SwitchTrouble>, String>,
-    Vec<InstalledProfilePkg>,
+    Option<Vec<InstalledProfilePkg>>,
 ) {
     // The same package can be installed both system-wide and in the user profile.
     // Only the explicit managed row authorizes a system rebuild.
@@ -1536,10 +1541,10 @@ fn run_nix_profile_remove(
             },
             evt_tx,
         );
-        let list = query_profile_list();
+        let list = checked_profile_list().ok();
         return (res, list);
     }
-    let (res, list) = remove_profile_entry(package, query_profile_list, |key| {
+    let (res, list) = remove_profile_entry(package, checked_profile_list, |key| {
         run_nix_streaming(&["profile", "remove", "--", key], evt_tx)
     });
     (res.map(|()| None), list)
@@ -1550,19 +1555,29 @@ fn run_nix_profile_remove(
 /// remove a second, unrelated entry from another flake.
 fn remove_profile_entry(
     package: &InstalledProfilePkg,
-    mut query: impl FnMut() -> Vec<InstalledProfilePkg>,
+    mut query: impl FnMut() -> Result<Vec<InstalledProfilePkg>, String>,
     remove: impl FnOnce(&str) -> Result<(), String>,
-) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
-    let before = query();
+) -> (Result<(), String>, Option<Vec<InstalledProfilePkg>>) {
+    let before = match query() {
+        Ok(list) => list,
+        Err(e) => return (Err(e), None),
+    };
     if !before.contains(package) {
-        return (Err(vexel_i18n::t("store.err.profile_changed")), before);
+        return (
+            Err(vexel_i18n::t("store.err.profile_changed")),
+            Some(before),
+        );
     }
     let result = remove(&package.element_key);
-    let after = query();
+    // An unreadable profile is not evidence that the entry disappeared.
+    let after = match query() {
+        Ok(list) => list,
+        Err(e) => return (result.and(Err(e)), None),
+    };
     if result.is_ok() && after.contains(package) {
-        return (Err(vexel_i18n::t("store.err.remove_failed")), after);
+        return (Err(vexel_i18n::t("store.err.remove_failed")), Some(after));
     }
-    (result, after)
+    (result, Some(after))
 }
 
 fn is_unfree_err(err: &str) -> bool {
@@ -3175,6 +3190,20 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_profiles_neither_authorize_removal_nor_confirm_success() {
+        let list =
+            parse_nix_profile_list_json(r#"{"elements":{"first":{"storePaths":["/first"]}}}"#)
+                .unwrap();
+        let package = &list[0];
+        let failed = || Err("read failed".to_owned());
+        let before = remove_profile_entry(package, failed, |_| panic!("no profile"));
+        assert_eq!(before, (Err("read failed".into()), None));
+        let mut queries = [Ok(list.clone()), failed()].into_iter();
+        let after = remove_profile_entry(package, || queries.next().unwrap(), |_| Ok(()));
+        assert_eq!(after, (Err("read failed".into()), None));
+    }
+
+    #[test]
     fn removing_one_profile_entry_never_retries_with_a_sibling_or_a_reused_key() {
         let list = parse_nix_profile_list_json(
             r#"{"elements":{
@@ -3187,22 +3216,22 @@ mod tests {
         let mut queries = [list.clone(), vec![list[1].clone()]].into_iter();
         let (result, remaining) = remove_profile_entry(
             first,
-            || queries.next().unwrap(),
+            || Ok(queries.next().unwrap()),
             |id| {
                 assert_eq!(id, "first");
                 Ok(())
             },
         );
         result.unwrap();
-        assert_eq!(remaining, list[1..]);
+        assert_eq!(remaining.unwrap(), list[1..]);
         let mut changed = first.clone();
         changed.store_path = "/different".into();
         assert!(
-            remove_profile_entry(first, || vec![changed.clone()], |_| panic!("stale key"))
+            remove_profile_entry(first, || Ok(vec![changed.clone()]), |_| panic!("stale key"))
                 .0
                 .is_err()
         );
-        assert!(remove_profile_entry(first, || list.clone(), |_| Ok(()))
+        assert!(remove_profile_entry(first, || Ok(list.clone()), |_| Ok(()))
             .0
             .is_err());
         let mut managed = first.clone();
