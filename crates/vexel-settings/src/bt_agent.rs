@@ -386,10 +386,10 @@ mod tests {
     //! private peer-to-peer D-Bus connection and plays the device's side of each pairing
     //! method by calling the agent back, the way BlueZ does.
 
-    use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
     use zbus::blocking::connection::Builder;
+    use zbus::connection::socket::Channel;
 
     use super::*;
 
@@ -631,41 +631,38 @@ mod tests {
     }
 
     fn run_with(script: Script, ui: Ui, before: impl FnOnce(&PairControl)) -> Outcome {
-        let (bluez_end, our_end) = UnixStream::pair().unwrap();
+        let (bluez_end, our_end) = Channel::pair();
         let log: Log = Arc::default();
         let device_cancel = PairControl::default();
         let guid = zbus::Guid::generate();
 
         let (server_log, server_script, server_cancel) =
             (log.clone(), script.clone(), device_cancel.clone());
-        let server = std::thread::spawn(move || {
-            Builder::async_io_unix_stream(bluez_end)
-                .server(guid)
-                .unwrap()
-                .p2p()
-                .serve_at("/", zbus::fdo::ObjectManager)
-                .unwrap()
-                .serve_at("/org/bluez", FakeManager(server_log.clone()))
-                .unwrap()
-                .serve_at(
-                    DEVICE_PATH,
-                    FakeDevice {
-                        script: server_script,
-                        log: server_log,
-                        trusted: false,
-                        cancel: server_cancel,
-                    },
-                )
-                .unwrap()
-                .build()
-                .unwrap()
-        });
-        let conn = Builder::async_io_unix_stream(our_end)
+        let bluez = Builder::authenticated_socket(bluez_end, guid.clone())
+            .unwrap()
+            .p2p()
+            .serve_at("/", zbus::fdo::ObjectManager)
+            .unwrap()
+            .serve_at("/org/bluez", FakeManager(server_log.clone()))
+            .unwrap()
+            .serve_at(
+                DEVICE_PATH,
+                FakeDevice {
+                    script: server_script,
+                    log: server_log,
+                    trusted: false,
+                    cancel: server_cancel,
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let conn = Builder::authenticated_socket(our_end, guid)
+            .unwrap()
             .p2p()
             .method_timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        let bluez = server.join().unwrap();
 
         let ctl = PairControl::default();
         ctl.reset();
@@ -868,23 +865,20 @@ mod tests {
 
     #[test]
     fn unknown_device_is_reported() {
-        let (bluez_end, our_end) = UnixStream::pair().unwrap();
+        let (bluez_end, our_end) = Channel::pair();
         let guid = zbus::Guid::generate();
-        let server = std::thread::spawn(move || {
-            Builder::async_io_unix_stream(bluez_end)
-                .server(guid)
-                .unwrap()
-                .p2p()
-                .serve_at("/", zbus::fdo::ObjectManager)
-                .unwrap()
-                .build()
-                .unwrap()
-        });
-        let conn = Builder::async_io_unix_stream(our_end)
+        let _bluez = Builder::authenticated_socket(bluez_end, guid.clone())
+            .unwrap()
+            .p2p()
+            .serve_at("/", zbus::fdo::ObjectManager)
+            .unwrap()
+            .build()
+            .unwrap();
+        let conn = Builder::authenticated_socket(our_end, guid)
+            .unwrap()
             .p2p()
             .build()
             .unwrap();
-        let _bluez = server.join().unwrap();
         let notify: Notify = Arc::new(|_| {});
         assert_eq!(
             pair_device_on(&conn, MAC, notify, &PairControl::default()),

@@ -1,9 +1,8 @@
 //! No VPN is involved here: a stand-in for NetworkManager answers on a private peer-to-peer
 //! D-Bus connection and asks the agent for secrets in the steps the real one takes.
 
-use std::os::unix::net::UnixStream;
-
 use zbus::blocking::connection::Builder;
+use zbus::connection::socket::Channel;
 use zbus::object_server::SignalEmitter;
 
 use super::*;
@@ -247,7 +246,7 @@ struct Setup {
 }
 
 fn network_manager(server: Server, settings: Settings, secrets: &[(&str, &str)]) -> Setup {
-    let (nm_end, our_end) = UnixStream::pair().unwrap();
+    let (nm_end, our_end) = Channel::pair();
     let state: State = Arc::new(Mutex::new(Shared {
         settings,
         secrets: secrets
@@ -258,13 +257,12 @@ fn network_manager(server: Server, settings: Settings, secrets: &[(&str, &str)])
     }));
     let guid = zbus::Guid::generate();
     let served = state.clone();
-    let nm = std::thread::spawn(move || {
+    let nm = {
         let manager = FakeManager {
             state: served.clone(),
             server,
         };
-        Builder::async_io_unix_stream(nm_end)
-            .server(guid)
+        Builder::authenticated_socket(nm_end, guid.clone())
             .unwrap()
             .p2p()
             .serve_at(NM_PATH, manager)
@@ -277,15 +275,16 @@ fn network_manager(server: Server, settings: Settings, secrets: &[(&str, &str)])
             .unwrap()
             .build()
             .unwrap()
-    });
-    let conn = Builder::async_io_unix_stream(our_end)
+    };
+    let conn = Builder::authenticated_socket(our_end, guid)
+        .unwrap()
         .p2p()
         .method_timeout(Duration::from_secs(10))
         .build()
         .unwrap();
     Setup {
         conn,
-        _nm: nm.join().unwrap(),
+        _nm: nm,
         state,
     }
 }
