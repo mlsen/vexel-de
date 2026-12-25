@@ -183,8 +183,9 @@ pub enum WorkerEvent {
     UpdatesChecked(crate::updates::UpdateCheckReport),
     FirmwareChecked(crate::firmware::FirmwareStatus),
     SearchResults {
+        query: String,
         results: Vec<PackageEntry>,
-        used_fallback: bool,
+        fallback_error: Option<String>,
     },
     TaskStarted(String),
     TaskLog(String),
@@ -416,46 +417,27 @@ impl StoreWorker {
                                     &[("query", &trimmed)],
                                 )),
                             );
-                            match search_nixpkgs(&trimmed) {
-                                Ok(results) => {
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::SearchResults {
-                                            results,
-                                            used_fallback: false,
-                                        },
-                                    );
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: true,
-                                            message: String::new(),
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    let fallback = search_curated(&trimmed);
-                                    send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskLog(err));
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::SearchResults {
-                                            results: fallback,
-                                            used_fallback: true,
-                                        },
-                                    );
-                                    send_evt(
-                                        &evt_tx,
-                                        &wake_tx,
-                                        WorkerEvent::TaskFinished {
-                                            ok: true,
-                                            message: vexel_i18n::t("store.status.search_fallback"),
-                                        },
-                                    );
-                                }
-                            }
+                            let (results, fallback_error) = match search_nixpkgs(&trimmed) {
+                                Ok(results) => (results, None),
+                                Err(err) => (search_curated(&trimmed), Some(err)),
+                            };
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SearchResults {
+                                    query: trimmed,
+                                    results,
+                                    fallback_error,
+                                },
+                            );
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskFinished {
+                                    ok: true,
+                                    message: String::new(),
+                                },
+                            );
                         }
                         WorkerCmd::Install(attr) => {
                             let label =

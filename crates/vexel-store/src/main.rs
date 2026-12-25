@@ -83,6 +83,34 @@ enum SbDrag {
     Log { grab_offset_y: f32 },
 }
 
+/// A search can finish after the user edits or clears the field, or changes
+/// tabs. Never show (or act on) the packages of a different query.
+#[derive(Default)]
+struct CatalogSearch {
+    query: String,
+    results: Vec<PackageEntry>,
+    fallback: bool,
+    manual_pending: bool,
+}
+
+impl CatalogSearch {
+    fn text_changed(&mut self, text: &str) {
+        self.manual_pending = false;
+        if self.query != text {
+            *self = Self::default();
+        }
+    }
+
+    fn complete(&mut self, query: &str, results: Vec<PackageEntry>, fallback: bool) -> bool {
+        if query != self.query || query.is_empty() {
+            return false;
+        }
+        self.results = results;
+        self.fallback = fallback;
+        true
+    }
+}
+
 struct StoreApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -107,16 +135,14 @@ struct StoreApp {
     category: Category,
     search_input: TextInput,
     search_debounce: Option<Instant>,
-    last_searched_query: String,
+    search: CatalogSearch,
 
     curated: Vec<PackageEntry>,
-    search_results: Vec<PackageEntry>,
     installed_profile: Vec<InstalledProfilePkg>,
     sys_bins: HashSet<String>,
     sys_info: NixSystemInfo,
     update_report: Option<updates::UpdateCheckReport>,
     firmware: firmware::FirmwareStatus,
-    last_search_fallback: bool,
 
     visible_packages: Vec<PackageEntry>,
     selected: Option<usize>,
@@ -221,7 +247,7 @@ impl StoreApp {
                 })
                 .cloned()
                 .collect(),
-            StoreTab::Search => self.search_results.clone(),
+            StoreTab::Search => self.search.results.clone(),
             StoreTab::Installed => self
                 .installed_profile
                 .iter()
@@ -289,7 +315,7 @@ impl StoreApp {
         self.search_debounce = None;
         let q = self.search_input.text().trim().to_string();
         if q.is_empty() {
-            self.last_searched_query.clear();
+            self.search = CatalogSearch::default();
             if self.tab == StoreTab::Search {
                 self.tab = StoreTab::Discover;
             }
@@ -300,7 +326,15 @@ impl StoreApp {
         if asked {
             self.search_input.focused = false;
         }
-        self.last_searched_query = q.clone();
+        self.search.text_changed(&q);
+        self.rebuild_visible_packages();
+        if self.busy_label.is_some() {
+            // Explicit submissions, including a one-letter query, wait for
+            // the running job. Repeated Enter does not enqueue duplicates.
+            self.search.manual_pending = asked && self.search.query != q;
+            return;
+        }
+        self.search.query = q.clone();
         // A search that starts by itself, say right after a failed install, must not wipe
         // away how that ended.
         if asked {
@@ -309,6 +343,7 @@ impl StoreApp {
         if asked || !self.status_is_err {
             self.clear_logs();
         }
+        self.busy_label = Some(vexel_i18n::tf("store.status.searching", &[("query", &q)]));
         self.worker.send(WorkerCmd::Search(q));
         self.dirty = true;
     }
@@ -316,29 +351,27 @@ impl StoreApp {
     /// Starts the search that is still missing for the typed text, unless something runs:
     /// then its end does.
     fn catch_up_search(&mut self) {
-        if self.tab == StoreTab::Search
-            && self.busy_label.is_none()
-            && self.search_debounce.is_none()
-            && search_is_due(self.search_input.text().trim(), &self.last_searched_query)
+        if self.tab != StoreTab::Search || self.busy_label.is_some() {
+            return;
+        }
+        if self.search.manual_pending {
+            self.trigger_search(true);
+        } else if self.search_debounce.is_none()
+            && search_is_due(self.search_input.text().trim(), &self.search.query)
         {
             self.search_debounce = Some(Instant::now());
         }
     }
 
     fn on_search_text_changed(&mut self) {
-        let q = self.search_input.text().trim().to_string();
-        if self.tab == StoreTab::Discover || self.tab == StoreTab::Installed {
+        let q = self.search_input.text().trim();
+        self.search.text_changed(q);
+        self.search_debounce = (self.tab == StoreTab::Search
+            && search_is_due(q, &self.search.query))
+        .then(|| Instant::now() + Duration::from_millis(420));
+        if self.tab != StoreTab::System {
             self.scroll_row = 0;
             self.rebuild_visible_packages();
-        } else if self.tab == StoreTab::Search {
-            if q.is_empty() {
-                self.search_debounce = None;
-                self.search_results.clear();
-                self.last_searched_query.clear();
-                self.rebuild_visible_packages();
-            } else if search_is_due(&q, &self.last_searched_query) {
-                self.search_debounce = Some(Instant::now() + Duration::from_millis(420));
-            }
         }
         self.dirty = true;
     }
@@ -422,12 +455,7 @@ impl StoreApp {
             StoreHit::SearchClear => {
                 self.search_input.clear();
                 self.search_input.focused = true;
-                self.search_debounce = None;
-                self.last_searched_query.clear();
-                if self.tab == StoreTab::Search {
-                    self.search_results.clear();
-                }
-                self.rebuild_visible_packages();
+                self.on_search_text_changed();
             }
             StoreHit::RunSearch => {
                 self.trigger_search(true);
@@ -613,16 +641,22 @@ impl StoreApp {
                     self.dirty = true;
                 }
                 WorkerEvent::SearchResults {
+                    query,
                     results,
-                    used_fallback,
+                    fallback_error,
                 } => {
-                    self.search_results = results;
-                    self.last_search_fallback = used_fallback;
-                    self.selected = if self.search_results.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    };
+                    if !self
+                        .search
+                        .complete(&query, results, fallback_error.is_some())
+                        || self.tab != StoreTab::Search
+                    {
+                        continue;
+                    }
+                    if let Some(err) = fallback_error {
+                        self.push_log(err);
+                    }
+                    self.selected = None;
+                    self.hovered = None;
                     self.scroll_row = 0;
                     self.rebuild_visible_packages();
                 }
@@ -964,7 +998,7 @@ impl StoreApp {
             log_scroll: self.log_scroll,
             status_msg: &self.status_msg,
             status_is_err: self.status_is_err,
-            last_search_fallback: self.last_search_fallback,
+            last_search_fallback: self.search.fallback,
             list_sb_hovered: self.list_sb_hovered,
             list_sb_dragging: matches!(self.sb_drag, Some(SbDrag::List { .. })),
             log_sb_hovered: self.log_sb_hovered,
@@ -1008,7 +1042,7 @@ impl StoreApp {
 /// Whether the text in the search field needs a new search by itself. Enter also searches
 /// for a single letter.
 fn search_is_due(typed: &str, last_searched: &str) -> bool {
-    typed.len() >= 2 && typed != last_searched
+    typed.chars().nth(1).is_some() && typed != last_searched
 }
 
 /// After the window is closed: lets an install, update or the like come to its end, because
@@ -1610,16 +1644,14 @@ fn main() {
         category: Category::All,
         search_input: TextInput::new(),
         search_debounce: None,
-        last_searched_query: String::new(),
+        search: CatalogSearch::default(),
 
         curated,
-        search_results: Vec::new(),
         installed_profile: Vec::new(),
         sys_bins,
         sys_info: NixSystemInfo::default(),
         update_report: updates::load_cached_report(),
         firmware: firmware::FirmwareStatus::Unknown,
-        last_search_fallback: false,
 
         visible_packages: Vec::new(),
         selected: Some(0),
@@ -1797,5 +1829,25 @@ mod tests {
         // Cleared, or too short to search without Enter.
         assert!(!search_is_due("", "fire"));
         assert!(!search_is_due("f", "fire"));
+        assert!(!search_is_due("ü", "fire"));
+    }
+
+    #[test]
+    fn late_search_results_do_not_restore_cleared_or_superseded_packages() {
+        let mut search = CatalogSearch {
+            query: "fire".into(),
+            ..CatalogSearch::default()
+        };
+        assert!(search.complete("fire", curated_catalog(), true));
+        assert!(!search.results.is_empty());
+        search.text_changed("f");
+        assert!(search.results.is_empty());
+        assert!(!search.fallback);
+        assert!(!search.complete("fire", curated_catalog(), true));
+        search.query = "fd".into();
+        assert!(!search.complete("fire", curated_catalog(), true));
+        search.text_changed("");
+        assert!(!search.complete("fd", curated_catalog(), true));
+        assert!(search.results.is_empty() && !search.fallback);
     }
 }
