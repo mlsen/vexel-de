@@ -2210,6 +2210,8 @@ err_no_restic = "The program restic is not installed."
 err_ssh_key = "The server refuses the login. Your SSH key has to be stored there (ssh-copy-id)."
 notice_missing = "No backup for days"
 notice_failed = "Backup failed"
+notice_incomplete = "Backup incomplete"
+err_incomplete = "Some files could not be read. The other files were backed up."
 cli_password = "Password for the backup:"
 
 [settings.backup]

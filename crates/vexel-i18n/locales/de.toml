@@ -2210,6 +2210,8 @@ err_no_restic = "Das Programm restic ist nicht installiert."
 err_ssh_key = "Der Server lässt die Anmeldung nicht zu. Dein SSH-Schlüssel muss dort hinterlegt sein (ssh-copy-id)."
 notice_missing = "Seit Tagen keine Sicherung"
 notice_failed = "Sicherung fehlgeschlagen"
+notice_incomplete = "Sicherung unvollständig"
+err_incomplete = "Einige Dateien konnten nicht gelesen werden. Die übrigen Dateien wurden gesichert."
 cli_password = "Passwort für die Sicherung:"
 
 [settings.backup]
