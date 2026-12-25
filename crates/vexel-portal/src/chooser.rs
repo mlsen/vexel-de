@@ -271,48 +271,67 @@ pub fn decode_file_names(files: &[Vec<u8>]) -> Vec<OsString> {
         .collect()
 }
 
-/// `name`, or `stem (2).ext`, `stem (3).ext`, … — the first one `taken` says is free.
-pub fn unique_name(name: &OsStr, taken: impl Fn(&OsStr) -> bool) -> OsString {
-    if !taken(name) {
-        return name.to_os_string();
+/// Fit a collision suffix into the destination filesystem's byte limit. Keep the
+/// extension when possible and never split a UTF-8 character in a valid name.
+fn numbered_name(name: &OsStr, n: usize, max: usize) -> std::io::Result<OsString> {
+    if n == 1 && name.len() <= max {
+        return Ok(name.to_owned());
     }
-    // Built from bytes: non-UTF-8 names keep their bytes.
+    let suffix = if n == 1 {
+        String::new()
+    } else {
+        format!(" ({n})")
+    };
+    let room = max
+        .checked_sub(suffix.len())
+        .filter(|&n| n >= 4)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
     let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name).as_bytes();
-    let ext = path.extension().map(OsStr::as_bytes);
-    (2..)
-        .map(|n| {
-            let mut candidate = stem.to_vec();
-            candidate.extend_from_slice(format!(" ({n})").as_bytes());
-            if let Some(ext) = ext {
-                candidate.push(b'.');
-                candidate.extend_from_slice(ext);
-            }
-            OsString::from_vec(candidate)
-        })
-        .find(|candidate| !taken(candidate))
-        .expect("unbounded range")
+    let ext = path.extension().filter(|ext| ext.len() + 5 <= room);
+    let stem = if ext.is_some() {
+        path.file_stem().unwrap_or(name)
+    } else {
+        name
+    };
+    let limit = room - ext.map_or(0, |e| e.len() + 1);
+    let end = stem
+        .to_str()
+        .map_or_else(|| limit.min(stem.len()), |s| s.floor_char_boundary(limit));
+    let mut candidate = stem.as_bytes()[..end].to_vec();
+    candidate.extend_from_slice(suffix.as_bytes());
+    if let Some(ext) = ext {
+        candidate.push(b'.');
+        candidate.extend_from_slice(ext.as_bytes());
+    }
+    Ok(OsString::from_vec(candidate))
 }
 
-/// SaveFiles result: one URI per proposed name inside the chosen folder. Names that already
-/// exist on disk (or twice in the list) get a ` (n)` suffix instead of overwriting.
+/// Keep the caller's order. Remember the next suffix per basename so batches of
+/// identical names don't rescan the directory and every earlier proposal.
 pub fn save_files_uris(
     folder: &Path,
     names: &[OsString],
-    exists: impl Fn(&Path) -> bool,
-) -> Vec<String> {
-    let mut used: Vec<OsString> = Vec::new();
-    names
-        .iter()
-        .map(|name| {
-            let name = unique_name(name, |n| {
-                used.iter().any(|u| u == n) || exists(&folder.join(n))
-            });
-            let uri = path_to_uri(&folder.join(&name));
-            used.push(name);
-            uri
-        })
-        .collect()
+    max: usize,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+    let mut used = HashSet::with_capacity(names.len());
+    let mut next = HashMap::new();
+    let mut uris = Vec::with_capacity(names.len());
+    for name in names {
+        let base = numbered_name(name, 1, max)?;
+        let n = next.entry(base.clone()).or_insert(1);
+        loop {
+            let candidate = numbered_name(&base, *n, max)?;
+            *n += 1;
+            let path = folder.join(&candidate);
+            if used.insert(candidate) && !exists(&path)? {
+                uris.push(path_to_uri(&path));
+                break;
+            }
+        }
+    }
+    Ok(uris)
 }
 
 #[cfg(test)]
@@ -572,10 +591,53 @@ mod tests {
 
     #[test]
     fn unique_names() {
-        let taken = |n: &OsStr| n == "a.txt" || n == "a (2).txt" || n == "Ordner";
-        assert_eq!(unique_name(OsStr::new("b.txt"), taken), "b.txt");
-        assert_eq!(unique_name(OsStr::new("a.txt"), taken), "a (3).txt");
-        assert_eq!(unique_name(OsStr::new("Ordner"), taken), "Ordner (2)");
+        let names = os(&["b.txt", "a.txt", "Ordner"]);
+        let taken = |p: &Path| {
+            Ok(matches!(
+                p.file_name().unwrap().to_str(),
+                Some("a.txt" | "a (2).txt" | "Ordner")
+            ))
+        };
+        let paths = save_files_uris(Path::new("/"), &names, 255, taken).unwrap();
+        assert_eq!(
+            paths
+                .iter()
+                .map(|uri| uri_to_path(uri).unwrap().into_os_string())
+                .collect::<Vec<_>>(),
+            os(&["/b.txt", "/a (3).txt", "/Ordner (2)"])
+        );
+    }
+
+    #[test]
+    fn large_batches_check_each_candidate_once_and_keep_suffixes_readable() {
+        let names = vec![OsString::from("ä".repeat(130) + ".txt"); 4_000];
+        let checks = std::cell::Cell::new(0);
+        let uris = save_files_uris(Path::new("/"), &names, 255, |_| {
+            checks.set(checks.get() + 1);
+            Ok(checks.get() == 1)
+        })
+        .unwrap();
+        assert_eq!(checks.get(), 4001);
+        let first = uri_to_path(&uris[0]).unwrap();
+        assert!(first.file_name().unwrap().len() <= 255);
+        assert!(first.to_str().unwrap().ends_with(" (2).txt"));
+        let last = uri_to_path(&uris[3999]).unwrap();
+        assert!(last.file_name().unwrap().len() <= 255);
+        assert!(last.to_str().unwrap().ends_with(" (4001).txt"));
+    }
+
+    #[test]
+    fn non_utf8_names_keep_their_bytes_and_failed_probes_are_not_free_paths() {
+        let raw = OsStr::from_bytes(b"abc\xffdefghijkl.png");
+        let name = numbered_name(raw, 2, 14).unwrap();
+        assert_eq!(name.as_bytes(), b"abc\xffde (2).png");
+        let result = save_files_uris(Path::new("/"), &[name], 255, |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
@@ -584,7 +646,7 @@ mod tests {
         let names = os(&["a.txt", "b c.txt", "a.txt"]);
         let exists = |p: &Path| p == Path::new("/home/ml/Export/b c.txt");
         assert_eq!(
-            save_files_uris(folder, &names, exists),
+            save_files_uris(folder, &names, 255, |p| Ok(exists(p))).unwrap(),
             vec![
                 "file:///home/ml/Export/a.txt",
                 "file:///home/ml/Export/b%20c%20%282%29.txt",

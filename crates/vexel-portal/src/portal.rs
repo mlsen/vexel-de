@@ -2,7 +2,7 @@
 //! plus one `org.freedesktop.impl.portal.Request` per running call at its handle path.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -384,7 +384,19 @@ impl FileChooser {
             let folder = uri_to_path(out.uris.first()?)?;
             let mut results = Results::new();
             insert_choices(&mut results, &args.choices, &out);
-            let uris = save_files_uris(&folder, &names, |p| p.symlink_metadata().is_ok());
+            let dir = CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
+            // SAFETY: dir is a NUL-terminated directory path.
+            let max = usize::try_from(unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) })
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(255);
+            let uris = save_files_uris(&folder, &names, max, |p| match p.symlink_metadata() {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            })
+            .map_err(|e| warn!(error = %e, "cannot check export names"))
+            .ok()?;
             results.insert("uris".into(), value(uris));
             Some(results)
         })
