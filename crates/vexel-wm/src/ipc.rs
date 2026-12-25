@@ -301,12 +301,21 @@ mod tests {
             Duration::from_secs(2),
             move |writer, _| write_available(writer, &bytes, &mut offset),
         );
-        events
-            .dispatch(Duration::from_millis(100), &mut ())
-            .unwrap();
         nonblocking(&reader);
         let mut suffix = Vec::new();
-        reader.read_to_end(&mut suffix).unwrap();
+        // A dispatch can also return for a wakeup unrelated to the writer.
+        // Wait for EOF while still exercising the nonblocking write callback.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            events.dispatch(Duration::from_millis(10), &mut ()).unwrap();
+            match reader.read_to_end(&mut suffix) {
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "writer never finished");
+                }
+                Err(e) => panic!("reading reply: {e}"),
+            }
+        }
         assert_eq!(suffix, rest);
     }
 
