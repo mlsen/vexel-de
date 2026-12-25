@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,15 +20,9 @@ fn current_uid_suffix() -> String {
 }
 
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.flush()?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(bytes)?;
+    file.persist(path)?;
     Ok(())
 }
 
@@ -188,6 +182,9 @@ impl Location {
     /// Deletes what a history that moved away left here. Images in `entries` stay.
     fn clear_leftovers(&self, entries: &[ClipEntry]) {
         let _ = fs::remove_file(&self.file);
+        if !owned_directory(&self.images) {
+            return;
+        }
         let Ok(files) = fs::read_dir(&self.images) else {
             return;
         };
@@ -208,9 +205,22 @@ impl Location {
     }
 }
 
-fn create_private_dir(dir: &Path) {
-    let _ = fs::create_dir_all(dir);
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+fn owned_directory(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() })
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if !owned_directory(dir) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 /// `clip.kdl`, re-parsed only when its mtime changes. A single `--ingest-*` run used to parse
@@ -293,8 +303,8 @@ impl ClipStore {
 
     pub fn save(&mut self) {
         let (here, other) = Location::current_and_other();
-        if here == Location::persistent() {
-            create_private_dir(&state_dir());
+        if here == Location::persistent() && create_private_dir(&state_dir()).is_err() {
+            return;
         }
         self.save_to(&here, &other);
     }
@@ -308,13 +318,7 @@ impl ClipStore {
         let Ok(json) = serde_json::to_string(self) else {
             return;
         };
-        let tmp = here
-            .file
-            .with_extension(format!("{}.json.tmp", std::process::id()));
-        if write_private_file(&tmp, json.as_bytes()).is_err()
-            || fs::rename(&tmp, &here.file).is_err()
-        {
-            let _ = fs::remove_file(&tmp);
+        if write_private_file(&here.file, json.as_bytes()).is_err() {
             return;
         }
         other.clear_leftovers(&self.entries);
@@ -333,10 +337,11 @@ impl ClipStore {
             let Ok(png) = fs::read(&*path) else {
                 continue;
             };
-            create_private_dir(dir);
+            if create_private_dir(dir).is_err() {
+                continue;
+            }
             let target = dir.join(format!("clip-{}.png", entry.id));
             if write_private_file(&target, &png).is_err() {
-                remove_image_files(&target);
                 continue;
             }
             let thumb = crate::thumb::thumb_path(&target);
@@ -418,7 +423,9 @@ impl ClipStore {
             return true;
         }
         let dir = Location::current_and_other().0.images;
-        create_private_dir(&dir);
+        if create_private_dir(&dir).is_err() {
+            return false;
+        }
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         let path = dir.join(format!("clip-{id}.png"));
@@ -565,6 +572,29 @@ mod tests {
             ClipContent::Image { path, .. } => path,
             ClipContent::Text { .. } => panic!("not an image"),
         }
+    }
+
+    #[test]
+    fn private_files_replace_links_without_touching_their_targets() {
+        let places = TwoPlaces::new("links");
+        let target = &places.disk.file;
+        let link = &places.session.file;
+        fs::write(target, b"existing").unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+        write_private_file(link, b"new").unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"existing");
+        assert_eq!(fs::read(link).unwrap(), b"new");
+        assert_eq!(link.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn a_linked_image_folder_is_never_used_for_writes_or_cleanup() {
+        let places = TwoPlaces::new("dir-link");
+        let entry = image_entry(&places.disk, 1, b"picture");
+        std::os::unix::fs::symlink(&places.disk.images, &places.session.images).unwrap();
+        assert!(create_private_dir(&places.session.images).is_err());
+        places.session.clear_leftovers(&[]);
+        assert_eq!(fs::read(image_path(&entry)).unwrap(), b"picture");
     }
 
     #[test]
