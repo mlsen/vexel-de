@@ -115,7 +115,7 @@ pub struct TextInputDrawResult {
 
 /// Reusable single-line text / password input with full cursor, selection, word-jump,
 /// clipboard (`Ctrl+C`/`X`/`V`), horizontal scroll-to-caret, and password reveal toggle.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TextInput {
     text: String,
     /// Byte offset of caret (always on a valid UTF-8 char boundary).
@@ -132,6 +132,24 @@ pub struct TextInput {
     pub focused: bool,
     /// Last edit/navigation timestamp to keep caret solid while actively typing.
     blink_epoch: Instant,
+}
+
+impl std::fmt::Debug for TextInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = if self.masked {
+            "<redacted>"
+        } else {
+            self.text()
+        };
+        f.debug_struct("TextInput")
+            .field("text", &text)
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .field("masked", &self.masked)
+            .field("revealed", &self.revealed)
+            .field("focused", &self.focused)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TextInput {
@@ -212,6 +230,10 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
+        if self.masked {
+            zeroize_string_bytes(&mut self.text);
+            self.revealed = false;
+        }
         self.text = text.into();
         self.cursor = self.text.len();
         self.anchor = None;
@@ -222,6 +244,7 @@ impl TextInput {
     pub fn clear(&mut self) {
         if self.masked {
             zeroize_string_bytes(&mut self.text);
+            self.revealed = false;
         } else {
             self.text.clear();
         }
@@ -1801,6 +1824,23 @@ mod tests {
             serde_json::json!({"ok":false})
         ))));
         assert!(!clipboard_accepted(""));
+    }
+
+    #[test]
+    fn resetting_a_password_hides_the_next_value_and_debug_always_redacts_it() {
+        let mut password = TextInput::new_password();
+        password.insert_str("first-password");
+        password.toggle_reveal();
+        assert!(!format!("{password:?}").contains("first-password"));
+        password.clear();
+        password.insert_str("next-password");
+        password.select_all();
+        assert!(!password.revealed);
+        assert!(!password.can_copy());
+        password.toggle_reveal();
+        password.set_text("replacement");
+        assert!(!password.revealed);
+        assert!(!format!("{password:?}").contains("replacement"));
     }
 
     #[test]
