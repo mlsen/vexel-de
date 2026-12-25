@@ -4,7 +4,8 @@
 //! `Monitor: <output name>` or `Window: <ext-foreign-toplevel-list identifier>`. No line
 //! means the user declined.
 
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use smithay_client_toolkit::{
@@ -67,6 +68,8 @@ struct Source {
     label: String,
     app_id: Option<String>,
     picture: Option<Picture>,
+    /// Only non-minimized windows have a preview to fetch after showing the dialog.
+    preview_id: Option<u64>,
 }
 
 /// The monitors come first, then the windows.
@@ -79,8 +82,7 @@ fn monitor_source(output: &OutputInfo) -> Source {
     Source {
         answer: format!("Monitor: {}", output.name),
         label: format!("{} · {} × {}", output.name, output.width, output.height),
-        app_id: None,
-        picture: None,
+        ..Source::default()
     }
 }
 
@@ -99,10 +101,11 @@ fn window_source(window: &WindowInfo) -> Option<Source> {
         },
         app_id: Some(window.app_id.clone()),
         picture: None,
+        preview_id: (!window.minimized).then_some(window.id),
     })
 }
 
-fn collect_sources() -> Sources {
+fn collect_sources(dir: Option<&Path>) -> Sources {
     let outputs: Vec<OutputInfo> = call_wm(IpcMethod::ListOutputs).unwrap_or_default();
     let mut windows: Vec<WindowInfo> = call_wm(IpcMethod::ListWindows).unwrap_or_default();
     // Newest first: what was just opened is most likely what is to be shown.
@@ -111,32 +114,26 @@ fn collect_sources() -> Sources {
     let mut all = Vec::new();
     for output in &outputs {
         let mut source = monitor_source(output);
-        source.picture = take_picture(|path| IpcMethod::CaptureScreen {
-            path,
-            output: Some(output.name.clone()),
+        source.picture = dir.and_then(|dir| {
+            take_picture(dir, all.len(), |path| IpcMethod::CaptureScreen {
+                path,
+                output: Some(output.name.clone()),
+            })
         });
         all.push(source);
     }
     let monitors = all.len();
-    for window in &windows {
-        let Some(mut source) = window_source(window) else {
-            continue;
-        };
-        // A minimized window has no picture; its icon has to do.
-        if !window.minimized {
-            source.picture = take_picture(|path| IpcMethod::CaptureWindowThumbnail {
-                id: window.id,
-                path,
-            });
-        }
-        all.push(source);
-    }
+    all.extend(windows.iter().filter_map(window_source));
     Sources { all, monitors }
 }
 
-fn take_picture(request: impl FnOnce(String) -> IpcMethod) -> Option<Picture> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
-    let path = runtime.join(format!("vexel-pick-{}.vxsh", std::process::id()));
+// A late reply to a timed-out capture must never become another card's picture.
+fn take_picture(
+    dir: &Path,
+    index: usize,
+    request: impl FnOnce(String) -> IpcMethod,
+) -> Option<Picture> {
+    let path = dir.join(format!("{index}.vxsh"));
     let frame = capture_to_file(&path, request, Duration::from_millis(400))?;
     // A 4K monitor is far more than a card shows.
     let (max_w, max_h) = (CARD_W as u32 * 2, THUMB_H as u32 * 2);
@@ -516,10 +513,56 @@ impl PickApp {
     }
 }
 
+// A window thumbnail contains only that window, so unlike monitor captures these
+// can arrive after the dialog is mapped. The WM queues one thumbnail at a time.
+fn previews(
+    sources: &Sources,
+    dir: Option<&Path>,
+    conn: &Connection,
+    qh: &QueueHandle<PickApp>,
+) -> mpsc::Receiver<(usize, Picture)> {
+    let (tx, rx) = mpsc::channel();
+    let Some(dir) = dir.map(Path::to_owned) else {
+        return rx;
+    };
+    let jobs: Vec<_> = sources
+        .all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((i, s.preview_id?)))
+        .collect();
+    if !jobs.is_empty() {
+        let (conn, qh) = (conn.clone(), qh.clone());
+        let _ = std::thread::Builder::new()
+            .name("vexel-previews".into())
+            .spawn(move || {
+                for (index, id) in jobs {
+                    let Some(picture) = take_picture(&dir, index, |path| {
+                        IpcMethod::CaptureWindowThumbnail { id, path }
+                    }) else {
+                        continue;
+                    };
+                    if tx.send((index, picture)).is_err() {
+                        break;
+                    }
+                    // Wake blocking_dispatch without polling while the picker is idle.
+                    conn.display().sync(&qh, ());
+                    let _ = conn.flush();
+                }
+            });
+    }
+    rx
+}
+
+wayland_client::delegate_noop!(PickApp: ignore wayland_client::protocol::wl_callback::WlCallback);
+
 /// Runs the dialog and prints the choice.
 pub fn run() -> Result<(), String> {
-    // The pictures have to be taken before the dialog covers the screen.
-    let sources = collect_sources();
+    // Keep ownership here: closing the dialog removes the directory even if the
+    // worker is still waiting for the compositor to finish a capture.
+    let temp = std::env::var_os("XDG_RUNTIME_DIR").and_then(|d| tempfile::tempdir_in(d).ok());
+    let dir = temp.as_ref().map(tempfile::TempDir::path);
+    let sources = collect_sources(dir);
     if sources.all.is_empty() {
         return Err("the compositor names no monitor and no window".into());
     }
@@ -555,6 +598,7 @@ pub fn run() -> Result<(), String> {
     let theme = query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(crate::FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
+    let previews = previews(&sources, dir, &conn, &qh);
     let icons = load_icons(&sources, &theme);
     let mut app = PickApp {
         registry_state: RegistryState::new(&globals),
@@ -587,6 +631,10 @@ pub fn run() -> Result<(), String> {
     let choice = loop {
         if let Some(choice) = app.done {
             break choice;
+        }
+        for (index, picture) in previews.try_iter() {
+            app.sources.all[index].picture = Some(picture);
+            app.dirty = true;
         }
         if app.dirty && app.configured {
             app.render();
@@ -929,6 +977,11 @@ mod tests {
         let source = window_source(&window).unwrap();
         assert_eq!(source.answer, "Window: ab12");
         assert_eq!(source.label, "firefox");
+        assert_eq!(source.preview_id, Some(7));
+        window.minimized = true;
+        let minimized = window_source(&window).unwrap();
+        assert_eq!(minimized.answer, source.answer);
+        assert!(minimized.preview_id.is_none());
         window.toplevel_id.clear();
         assert!(window_source(&window).is_none());
     }
