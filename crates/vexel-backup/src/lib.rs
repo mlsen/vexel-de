@@ -262,8 +262,17 @@ pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
             state.error.clear();
             state.missing = false;
             state.last_failure = None;
-            state.last_notice = None;
-            Ok(Outcome::Done)
+            if state.incomplete {
+                let warning = vexel_i18n::t("backup.err_incomplete");
+                if if_due && state.notice_allowed(now) {
+                    state.last_notice = Some(now);
+                    notify("backup.notice_incomplete", &warning);
+                }
+                Err(warning)
+            } else {
+                state.last_notice = None;
+                Ok(Outcome::Done)
+            }
         }
         Err(Failure::Missing) => {
             state.error = Failure::Missing.message(&target);
@@ -313,6 +322,11 @@ fn back_up(
     state.incomplete = done.incomplete;
     // Saved at once: if tidying up fails or is cut off, there still was a backup.
     let _ = state.save(paths);
+
+    // A series of partial backups must not retire the last complete one.
+    if done.incomplete {
+        return Ok(());
+    }
 
     let tidy = state
         .last_tidy

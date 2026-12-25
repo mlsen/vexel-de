@@ -75,6 +75,9 @@ fn status(paths: &Paths) -> Result<(), String> {
         Some(minutes) => println!("last backup:  {minutes} min ago"),
         None => println!("last backup:  -"),
     }
+    if state.incomplete {
+        println!("warning:      {}", vexel_i18n::t("backup.err_incomplete"));
+    }
     if !state.error.is_empty() {
         println!("last error:   {}", state.error);
     }

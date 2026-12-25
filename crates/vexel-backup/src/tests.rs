@@ -304,6 +304,22 @@ fn files_come_back_from_a_backup() {
     );
     assert!(!back.join(".cache").exists());
 
+    // An unreadable file: restic made a snapshot, but the CLI must not report success.
+    use std::os::unix::fs::PermissionsExt;
+    let restricted = paths.home.join("restricted");
+    fs::write(&restricted, "private").unwrap();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+    if File::open(&restricted).is_err() {
+        assert_eq!(
+            run(paths, false),
+            Err(vexel_i18n::t("backup.err_incomplete"))
+        );
+        let state = State::load(paths);
+        assert!(state.incomplete && state.last_success.is_some());
+        assert_eq!(run(paths, true), Ok(Outcome::NotDue));
+    }
+    fs::remove_file(restricted).unwrap();
+
     // What is not in any backup any more takes up no space once it is tidied up.
     let size = || {
         let out = std::process::Command::new("du")
@@ -349,6 +365,7 @@ fn files_come_back_from_a_backup() {
     fs::rename(&away, &repo).unwrap();
     assert_eq!(run(paths, false), Ok(Outcome::Done));
     assert!(!State::load(paths).missing);
+    assert!(!State::load(paths).incomplete);
 
     // After a new installation: the old backup is taken over, but only with its password.
     for file in [&paths.config, &paths.key, &paths.state] {
