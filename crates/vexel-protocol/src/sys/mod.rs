@@ -62,8 +62,8 @@ fn wait_child_with_timeout(
     stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<Output> {
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
     let mut stdin = if stdin_data.is_some() {
         child.stdin.take()
     } else {
@@ -73,8 +73,12 @@ fn wait_child_with_timeout(
     let data = stdin_data.unwrap_or_default();
     let mut written = 0usize;
 
-    set_nonblocking(stdout.as_raw_fd());
-    set_nonblocking(stderr.as_raw_fd());
+    if let Some(ref s) = stdout {
+        set_nonblocking(s.as_raw_fd());
+    }
+    if let Some(ref s) = stderr {
+        set_nonblocking(s.as_raw_fd());
+    }
     if let Some(ref s) = stdin {
         set_nonblocking(s.as_raw_fd());
     }
@@ -82,7 +86,6 @@ fn wait_child_with_timeout(
 
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
-    let (mut out_open, mut err_open) = (true, true);
     let mut exited: Option<ExitStatus> = None;
     let deadline = Instant::now() + timeout;
 
@@ -99,7 +102,7 @@ fn wait_child_with_timeout(
                 Err(_) => break false,
             }
         }
-        if exited.is_some() && !out_open && !err_open {
+        if exited.is_some() && stdout.is_none() && stderr.is_none() {
             break true;
         }
         let now = Instant::now();
@@ -118,11 +121,11 @@ fn wait_child_with_timeout(
             });
             kinds.push(kind);
         };
-        if out_open {
-            push(stdout.as_raw_fd(), libc::POLLIN, OUT);
+        if let Some(ref s) = stdout {
+            push(s.as_raw_fd(), libc::POLLIN, OUT);
         }
-        if err_open {
-            push(stderr.as_raw_fd(), libc::POLLIN, ERR);
+        if let Some(ref s) = stderr {
+            push(s.as_raw_fd(), libc::POLLIN, ERR);
         }
         if let Some(ref s) = stdin {
             push(s.as_raw_fd(), libc::POLLOUT, IN);
@@ -152,8 +155,12 @@ fn wait_child_with_timeout(
                 continue;
             }
             match *kind {
-                OUT => out_open = drain_pipe(&mut stdout, &mut out_buf),
-                ERR => err_open = drain_pipe(&mut stderr, &mut err_buf),
+                OUT => {
+                    stdout.take_if(|pipe| !drain_pipe(pipe, &mut out_buf));
+                }
+                ERR => {
+                    stderr.take_if(|pipe| !drain_pipe(pipe, &mut err_buf));
+                }
                 IN => {
                     let mut done = (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0;
                     if !done {
@@ -258,10 +265,16 @@ pub fn wl_copy(data: &[u8], mime: Option<&str>) -> bool {
     if let Some(mime) = mime {
         cmd.args(["--type", mime]);
     }
+    copy_to_child(cmd, data)
+}
+
+fn copy_to_child(mut cmd: Command, data: &[u8]) -> bool {
+    // The background selection owner may keep inherited output pipes open.
+    // Only the foreground helper's status and a complete stdin write matter.
     let Ok(child) = cmd
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
     else {
         return false;
@@ -443,6 +456,23 @@ mod runner_tests {
         let start = Instant::now();
         assert!(run_cmd_timeout("sleep", &["5"], Duration::from_millis(200)).is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn copying_requires_success_and_a_complete_write_without_output_pipes() {
+        assert!(!copy_to_child(Command::new("false"), b"text"));
+        let large_input = vec![0; 4 * 1024 * 1024];
+        assert!(!copy_to_child(Command::new("true"), &large_input));
+        assert!(copy_to_child(Command::new("cat"), &large_input));
+    }
+
+    #[test]
+    fn copying_returns_as_soon_as_the_clipboard_owner_detaches() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; sleep 2 &"]);
+        let start = Instant::now();
+        assert!(copy_to_child(cmd, b"text"));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
