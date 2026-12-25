@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vexel_i18n::format_bytes;
-use vexel_protocol::sys::trash::{try_lock, Access};
+use vexel_protocol::sys::trash::{check_layout, try_lock, Access};
 
 use crate::scanner::{dir_size, is_protected_path, statvfs_space};
 
@@ -67,6 +67,7 @@ impl TrashDir {
     }
 
     fn ensure(&self) -> io::Result<()> {
+        check_layout(&self.base, self.topdir.as_deref())?;
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true).mode(0o700);
         dir.create(self.files())?;
@@ -76,14 +77,7 @@ impl TrashDir {
     /// Whether this is a real trash of ours and not, say, a link on a USB stick that would
     /// have some other folder emptied.
     fn is_genuine(&self) -> bool {
-        let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-        let Some(top) = &self.topdir else {
-            // Whoever links the home trash to a bigger drive wants it used there.
-            return fs::metadata(self.files()).is_ok_and(|m| m.is_dir());
-        };
-        let shared_parent =
-            self.base.parent() == Some(top) || self.base.parent().is_some_and(real_dir);
-        shared_parent && is_own(&self.base, top) && real_dir(&self.base) && real_dir(&self.files())
+        check_layout(&self.base, self.topdir.as_deref()).is_ok() && self.files().is_dir()
     }
 
     /// How the trash is shown: `~/.local/share/Trash`, or the drive it is on.
@@ -104,13 +98,6 @@ impl TrashDir {
 pub struct Places {
     home: TrashDir,
     mounts: Vec<Mount>,
-}
-
-/// Where everybody can create folders (`/tmp`), somebody else may have made the trash
-/// called ours; it is ours only if we own it.
-fn is_own(base: &Path, top: &Path) -> bool {
-    let sticky = fs::symlink_metadata(top).is_ok_and(|m| m.mode() & 0o1000 != 0);
-    !sticky || fs::symlink_metadata(base).is_ok_and(|m| m.uid() == uid())
 }
 
 fn uid() -> u32 {
@@ -345,6 +332,9 @@ impl Places {
             self.clear_folder(&trash.files(), &[], left);
             for entry in fs::read_dir(trash.info()).into_iter().flatten().flatten() {
                 let info = entry.path();
+                if info.extension().is_none_or(|ext| ext != "trashinfo") {
+                    continue;
+                }
                 let item_gone = info.file_stem().is_some_and(|name| {
                     fs::symlink_metadata(trash.files().join(name))
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -882,10 +872,10 @@ mod tests {
         let mine = tmp.0.join("mine");
         fs::create_dir(&mine).unwrap();
         fs::set_permissions(&tmp.0, fs::Permissions::from_mode(0o1777)).unwrap();
-        assert!(is_own(&mine, &tmp.0));
+        assert!(check_layout(&mine, Some(&tmp.0)).is_ok());
         let foreign = Path::new("/proc/1");
         if fs::metadata(foreign).is_ok_and(|m| m.uid() != uid()) {
-            assert!(!is_own(foreign, &tmp.0));
+            assert!(check_layout(foreign, Some(&tmp.0)).is_err());
         }
     }
 
@@ -1043,5 +1033,15 @@ mod tests {
         let p = places(&tmp.0, &[Path::new("/"), &usb]);
         p.empty(&mut Leftovers::default());
         assert!(outside.join("files/mine").exists());
+        assert!(!outside.join("info").exists());
+
+        // An info directory pointing elsewhere must not make cleanup remove other files.
+        let trash = usb.join(format!(".Trash-{}", uid()));
+        fs::remove_file(&trash).unwrap();
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::write(outside.join("keep.trashinfo"), "important").unwrap();
+        std::os::unix::fs::symlink(&outside, trash.join("info")).unwrap();
+        p.empty(&mut Leftovers::default());
+        assert!(outside.join("keep.trashinfo").exists());
     }
 }

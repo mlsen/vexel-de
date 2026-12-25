@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vexel_protocol::sys::trash::{try_lock, Access};
+use vexel_protocol::sys::trash::{check_layout, try_lock, Access};
 
 use crate::fs_ops::{home_dir, unique_dest_path, FileEntry};
 
@@ -39,6 +39,8 @@ impl TrashDir {
     }
 
     fn ensure(&self) -> std::io::Result<()> {
+        let base = self.files.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        check_layout(base, self.topdir.as_deref())?;
         let mut b = fs::DirBuilder::new();
         b.recursive(true).mode(0o700);
         b.create(&self.files)?;
@@ -113,13 +115,6 @@ fn parse_mounts(mounts: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Where everybody can create folders (`/tmp`), somebody else may have made the trash
-/// called ours; it is ours only if we own it.
-fn is_own(base: &Path, top: &Path) -> bool {
-    let sticky = fs::symlink_metadata(top).is_ok_and(|m| m.mode() & 0o1000 != 0);
-    !sticky || fs::symlink_metadata(base).is_ok_and(|m| m.is_dir() && m.uid() == uid())
-}
-
 /// Every trash directory that exists: the home trash first, then volume trashes.
 pub fn all_trash_dirs() -> Vec<TrashDir> {
     let mut out = vec![home_trash()];
@@ -130,7 +125,7 @@ pub fn all_trash_dirs() -> Vec<TrashDir> {
             top.join(format!(".Trash-{uid}")),
         ];
         for base in candidates {
-            if base.join("files").is_dir() && is_own(&base, &top) {
+            if check_layout(&base, Some(&top)).is_ok() && base.join("files").is_dir() {
                 let t = TrashDir::at(base, Some(top.clone()));
                 if !out.contains(&t) {
                     out.push(t);
@@ -343,8 +338,8 @@ fn trash_for(path: &Path) -> TrashDir {
         }
     }
     let base = top.join(format!(".Trash-{uid}"));
-    let t = TrashDir::at(base.clone(), Some(top.clone()));
-    if t.ensure().is_ok() && is_own(&base, &top) {
+    let t = TrashDir::at(base, Some(top));
+    if t.ensure().is_ok() {
         t
     } else {
         home
@@ -532,6 +527,12 @@ pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<
     let mut removed = 0;
     let mut first_err = None;
     for t in all_trash_dirs() {
+        if let Some(base) = t.files.parent() {
+            if let Err(e) = check_layout(base, t.topdir.as_deref()) {
+                first_err.get_or_insert_with(|| e.to_string());
+                continue;
+            }
+        }
         let _empty = match try_lock(&t.files, Access::Empty) {
             Ok(lock) => lock,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -562,6 +563,9 @@ pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<
         if let Ok(rd) = fs::read_dir(&t.info) {
             for e in rd.flatten() {
                 let p = e.path();
+                if p.extension().is_none_or(|ext| ext != "trashinfo") {
+                    continue;
+                }
                 let stem = p.file_stem().map(|s| s.to_os_string());
                 let orphan = stem.is_some_and(|s| {
                     fs::symlink_metadata(t.files.join(s))
@@ -698,11 +702,34 @@ broken
         fs::create_dir_all(top.join("mine")).unwrap();
         // A link is not a trash of ours, wherever it leads.
         std::os::unix::fs::symlink("/", top.join("link")).unwrap();
-        assert!(is_own(&top.join("mine"), &top));
-        assert!(is_own(&top.join("link"), &top));
+        assert!(check_layout(&top.join("mine"), Some(&top)).is_ok());
+        assert!(check_layout(&top.join("link"), Some(&top)).is_err());
         fs::set_permissions(&top, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).unwrap();
-        assert!(is_own(&top.join("mine"), &top));
-        assert!(!is_own(&top.join("link"), &top));
+        assert!(check_layout(&top.join("mine"), Some(&top)).is_ok());
+        assert!(check_layout(&top.join("link"), Some(&top)).is_err());
+        let outside = top.join("documents");
+        fs::create_dir(&outside).unwrap();
+        let base = top.join("mine");
+        let t = TrashDir::at(base.clone(), Some(top.clone()));
+        for dir in ["files", "info"] {
+            std::os::unix::fs::symlink(&outside, base.join(dir)).unwrap();
+            assert!(t.ensure().is_err());
+            fs::remove_file(base.join(dir)).unwrap();
+        }
+        let shared = top.join(".Trash");
+        fs::create_dir(&shared).unwrap();
+        let user = shared.join(uid().to_string());
+        assert!(check_layout(&user, Some(&top)).is_err());
+        fs::set_permissions(
+            &shared,
+            std::os::unix::fs::PermissionsExt::from_mode(0o1777),
+        )
+        .unwrap();
+        assert!(check_layout(&user, Some(&top)).is_ok());
+        std::os::unix::fs::symlink(&outside, &user).unwrap();
+        let t = TrashDir::at(user, Some(top.clone()));
+        assert!(t.ensure().is_err());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&top);
     }
 
