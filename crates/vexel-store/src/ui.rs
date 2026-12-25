@@ -4,7 +4,9 @@ use vexel_ui::{
     TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
-use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
+use crate::backend::{
+    Category, InstallTarget, InstalledProfilePkg, NixOsConfigMode, NixSystemInfo, PackageEntry,
+};
 use crate::firmware::FirmwareStatus;
 use crate::updates::UpdateCheckReport;
 
@@ -59,7 +61,7 @@ pub enum StoreHit {
     RunSearch,
     Refresh,
     SelectRow(usize),
-    InstallPkg,
+    InstallPkg(InstallTarget),
     RemovePkg,
     RunOncePkg,
     CopySnippet,
@@ -111,6 +113,7 @@ pub struct RenderView<'a> {
     pub tab: StoreTab,
     pub category: Category,
     pub packages: &'a [PackageEntry],
+    pub installed: &'a [InstalledProfilePkg],
     pub selected: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<&'a StoreHit>,
@@ -1128,7 +1131,16 @@ impl StoreRenderer {
                             err_col.with_alpha(210)
                         },
                     );
-                    let lbl = vexel_i18n::t("store.btn.remove");
+                    let lbl = vexel_i18n::t(
+                        if pkg
+                            .installed_entry(view.installed)
+                            .is_some_and(InstalledProfilePkg::managed)
+                        {
+                            "store.btn.remove_managed"
+                        } else {
+                            "store.btn.remove"
+                        },
+                    );
                     text.draw_text(
                         canvas,
                         &lbl,
@@ -1155,7 +1167,8 @@ impl StoreRenderer {
                         w: dw,
                         h: act_h,
                     };
-                    let hov = !busy && view.hovered == Some(&StoreHit::InstallPkg);
+                    let target = view.sys_info.install_target;
+                    let hov = !busy && view.hovered == Some(&StoreHit::InstallPkg(target));
                     canvas.fill_rounded_rect(
                         inst_rect.x as f32,
                         inst_rect.y as f32,
@@ -1170,7 +1183,7 @@ impl StoreRenderer {
                             accent
                         },
                     );
-                    let lbl = vexel_i18n::t("store.btn.install");
+                    let lbl = target.button();
                     text.draw_text(
                         canvas,
                         &lbl,
@@ -1188,7 +1201,8 @@ impl StoreRenderer {
                         },
                     );
                     if !busy {
-                        self.hit_zones.push((inst_rect, StoreHit::InstallPkg));
+                        self.hit_zones
+                            .push((inst_rect, StoreHit::InstallPkg(target)));
                     }
                 }
                 dy += act_h + (8.0 * s).round() as i32;
@@ -2723,6 +2737,7 @@ mod tests {
                 tab: StoreTab::System,
                 category: Category::All,
                 packages: &[],
+                installed: &[],
                 selected: None,
                 scroll_row: 0,
                 hovered: None,

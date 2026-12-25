@@ -77,6 +77,16 @@ pub struct PackageEntry {
 }
 
 impl PackageEntry {
+    pub fn installed_entry<'a>(
+        &self,
+        installed: &'a [InstalledProfilePkg],
+    ) -> Option<&'a InstalledProfilePkg> {
+        let key = self.profile_element.as_ref()?;
+        installed
+            .iter()
+            .find(|p| &p.element_key == key && p.attr == self.attr)
+    }
+
     pub fn is_installed(&self) -> bool {
         self.profile_element.is_some() || self.in_system
     }
@@ -132,8 +142,55 @@ impl NixOsConfigMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallTarget {
+    #[default]
+    Profile,
+    ManagedSystem,
+}
+
+impl InstallTarget {
+    pub fn current() -> Self {
+        if vexel_protocol::is_vexel_os_managed_available() {
+            Self::ManagedSystem
+        } else {
+            Self::Profile
+        }
+    }
+
+    fn check(self, current: Self) -> Result<(), String> {
+        (self == current)
+            .then_some(())
+            .ok_or_else(|| vexel_i18n::t("store.err.install_target_changed"))
+    }
+
+    pub fn button(self) -> String {
+        vexel_i18n::t(match self {
+            Self::Profile => "store.btn.install",
+            Self::ManagedSystem => "store.btn.install_managed",
+        })
+    }
+
+    fn installing(self, attr: &str) -> String {
+        let key = match self {
+            Self::Profile => "store.status.installing",
+            Self::ManagedSystem => "store.status.installing_managed",
+        };
+        vexel_i18n::tf(key, &[("pkg", attr)])
+    }
+
+    fn installed(self, attr: &str) -> String {
+        let key = match self {
+            Self::Profile => "store.status.install_ok",
+            Self::ManagedSystem => "store.status.install_managed_ok",
+        };
+        vexel_i18n::tf(key, &[("pkg", attr)])
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NixSystemInfo {
+    pub install_target: InstallTarget,
     pub nix_available: bool,
     pub nix_version: String,
     pub is_nixos: bool,
@@ -158,7 +215,10 @@ pub enum WorkerCmd {
         notify: bool,
     },
     Search(String),
-    Install(String),
+    Install {
+        attr: String,
+        target: InstallTarget,
+    },
     Remove(InstalledProfilePkg),
     RunOnce(String),
     UpgradeAll,
@@ -202,7 +262,7 @@ impl WorkerCmd {
             Self::Search(query) => {
                 vexel_i18n::tf("store.status.searching", &[("query", query.trim())])
             }
-            Self::Install(attr) => vexel_i18n::tf("store.status.installing", &[("pkg", attr)]),
+            Self::Install { attr, target } => target.installing(attr),
             Self::RunOnce(attr) => vexel_i18n::tf("store.status.running", &[("pkg", attr)]),
             Self::Remove(package) => package.removing_message(),
             Self::CheckUpdates { .. } => vexel_i18n::t("store.updates.checking"),
@@ -227,7 +287,7 @@ impl WorkerCmd {
     /// halfway.
     fn changes_something(&self) -> bool {
         match self {
-            WorkerCmd::Install(_)
+            WorkerCmd::Install { .. }
             | WorkerCmd::Remove(_)
             | WorkerCmd::UpgradeAll
             | WorkerCmd::GarbageCollect
@@ -452,18 +512,15 @@ impl StoreWorker {
                                 },
                             );
                         }
-                        WorkerCmd::Install(attr) => {
-                            let res = run_nix_profile_add(&attr, &evt_tx);
+                        WorkerCmd::Install { attr, target } => {
+                            let res = run_nix_profile_add(&attr, target, &evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(trouble) => {
                                     notify_shell_apps_changed();
-                                    let done = vexel_i18n::tf(
-                                        "store.status.install_ok",
-                                        &[("pkg", &attr)],
-                                    );
+                                    let done = target.installed(&attr);
                                     send_evt(&evt_tx, &wake_tx, finished_change(done, trouble));
                                 }
                                 Err(err) => {
@@ -1409,9 +1466,12 @@ fn update_managed_nix_streaming(
 
 fn run_nix_profile_add(
     attr: &str,
+    target: InstallTarget,
     evt_tx: &Sender<WorkerEvent>,
 ) -> Result<Option<SwitchTrouble>, String> {
-    if vexel_protocol::is_vexel_os_managed_available() {
+    // The target named by the button is the only one the user selected.
+    target.check(InstallTarget::current())?;
+    if target == InstallTarget::ManagedSystem {
         let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
             "Declarative VEXEL OS mode: adding '{attr}' to /etc/nixos/vexel-managed.nix…"
         )));
@@ -2219,6 +2279,7 @@ fn query_nix_system_info(profile_pkg_count: usize) -> NixSystemInfo {
         .unwrap_or_default();
 
     let mut info = NixSystemInfo {
+        install_target: InstallTarget::current(),
         profile_pkg_count,
         is_nixos,
         os_pretty_name,
@@ -2634,7 +2695,7 @@ mod tests {
         let _ = fs::remove_file(&done);
         let marker = done.clone();
         let worker = fake_worker(move |cmd, tx| {
-            let WorkerCmd::Install(attr) = cmd else {
+            let WorkerCmd::Install { attr, .. } = cmd else {
                 return;
             };
             // Output before and after a pause, the last line, then a step that must still run.
@@ -2651,7 +2712,13 @@ mod tests {
         assert!(!worker.is_changing());
         assert_eq!(worker.wait_for_changes(), None);
         worker
-            .enqueue(WorkerCmd::Install("hello".into()), &mut None)
+            .enqueue(
+                WorkerCmd::Install {
+                    attr: "hello".into(),
+                    target: InstallTarget::Profile,
+                },
+                &mut None,
+            )
             .unwrap();
         assert!(worker.is_changing());
         assert_eq!(worker.wait_for_changes(), Some((true, "hello".into())));
@@ -2669,6 +2736,21 @@ mod tests {
             .unwrap();
         worker.enqueue(WorkerCmd::CheckFirmware, &mut busy).unwrap();
         assert!(!worker.is_changing());
+    }
+
+    #[test]
+    fn install_target_follows_the_button_and_cannot_switch_while_queued() {
+        use InstallTarget::{ManagedSystem, Profile};
+        assert_ne!(Profile.button(), ManagedSystem.button());
+        assert_ne!(
+            Profile.installing("hello"),
+            ManagedSystem.installing("hello")
+        );
+        assert_ne!(Profile.installed("hello"), ManagedSystem.installed("hello"));
+        assert!(Profile.check(ManagedSystem).is_err());
+        assert!(ManagedSystem.check(Profile).is_err());
+        assert!(Profile.check(Profile).is_ok());
+        assert!(ManagedSystem.check(ManagedSystem).is_ok());
     }
 
     #[test]

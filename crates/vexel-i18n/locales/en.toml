@@ -1719,6 +1719,8 @@ installed = "Installed"
 system = "System"
 
 [store.btn]
+install_managed = "Install System-Wide"
+remove_managed = "Remove System-Wide"
 search = "Search"
 refresh = "Refresh"
 install = "Install to Profile"
@@ -1794,6 +1796,8 @@ confirm_msg = "{device}: {from} → {to}. Don't unplug the device meanwhile; kee
 confirm_msg_reboot = "{device}: {from} → {to}. Applied on the next reboot; keep the laptop on AC power and don't switch it off then."
 
 [store.status]
+installing_managed = "Installing {pkg} system-wide…"
+install_managed_ok = "Installed {pkg} system-wide"
 searching = "Searching nixpkgs for \"{query}\"..."
 search_fallback = "Live nixpkgs search unavailable — showing curated catalog matches"
 installing = "Installing nixpkgs#{pkg}..."
@@ -1824,6 +1828,7 @@ action_err = "Nix error: {error}"
 background = "Continues without the window. You will be notified when it is done."
 
 [store.err]
+install_target_changed = "The installation target changed. Refresh the package list and choose again."
 worker = "The Store cannot process requests right now. Please restart it."
 profile_changed = "The selected entry has changed. Refresh the package list and select it again."
 remove_failed = "The selected entry is still in the Nix profile."

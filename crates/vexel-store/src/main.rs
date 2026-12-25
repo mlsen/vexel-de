@@ -44,7 +44,8 @@ use wayland_client::{
 
 use crate::backend::{
     apply_install_state, curated_catalog, detect_system_binaries, infer_category, Category,
-    InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker, WorkerCmd, WorkerEvent,
+    InstallTarget, InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker, WorkerCmd,
+    WorkerEvent,
 };
 use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
@@ -476,7 +477,7 @@ impl StoreApp {
                     self.dirty = true;
                 }
             }
-            StoreHit::InstallPkg => {
+            StoreHit::InstallPkg(target) => {
                 if self.busy_label.is_some() {
                     return;
                 }
@@ -484,7 +485,7 @@ impl StoreApp {
                     let attr = pkg.attr.clone();
                     self.clear_status();
                     self.clear_logs();
-                    self.enqueue(WorkerCmd::Install(attr));
+                    self.enqueue(WorkerCmd::Install { attr, target });
                     self.dirty = true;
                 }
             }
@@ -493,9 +494,7 @@ impl StoreApp {
                     return;
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
-                    if let Some(package) = self.installed_profile.iter().find(|p| {
-                        pkg.profile_element.as_ref() == Some(&p.element_key) && pkg.attr == p.attr
-                    }) {
+                    if let Some(package) = pkg.installed_entry(&self.installed_profile) {
                         self.ask(PendingConfirm::RemovePkg {
                             package: package.clone(),
                             name: pkg.name.clone(),
@@ -765,7 +764,7 @@ impl StoreApp {
                         if pkg.profile_element.is_some() {
                             self.handle_hit(StoreHit::RemovePkg);
                         } else {
-                            self.handle_hit(StoreHit::InstallPkg);
+                            self.handle_hit(StoreHit::InstallPkg(self.sys_info.install_target));
                         }
                     }
                 }
@@ -966,6 +965,7 @@ impl StoreApp {
             tab: self.tab,
             category: self.category,
             packages: &self.visible_packages,
+            installed: &self.installed_profile,
             selected: self.selected,
             scroll_row: self.scroll_row,
             hovered: self.hovered.as_ref(),
@@ -1633,7 +1633,10 @@ fn main() {
         curated,
         installed_profile: Vec::new(),
         sys_bins,
-        sys_info: NixSystemInfo::default(),
+        sys_info: NixSystemInfo {
+            install_target: InstallTarget::current(),
+            ..Default::default()
+        },
         update_report: updates::load_cached_report(),
         firmware: firmware::FirmwareStatus::Unknown,
 
