@@ -475,7 +475,7 @@ fn scan_apps_dir(base: &Path, dir: &Path, lang: &str, out: &mut HashMap<String, 
         if out.contains_key(&id) {
             continue; // Earlier (higher priority) dir wins, even when it hides the app.
         }
-        let parsed = fs::read_to_string(&path)
+        let parsed = vexel_protocol::sys::files::read_desktop_entry(&path)
             .ok()
             .and_then(|c| parse_desktop_entry(&id, &path, &c, lang));
         match parsed {

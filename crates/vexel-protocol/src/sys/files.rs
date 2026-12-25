@@ -7,9 +7,26 @@ use std::path::Path;
 /// replacement between stat and open cannot bypass the check. In particular
 /// opening a FIFO on the compositor or GUI thread must never wait for a writer.
 pub fn read_bounded_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_regular(path, limit, libc::O_NOFOLLOW)
+}
+
+/// Like [read_bounded_file], but follow links to installed resources. Nix
+/// profiles regularly link launchers and icons into the store.
+pub fn read_bounded_resource(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_regular(path, limit, 0)
+}
+
+/// A launcher is a small UTF-8 text file. Ignore damaged or oversized entries
+/// instead of blocking login, opening the start menu or enumerating file handlers.
+pub fn read_desktop_entry(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_bounded_resource(path, 1024 * 1024)?)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_regular(path: &Path, limit: usize, flags: i32) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | flags)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -70,6 +87,39 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn linked_launchers_work_but_pipes_and_oversized_files_are_skipped() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("vexel-launcher-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("source");
+        let entry = dir.join("example.desktop");
+        symlink(&source, &entry).unwrap();
+        fs::write(&source, "[Desktop Entry]\nName=Grüße\n").unwrap();
+        assert_eq!(
+            read_desktop_entry(&entry).unwrap(),
+            "[Desktop Entry]\nName=Grüße\n"
+        );
+        assert!(read_bounded_file(&entry, 1024).is_err());
+        File::create(&source)
+            .unwrap()
+            .set_len(1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(
+            read_desktop_entry(&entry).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        fs::remove_file(&source).unwrap();
+        let name = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_desktop_entry(&entry).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn concurrent_settings_writes_are_private_and_do_not_reuse_old_staging_files() {

@@ -694,7 +694,7 @@ pub fn query_default_apps() -> Vec<DefaultAppSlot> {
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Ok(raw) = super::files::read_desktop_entry(&path) else {
                 continue;
             };
             let mut in_entry = false;

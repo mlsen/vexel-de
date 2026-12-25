@@ -434,7 +434,7 @@ fn try_exec_available(program: &str) -> bool {
 }
 
 fn parse_desktop_file(path: &Path, file_id: &str, desktops: &[String]) -> Option<DesktopApp> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = vexel_protocol::sys::files::read_desktop_entry(path).ok()?;
     let mut in_entry = false;
     let mut localized_fields: Vec<(String, String)> = Vec::new();
     let mut exec: Option<String> = None;

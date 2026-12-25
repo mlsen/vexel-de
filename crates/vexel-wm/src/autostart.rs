@@ -236,7 +236,7 @@ pub fn discover_xdg_autostart_in_dirs(dirs: &[PathBuf]) -> Vec<AutostartEntry> {
             if !seen.insert(file_name.to_string()) {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
+            let Ok(content) = vexel_protocol::sys::files::read_desktop_entry(&path) else {
                 continue;
             };
             if let Some(entry) = parse_autostart_desktop(file_name, &content) {

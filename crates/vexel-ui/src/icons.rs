@@ -334,7 +334,7 @@ pub fn load_icon_file(
     target_px: u32,
     symbolic_tint: Option<Color>,
 ) -> Option<IconPixmap> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = vexel_protocol::sys::files::read_bounded_resource(path, 16 * 1024 * 1024).ok()?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -923,7 +923,9 @@ pub fn app_icon_name(app_id: &str) -> Option<String> {
     let lower = id.to_ascii_lowercase();
     for dir in xdg_application_dirs() {
         for stem in [id, lower.as_str()] {
-            if let Ok(contents) = fs::read_to_string(dir.join(format!("{stem}.desktop"))) {
+            if let Ok(contents) =
+                vexel_protocol::sys::files::read_desktop_entry(&dir.join(format!("{stem}.desktop")))
+            {
                 if let Some(icon) = desktop_entry_icon(&contents) {
                     return Some(icon);
                 }

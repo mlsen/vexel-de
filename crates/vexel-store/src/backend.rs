@@ -1629,7 +1629,7 @@ fn has_window(outs: &[PathBuf]) -> bool {
         .flat_map(|dir| dir.flatten())
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|e| e == "desktop"))
-        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|path| vexel_protocol::sys::files::read_desktop_entry(&path).ok())
         .any(|entry| {
             !entry
                 .lines()
