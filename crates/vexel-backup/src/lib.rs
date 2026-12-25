@@ -9,8 +9,7 @@
 mod config;
 mod restic;
 
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -121,7 +120,7 @@ impl State {
 /// Progress of the running backup, `None` if none is running.
 pub fn progress(paths: &Paths) -> Option<Progress> {
     // Only the lock tells: a file left behind by a crash does not count.
-    if try_lock(paths).is_some() {
+    if !matches!(try_lock(paths), Ok(None)) {
         return None;
     }
     let text = fs::read_to_string(&paths.progress).unwrap_or_default();
@@ -129,29 +128,59 @@ pub fn progress(paths: &Paths) -> Option<Progress> {
 }
 
 /// Like [`try_lock`], but does not stumble over [`progress`], which takes the lock for a moment.
-fn lock(paths: &Paths) -> Option<File> {
-    (0..10).find_map(|attempt| {
+fn lock(paths: &Paths) -> Result<Option<File>, String> {
+    for attempt in 0..10 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(20));
         }
-        try_lock(paths)
-    })
+        if let Some(lock) = try_lock(paths)? {
+            return Ok(Some(lock));
+        }
+    }
+    Ok(None)
 }
 
-/// Held while a backup or the setup is running; freed by the kernel if we crash.
-fn try_lock(paths: &Paths) -> Option<File> {
-    if let Some(dir) = paths.lock.parent() {
-        fs::create_dir_all(dir).ok()?;
+fn open_lock(path: &Path) -> Result<File, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(fail)?;
     }
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&paths.lock)
-        .ok()?;
-    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    taken.then_some(file)
+        .open(path)
+        .map_err(fail)
+}
+
+/// Only a busy lock means another backup is running. A full drive or a broken runtime
+/// directory must reach the caller as an error instead of silently disabling the timer.
+fn try_lock(paths: &Paths) -> Result<Option<File>, String> {
+    let file = open_lock(&paths.lock)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", paths.lock.display())),
+    }
+}
+
+/// Held only while changing the configuration. The schedule can change even during
+/// a long backup, without a stale copy of the config switching the target back.
+fn config_lock(paths: &Paths) -> Result<File, String> {
+    let file = open_lock(&paths.lock.with_extension("config.lock"))?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+pub fn schedule(paths: &Paths, enabled: bool, interval: Interval) -> Result<(), String> {
+    let _changes = config_lock(paths)?;
+    Config {
+        enabled,
+        interval,
+        ..Config::load(paths)?
+    }
+    .save(paths)
 }
 
 /// Prepares `target` for backups with `password` and remembers both. A backup that is already
@@ -160,7 +189,7 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
     if password.chars().count() < 8 {
         return Err(vexel_i18n::t("backup.err_password_short"));
     }
-    let _lock = lock(paths).ok_or_else(|| vexel_i18n::t("backup.err_busy"))?;
+    let _lock = lock(paths)?.ok_or_else(|| vexel_i18n::t("backup.err_busy"))?;
     if let Target::Folder(folder) = &target {
         if !folder.is_dir() {
             return Err(vexel_i18n::tf(
@@ -170,6 +199,7 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
         }
     }
     target.check_location(&paths.home)?;
+    Config::load(paths)?;
     // Kept beside the current one until everything worked.
     let key = paths.key.with_extension("key.new");
     config::write_private(&key, password)?;
@@ -178,12 +208,13 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
         let _ = fs::remove_file(&key);
         return Err(failure.message(&target));
     }
-    fs::rename(&key, &paths.key).map_err(|e| e.to_string())?;
+    let _changes = config_lock(paths)?;
     let config = Config {
         enabled: true,
         target: Some(target),
-        ..Config::load(paths).unwrap_or_default()
+        ..Config::load(paths)?
     };
+    fs::rename(&key, &paths.key).map_err(|e| e.to_string())?;
     config.save(paths)?;
     State {
         set_up: Some(now()),
@@ -194,6 +225,10 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
 
 /// Makes a backup; with `if_due` only when the chosen time has passed.
 pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
+    // Load the target only after setup has also published its matching password.
+    let Some(_lock) = lock(paths)? else {
+        return Ok(Outcome::Busy);
+    };
     let config = Config::load(paths)?;
     let Some(target) = config.target.clone() else {
         return Ok(Outcome::Off);
@@ -201,9 +236,6 @@ pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
     if if_due && !config.enabled {
         return Ok(Outcome::Off);
     }
-    let Some(_lock) = lock(paths) else {
-        return Ok(Outcome::Busy);
-    };
     let mut state = State::load(paths);
     if if_due && !state.due(config.interval, now()) {
         return Ok(Outcome::NotDue);

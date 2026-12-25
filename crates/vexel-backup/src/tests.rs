@@ -153,6 +153,43 @@ fn a_broken_config_is_not_taken_for_none() {
     assert_eq!(Config::load(paths).unwrap(), config);
     fs::write(&paths.config, "target = 5").unwrap();
     assert!(run(paths, true).is_err());
+    assert!(schedule(paths, false, Interval::Hourly).is_err());
+    assert!(set_up(paths, Target::Folder(sandbox.drive()), "ein Passwort").is_err());
+    assert_eq!(fs::read_to_string(&paths.config).unwrap(), "target = 5");
+    assert!(!paths.key.exists());
+}
+
+#[test]
+fn an_unusable_lock_is_not_a_running_backup() {
+    let sandbox = Sandbox::new("bad-lock");
+    let paths = &sandbox.paths;
+    fs::create_dir_all(&paths.lock).unwrap();
+    assert_eq!(progress(paths), None);
+    assert!(run(paths, true)
+        .unwrap_err()
+        .contains(paths.lock.to_str().unwrap()));
+}
+
+#[test]
+fn changing_the_schedule_keeps_the_target_during_a_backup() {
+    let sandbox = Sandbox::new("schedule");
+    let paths = &sandbox.paths;
+    let config = Config {
+        target: Some(Target::Folder(sandbox.drive())),
+        exclude: vec!["a".to_string()],
+        ..Config::default()
+    };
+    config.save(paths).unwrap();
+    let _backup = lock(paths).unwrap().unwrap();
+    schedule(paths, false, Interval::Weekly).unwrap();
+    assert_eq!(
+        Config::load(paths).unwrap(),
+        Config {
+            enabled: false,
+            interval: Interval::Weekly,
+            ..config
+        }
+    );
 }
 
 #[test]
@@ -160,7 +197,7 @@ fn only_one_backup_runs_at_a_time() {
     let sandbox = Sandbox::new("lock");
     let paths = &sandbox.paths;
     assert_eq!(progress(paths), None);
-    let held = lock(paths).unwrap();
+    let held = lock(paths).unwrap().unwrap();
     assert_eq!(progress(paths), Some(Progress::default()));
     assert!(set_up(paths, Target::Folder(sandbox.drive()), "ein Passwort").is_err());
     drop(held);
