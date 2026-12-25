@@ -474,14 +474,52 @@ pub(crate) fn split_for_suffix(name: &str) -> (String, String) {
 }
 
 pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
-    let candidate = dest_dir.join(name);
-    if fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
-    }
-    let (stem, ext) = split_for_suffix(name);
+    unique_sibling(dest_dir, name, true)
+}
 
-    for i in 1..10_000 {
-        let next = dest_dir.join(format!("{stem} ({i}){ext}"));
+pub fn unique_dir_path(dest_dir: &Path, name: &str) -> PathBuf {
+    unique_sibling(dest_dir, name, false)
+}
+
+/// Keep both, even when adding a suffix would exceed the destination's name
+/// limit. A dangling symlink also occupies its name.
+fn unique_sibling(dest_dir: &Path, name: &str, keep_ext: bool) -> PathBuf {
+    let candidate = dest_dir.join(name);
+    let too_long = match fs::symlink_metadata(&candidate) {
+        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => true,
+        Err(_) => return candidate,
+        Ok(_) => false,
+    };
+    let max = CString::new(dest_dir.as_os_str().as_encoded_bytes())
+        .ok()
+        .and_then(|path| {
+            // SAFETY: path is a NUL-terminated directory name.
+            usize::try_from(unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) }).ok()
+        })
+        .filter(|&max| max > 0)
+        .unwrap_or(255);
+    let (stem, ext) = if keep_ext {
+        split_for_suffix(name)
+    } else {
+        (name.to_owned(), String::new())
+    };
+    let suffixed = |suffix: &str| {
+        // A very long dotted tail is part of the name, not an extension.
+        let (stem, ext) = if ext.len() + suffix.len() + 4 > max {
+            (name, "")
+        } else {
+            (stem.as_str(), ext.as_str())
+        };
+        let end = stem.floor_char_boundary(max.saturating_sub(suffix.len() + ext.len()));
+        dest_dir.join(format!("{}{suffix}{ext}", &stem[..end]))
+    };
+    let first = if too_long { 0 } else { 1 };
+    for i in first..10_000 {
+        let next = if i == 0 {
+            suffixed("")
+        } else {
+            suffixed(&format!(" ({i})"))
+        };
         if fs::symlink_metadata(&next).is_err() {
             return next;
         }
@@ -490,7 +528,7 @@ pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    dest_dir.join(format!("{stem}_{ts}{ext}"))
+    suffixed(&format!("_{ts}"))
 }
 
 const MAX_COPY_DEPTH: usize = 128;
@@ -766,21 +804,6 @@ pub fn open_terminal_in(dir: &Path) {
         return;
     }
     let _ = spawn_detached(Command::new("foot").current_dir(dir));
-}
-
-pub fn unique_dir_path(dest_dir: &Path, name: &str) -> PathBuf {
-    // symlink_metadata: a dangling link of that name also counts as taken.
-    let candidate = dest_dir.join(name);
-    if fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
-    }
-    for i in 1..1000 {
-        let next = dest_dir.join(format!("{name} ({i})"));
-        if fs::symlink_metadata(&next).is_err() {
-            return next;
-        }
-    }
-    dest_dir.join(format!("{name}_extracted"))
 }
 
 pub fn is_archive_path(path: &Path) -> bool {
@@ -1298,6 +1321,30 @@ mod tests {
         assert!(!is_mount_point(&link));
         assert!(!has_mount(&dir, true));
         remove_dir_all_force(&dir).unwrap();
+    }
+
+    #[test]
+    fn keep_both_and_extraction_fit_long_names_without_splitting_characters() {
+        let dir = env::temp_dir().join(format!("vexel-files-long-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let name = format!("{}.tar.gz", "ü".repeat(124));
+        fs::write(dir.join(&name), "first").unwrap();
+        for i in 1..=2 {
+            let next = unique_dest_path(&dir, &name);
+            assert!(next.to_str().unwrap().ends_with(&format!(" ({i}).tar.gz")));
+            fs::File::create_new(next).unwrap();
+        }
+        let folder = unique_dir_path(&dir, &name);
+        assert!(folder.to_str().unwrap().ends_with(" (1)"));
+        fs::create_dir(folder).unwrap();
+        let long_ext = format!("a.{}", "x".repeat(253));
+        fs::write(dir.join(&long_ext), "keep").unwrap();
+        fs::File::create_new(unique_dest_path(&dir, &long_ext)).unwrap();
+        let oversized = format!("{}.zip", "ą".repeat(160));
+        let next = unique_dest_path(&dir, &oversized);
+        assert_eq!(next.extension().unwrap(), "zip");
+        fs::File::create_new(next).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
