@@ -172,6 +172,15 @@ in
       '';
     };
 
+    enableVpn = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install NetworkManager's OpenVPN plugin, which VEXEL Settings needs to import and
+        connect .ovpn profiles. WireGuard works without it.
+      '';
+    };
+
     enableFileTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -440,6 +449,10 @@ in
         Persistent = true;
       };
     };
+
+    networking.networkmanager.plugins =
+      lib.mkIf (cfg.enableVpn && config.networking.networkmanager.enable)
+        [ pkgs.networkmanager-openvpn ];
 
     # Backup of the home folder, set up in VEXEL Settings. The timer only looks whether one is
     # due, so a backup that was missed (switched off, drive not there) is made soon after.
