@@ -538,6 +538,24 @@ mod tests {
     }
 
     #[test]
+    fn png_orientation_and_info_use_metadata_from_the_decoder() {
+        use crate::loader::{parse_basic_exif, ExifTag};
+        let dir = test_dir("png-info");
+        let path = dir.join("portrait.png");
+        let mut enc = png::PngEncoder::new(File::create(&path).unwrap());
+        enc.set_exif_metadata(exif()).unwrap();
+        enc.write_image(&[255; 8], 2, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        let img = decode_image_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!((img.width, img.height), (1, 2));
+        let tags = parse_basic_exif(img.source.exif.as_deref().unwrap());
+        assert!(tags.contains(&(ExifTag::Make, "VEXEL".into())));
+        assert!(tags.contains(&(ExifTag::Orientation, "6".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn saved_photo_keeps_metadata_and_quality() {
         let dir = test_dir("save-jpeg");
         let path = dir.join("photo.jpg");

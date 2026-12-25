@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, BufReader};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,19 +20,29 @@ pub struct SourceInfo {
 }
 
 /// Tells whether another program has changed a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
     modified: Option<SystemTime>,
 }
 
 impl FileStamp {
     pub fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
-        Some(Self {
+        Some(Self::from_meta(&meta))
+    }
+
+    pub fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
             len: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
             modified: meta.modified().ok(),
-        })
+        }
     }
 }
 
@@ -224,24 +236,34 @@ pub fn scan_folder_images(target: &Path) -> (Vec<PathBuf>, usize) {
     (list, idx)
 }
 
-/// Width and height from the file header.
-fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+/// A named pipe can be opened explicitly or replace a file after a folder scan.
+/// It must not leave the only decoder or saver waiting for a writer.
+pub fn open_image_file(path: &Path) -> io::Result<fs::File> {
+    let source = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !source.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(source)
 }
 
+#[cfg(test)]
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
+    decode_if(path, |_| true).transpose().unwrap()
+}
+
+/// Check the prefetch budget after reading the header and reuse the decoder for the pixels.
+/// In particular, even a dimensions-only JPEG decoder reads the entire file into memory.
+fn decode_if(
+    path: &Path,
+    accept: impl FnOnce(usize) -> bool,
+) -> Result<Option<DecodedImage>, String> {
     let err =
         |key: &str, e: &dyn std::fmt::Display| vexel_i18n::tf(key, &[("error", &e.to_string())]);
-    // Taken before reading: a change during that time is noticed later.
-    let file = FileStamp::of(path).unwrap_or(FileStamp {
-        len: 0,
-        modified: None,
-    });
+    let source = open_image_file(path).map_err(|e| err("view.err_read", &e))?;
+    let file = FileStamp::from_meta(&source.metadata().map_err(|e| err("view.err_read", &e))?);
     let fmt_lbl = path
         .extension()
         .and_then(|e| e.to_str())
@@ -250,13 +272,29 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     const MAX_VIEW_DIM: u32 = 32_768;
     const MAX_VIEW_PIXELS: u64 = 200_000_000;
     const MAX_DECODED_BYTES: u64 = 1024 * 1024 * 1024;
-    let dim_reader = image::ImageReader::open(path)
-        .map_err(|e| err("view.err_read", &e))?
+    let mut reader = image::ImageReader::new(BufReader::new(source));
+    if let Ok(format) = ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let mut reader = reader
         .with_guessed_format()
         .map_err(|e| err("view.err_format", &e))?;
-    let (w, h) = dim_reader
-        .into_dimensions()
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_VIEW_DIM);
+    limits.max_image_height = Some(MAX_VIEW_DIM);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let format = reader.format();
+    if format == Some(ImageFormat::Jpeg) && file.len > MAX_DECODED_BYTES {
+        return Err(err(
+            "view.err_read",
+            &io::Error::from(io::ErrorKind::FileTooLarge),
+        ));
+    }
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|e| err("view.err_dimensions", &e))?;
+    let (w, h) = decoder.dimensions();
     let too_large = || {
         let (w, h) = (w.to_string(), h.to_string());
         vexel_i18n::tf("view.err_too_large", &[("w", &w), ("h", &h)])
@@ -269,34 +307,19 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     {
         return Err(too_large());
     }
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| err("view.err_read", &e))?
-        .with_guessed_format()
-        .map_err(|e| err("view.err_format", &e))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_VIEW_DIM);
-    limits.max_image_height = Some(MAX_VIEW_DIM);
-    limits.max_alloc = Some(MAX_DECODED_BYTES);
-    reader.limits(limits);
-    let format = reader.format();
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| err("view.err_decode", &e))?;
     if decoder.total_bytes() > MAX_DECODED_BYTES {
         return Err(too_large());
+    }
+    if !accept(w as usize * h as usize * 4) {
+        return Ok(None);
     }
     let source = SourceInfo {
         format: format.unwrap_or(ImageFormat::Png),
         exif: decoder.exif_metadata().ok().flatten(),
         icc: decoder.icc_profile().ok().flatten(),
     };
+    let orientation = decoder.orientation().map(|o| o.to_exif()).unwrap_or(1);
     let img = DynamicImage::from_decoder(decoder).map_err(|e| err("view.err_decode", &e))?;
-    // Apply EXIF Orientation (tag 0x0112) so portrait smartphone JPEGs display upright!
-    let orientation = parse_basic_exif(path)
-        .into_iter()
-        .find(|(tag, _)| *tag == ExifTag::Orientation)
-        .and_then(|(_, v)| v.parse::<u16>().ok())
-        .unwrap_or(1);
     let mut decoded = DecodedImage::from_dynamic(path.to_path_buf(), file, fmt_lbl, source, img);
     // Orientation fix-up on the final RGBA buffer: flips (and 180° = both flips) run in place,
     // only 90° rotations need a second buffer.
@@ -319,7 +342,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         8 => decoded.rotate_90_ccw(),
         _ => {}
     }
-    Ok(decoded)
+    Ok(Some(decoded))
 }
 
 /// The EXIF facts the info card shows.
@@ -355,106 +378,69 @@ impl ExifTag {
     }
 }
 
-/// Extracts basic EXIF metadata (Camera Make/Model, DateTime, Software, Orientation) from JPEG APP1 headers.
-/// Reads only the first 128 KiB to avoid loading multi-megabyte photos on the UI thread.
-pub fn parse_basic_exif(path: &Path) -> Vec<(ExifTag, String)> {
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut header = [0u8; 2];
-    if file.read_exact(&mut header).is_err() || header != [0xFF, 0xD8] {
-        return Vec::new();
-    }
-    let mut buf = Vec::with_capacity(64 * 1024);
-    buf.extend_from_slice(&header);
-    let _ = file.take(128 * 1024).read_to_end(&mut buf);
-    parse_basic_exif_bytes(&buf)
-}
-
-pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(ExifTag, String)> {
+/// Read the cached EXIF block, so displaying a prefetched image needs no file I/O.
+pub fn parse_basic_exif(data: &[u8]) -> Vec<(ExifTag, String)> {
     let mut out = Vec::new();
-    if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
+    let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    if tiff.len() < 8 {
         return out;
     }
-    let mut pos = 2usize;
-    while pos + 4 <= data.len() {
-        if data[pos] != 0xFF {
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return out,
+    };
+    let rd16 = |off: usize| -> Option<u16> {
+        let b = tiff.get(off..)?.get(..2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let b = tiff.get(off..)?.get(..4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let Some(ifd_off) = rd32(4).map(|v| v as usize) else {
+        return out;
+    };
+    let Some(entries) = rd16(ifd_off).map(|v| v as usize) else {
+        return out;
+    };
+    for i in 0..entries.min(64) {
+        let eoff = ifd_off + 2 + i * 12;
+        let (Some(tag), Some(typ), Some(cnt)) = (rd16(eoff), rd16(eoff + 2), rd32(eoff + 4)) else {
             break;
-        }
-        let marker = data[pos + 1];
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        if seg_len < 2 || pos + 2 + seg_len > data.len() {
-            break;
-        }
-        let payload = &data[pos + 4..pos + 2 + seg_len];
-        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") && payload.len() >= 14 {
-            let tiff = &payload[6..];
-            let le = match &tiff[0..2] {
-                b"II" => true,
-                b"MM" => false,
-                _ => return out,
+        };
+        let Some(tag) = ExifTag::from_id(tag) else {
+            continue;
+        };
+        if typ == 2 && (1..=4096).contains(&cnt) {
+            // ASCII string
+            let slice = if cnt <= 4 {
+                tiff.get(eoff + 8..eoff + 8 + cnt as usize)
+            } else {
+                rd32(eoff + 8).and_then(|o| tiff.get(o as usize..)?.get(..cnt as usize))
             };
-            let rd16 = |off: usize| -> Option<u16> {
-                let b = tiff.get(off..off + 2)?;
-                Some(if le {
-                    u16::from_le_bytes([b[0], b[1]])
-                } else {
-                    u16::from_be_bytes([b[0], b[1]])
-                })
-            };
-            let rd32 = |off: usize| -> Option<u32> {
-                let b = tiff.get(off..off + 4)?;
-                Some(if le {
-                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                } else {
-                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-                })
-            };
-            let Some(ifd_off) = rd32(4).map(|v| v as usize) else {
-                return out;
-            };
-            let Some(entries) = rd16(ifd_off).map(|v| v as usize) else {
-                return out;
-            };
-            for i in 0..entries.min(64) {
-                let eoff = ifd_off + 2 + i * 12;
-                let (Some(tag), Some(typ), Some(cnt)) =
-                    (rd16(eoff), rd16(eoff + 2), rd32(eoff + 4))
-                else {
-                    break;
-                };
-                let Some(tag) = ExifTag::from_id(tag) else {
-                    continue;
-                };
-                if typ == 2 && cnt > 0 {
-                    // ASCII string
-                    let slice = if cnt <= 4 {
-                        tiff.get(eoff + 8..eoff + 8 + cnt as usize)
-                    } else {
-                        rd32(eoff + 8).and_then(|o| tiff.get(o as usize..o as usize + cnt as usize))
-                    };
-                    if let Some(raw_s) = slice {
-                        let s = String::from_utf8_lossy(raw_s)
-                            .trim_end_matches('\0')
-                            .trim()
-                            .to_string();
-                        if !s.is_empty() {
-                            out.push((tag, s));
-                        }
-                    }
-                } else if typ == 3 && tag == ExifTag::Orientation {
-                    if let Some(val) = rd16(eoff + 8) {
-                        out.push((tag, val.to_string()));
-                    }
+            if let Some(raw_s) = slice {
+                let s = String::from_utf8_lossy(raw_s)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string();
+                if !s.is_empty() {
+                    out.push((tag, s));
                 }
             }
-            break;
+        } else if typ == 3 && tag == ExifTag::Orientation {
+            if let Some(val) = rd16(eoff + 8) {
+                out.push((tag, val.to_string()));
+            }
         }
-        pos += 2 + seg_len;
     }
     out
 }
@@ -544,18 +530,20 @@ impl ImagePrefetcher {
                         };
                     }
                 };
-                // Only a header read; a broken file gets its error from the decoder below.
-                let bytes = image_dimensions(&path).map_or(0, |(w, h)| w as usize * h as usize * 4);
-                {
+                let result = decode_if(&path, |bytes| {
                     let Ok(mut q) = worker_queue.0.lock() else {
-                        return;
+                        return false;
                     };
-                    if !q.fits(&path, bytes, max_bytes) {
+                    let fits = q.fits(&path, bytes, max_bytes);
+                    if !fits {
                         q.in_flight.remove(&path);
-                        continue;
                     }
-                }
-                let res = decode_image_file(&path).map(Arc::new);
+                    fits
+                });
+                let Some(res) = result.transpose() else {
+                    continue;
+                };
+                let res = res.map(Arc::new);
                 if res_tx.send((path, res)).is_err() {
                     return;
                 }
@@ -690,7 +678,7 @@ pub fn test_image(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> Decoded
         height,
         file: FileStamp {
             len: rgba.len() as u64,
-            modified: None,
+            ..FileStamp::default()
         },
         format_label: "PNG".into(),
         source: Arc::new(SourceInfo {
@@ -733,6 +721,42 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pf.drain_ready();
         assert!(pf.queue.0.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn named_pipe_cannot_block_the_decoder() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = test_dir("decode-fifo");
+        let path = dir.join("pipe.png");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let mut pf = ImagePrefetcher::spawn(4, move || {
+            let _ = tx.send(());
+        });
+        pf.schedule(&path, &[]);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(pf.drain_ready()[0].1.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacement_with_preserved_size_and_time_invalidates_the_cache() {
+        let dir = test_dir("replaced");
+        let path = dir.join("a.png");
+        image::RgbaImage::new(3, 3).save(&path).unwrap();
+        let mut pf = ImagePrefetcher::spawn(4, || {});
+        pf.update_cached(Arc::new(decode_image_file(&path).unwrap()));
+        let other = dir.join("b.png");
+        fs::copy(&path, &other).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::open(&other)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(pf.get_cached(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -863,7 +887,7 @@ mod tests {
         // Bottom-right cropped pixel was (2, 1) -> R=100, G=100
         assert_eq!(&img.rgba[12..16], &[100, 100, 12, 255]);
 
-        // Minimal synthetic JPEG with APP1 Exif II header + Make="VEXEL"
+        // Little-endian JPEG EXIF block + Make="VEXEL"
         let mut tiff = Vec::new();
         tiff.extend_from_slice(b"II"); // little-endian
         tiff.extend_from_slice(&42u16.to_le_bytes());
@@ -877,14 +901,7 @@ mod tests {
         tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
         tiff.extend_from_slice(b"VEXEL\0");
 
-        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        let seg_len = (2 + 6 + tiff.len()) as u16;
-        jpeg.extend_from_slice(&seg_len.to_be_bytes());
-        jpeg.extend_from_slice(b"Exif\0\0");
-        jpeg.extend_from_slice(&tiff);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
-
-        let tags = parse_basic_exif_bytes(&jpeg);
+        let tags = parse_basic_exif(&tiff);
         assert_eq!(tags, vec![(ExifTag::Make, "VEXEL".to_string())]);
     }
 }

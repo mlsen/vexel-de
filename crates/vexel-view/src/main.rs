@@ -570,7 +570,12 @@ impl ViewApp {
     }
 
     fn show_image(&mut self, img: Arc<DecodedImage>) {
-        self.exif_tags = parse_basic_exif(&img.path);
+        self.exif_tags = img
+            .source
+            .exif
+            .as_deref()
+            .map(parse_basic_exif)
+            .unwrap_or_default();
         self.session.show(Some(img));
         self.bump_img_gen();
         self.loading = false;
