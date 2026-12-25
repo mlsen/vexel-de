@@ -198,43 +198,31 @@ impl SettingsRenderer {
 
         let mut cy = y + 42.0 * s;
 
-        if net.loading && !net.loaded_once {
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.scanning"),
-                x as i32,
-                (cy + 8.0 * s) as i32,
-                w as i32,
-                (26.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.2 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
+        // A translated hint may take several lines in a docked window.
+        let hint = |canvas: &mut Canvas, text: &mut TextEngine, y: f32, key: &str| {
+            let style = TextStyle {
+                font_family: ui_font,
+                size: 11.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            };
+            let message = vexel_i18n::t(key);
+            let height = text.measure_wrapped_height(&message, w as i32, 1.35, style);
+            let row = (height as f32 + 16.0 * s).max(38.0 * s);
+            let top = y + (row - height as f32) / 2.0;
+            text.draw_text_wrapped(
+                canvas, &message, x as i32, top as i32, w as i32, height, 1.35, style,
             );
-            self.track_bottom(cy + 40.0 * s);
+            y + row
+        };
+        if net.loading && !net.loaded_once {
+            self.track_bottom(hint(canvas, text, cy, "settings.network.scanning"));
             return;
         }
 
         if !snap.available {
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.nm_unavailable"),
-                x as i32,
-                (cy + 8.0 * s) as i32,
-                w as i32,
-                (26.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.2 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            self.track_bottom(cy + 40.0 * s);
+            self.track_bottom(hint(canvas, text, cy, "settings.network.nm_unavailable"));
             return;
         }
 
@@ -324,23 +312,7 @@ impl SettingsRenderer {
             c_border,
         );
         if snap.devices.is_empty() {
-            let rh = 38.0 * s;
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.no_interfaces"),
-                x as i32,
-                cy as i32,
-                w as i32,
-                rh as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            cy += rh;
+            cy = hint(canvas, text, cy, "settings.network.no_interfaces");
             self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for dev in &snap.devices {
@@ -527,43 +499,13 @@ impl SettingsRenderer {
             cy = py + ph + 10.0 * s;
         }
 
-        if !snap.wifi_enabled {
-            let rh = 38.0 * s;
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.wifi_disabled"),
-                x as i32,
-                cy as i32,
-                w as i32,
-                rh as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            cy += rh;
-            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
-        } else if snap.wifi_networks.is_empty() {
-            let rh = 38.0 * s;
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.no_wifi"),
-                x as i32,
-                cy as i32,
-                w as i32,
-                rh as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            cy += rh;
+        if !snap.wifi_enabled || snap.wifi_networks.is_empty() {
+            let key = if snap.wifi_enabled {
+                "settings.network.no_wifi"
+            } else {
+                "settings.network.wifi_disabled"
+            };
+            cy = hint(canvas, text, cy, key);
             self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for (idx, ap) in snap.wifi_networks.iter().enumerate() {
@@ -998,23 +940,7 @@ impl SettingsRenderer {
         }
 
         if snap.saved_connections.is_empty() {
-            let rh = 38.0 * s;
-            text.draw_text(
-                canvas,
-                &vexel_i18n::t("settings.network.no_saved"),
-                x as i32,
-                cy as i32,
-                w as i32,
-                rh as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            self.track_bottom(cy + rh);
+            self.track_bottom(hint(canvas, text, cy, "settings.network.no_saved"));
         } else {
             for conn in &snap.saved_connections {
                 let rh = 44.0 * s;
