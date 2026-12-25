@@ -33,6 +33,19 @@ fn remove_image_files(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+fn write_image(dir: &Path, id: u64, png: &[u8]) -> io::Result<PathBuf> {
+    create_private_dir(dir)?;
+    let path = dir.join(format!("clip-{id}.png"));
+    write_private_file(&path, png)?;
+    // Never pair a repaired image or a re-used ID with a stale thumbnail.
+    let thumb = crate::thumb::thumb_path(&path);
+    let _ = fs::remove_file(&thumb);
+    if let Some(t) = crate::thumb::make_from_png(png) {
+        let _ = write_private_file(&thumb, &crate::thumb::encode(&t));
+    }
+    Ok(path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ClipContent {
@@ -615,6 +628,20 @@ impl ClipStore {
             e.hash == h
                 && matches!(&e.content, ClipContent::Image { bytes_len, .. } if *bytes_len == png_bytes.len())
         }) {
+            // A missing file also blocks a later change of history location.
+            // Repair it in place without losing the user's pin or entry ID.
+            let entry = &mut self.entries[index];
+            if let ClipContent::Image { path, bytes_len } = &mut entry.content {
+                let intact = path.parent() == Some(dir)
+                    && owned_directory(dir)
+                    && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == *bytes_len as u64);
+                if !intact {
+                    let Ok(repaired) = write_image(dir, entry.id, png_bytes) else {
+                        return false;
+                    };
+                    *path = repaired;
+                }
+            }
             self.touch_entry(index, false);
             return true;
         }
@@ -623,22 +650,11 @@ impl ClipStore {
         if self.entries.iter().filter(|e| e.pinned).count() >= max_history.clamp(10, 500) {
             return false;
         }
-        if create_private_dir(dir).is_err() {
-            return false;
-        }
         let id = self.next_id.max(1);
-        self.next_id = id + 1;
-        let path = dir.join(format!("clip-{id}.png"));
-        // Ids restart after a store reset: never pair this image with an older
-        // image's thumbnail if making the new one fails.
-        let _ = fs::remove_file(crate::thumb::thumb_path(&path));
-        if write_private_file(&path, png_bytes).is_err() {
+        let Ok(path) = write_image(dir, id, png_bytes) else {
             return false;
-        }
-        // Pre-scaled thumbnail for the popup (decoding a 4K PNG there costs 50-150 ms).
-        if let Some(t) = crate::thumb::make_from_png(png_bytes) {
-            let _ = write_private_file(&crate::thumb::thumb_path(&path), &crate::thumb::encode(&t));
-        }
+        };
+        self.next_id = id + 1;
         self.entries.insert(
             0,
             ClipEntry {
@@ -939,6 +955,37 @@ mod tests {
         assert!(ClipStore::configure_at(from, to, &previous, &next, |_| Ok(())).is_err());
         assert!(!to.file.exists());
         assert!(from.file.exists());
+    }
+
+    #[test]
+    fn copying_a_missing_image_again_repairs_the_pin_and_allows_migration() {
+        let places = TwoPlaces::new("repair");
+        let (here, other) = (&places.disk, &places.session);
+        let png = b"\x89PNG\r\n\x1a\nnew image";
+        let mut store = ClipStore::default();
+        assert!(store.push_png_at(png, &here.images, 10));
+        store.toggle_pin(1);
+        store.save_to(here, other, false).unwrap();
+        let path = image_path(&store.entries[0]);
+        fs::remove_file(path).unwrap();
+        fs::write(crate::thumb::thumb_path(path), b"stale").unwrap();
+
+        let saved =
+            ClipStore::update_at(here, other, |s| s.push_png_at(png, &here.images, 10)).unwrap();
+        assert_eq!(saved.entries.len(), 1);
+        assert!(saved.entries[0].pinned);
+        assert_eq!(saved.entries[0].id, 1);
+        assert_eq!(fs::read(path).unwrap(), png);
+        assert!(!crate::thumb::thumb_path(path).exists());
+        let next = ClipAppConfig {
+            persist_history: false,
+            ..Default::default()
+        };
+        let moved =
+            ClipStore::configure_at(here, other, &ClipAppConfig::default(), &next, |_| Ok(()))
+                .unwrap();
+        assert_eq!(fs::read(image_path(&moved.entries[0])).unwrap(), png);
+        assert!(!path.exists());
     }
 
     #[test]

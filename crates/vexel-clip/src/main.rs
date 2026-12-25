@@ -183,6 +183,8 @@ impl ClipApp {
             Ok(store) => {
                 self.store = store;
                 self.previews.clear();
+                // Ingest may have restored a missing image while the popup was open.
+                self.thumb_cache.retain(|_, thumb| thumb.is_some());
                 self.confirm_clear_at = None;
                 self.refresh_matches();
                 self.error_banner = None;
