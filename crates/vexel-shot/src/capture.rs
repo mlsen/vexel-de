@@ -267,11 +267,18 @@ impl CapturedFrame {
         let (Some(o), Some((sx, sy))) = (self.output.as_ref(), self.pixels_per_logical()) else {
             return (x as i32, y as i32, w, h);
         };
-        let gx = o.x + (x as f64 / sx).round() as i32;
-        let gy = o.y + (y as f64 / sy).round() as i32;
-        let gw = ((w as f64 / sx).round() as u32).max(2);
-        let gh = ((h as f64 / sy).round() as u32).max(2);
-        (gx, gy, gw, gh)
+        // Round both edges. Rounding offset and width independently can push
+        // the far edge one logical pixel onto the next monitor at 2x.
+        let axis = |pos: u32, length: u32, pixels: u32, scale: f64| {
+            let edge = |p: u32| (f64::from(p) / scale).round() as i32;
+            let limit = edge(pixels).max(2);
+            let start = edge(pos).min(limit - 2);
+            let end = edge(pos.saturating_add(length)).clamp(start + 2, limit);
+            (start, (end - start) as u32)
+        };
+        let (x, w) = axis(x, w, self.width, sx);
+        let (y, h) = axis(y, h, self.height, sy);
+        (o.x + x, o.y + y, w, h)
     }
 }
 
@@ -1303,6 +1310,18 @@ mod tests {
             frame_of(&outs, "DP-1", 1920, 1080).selection_to_global_logical((10, 20, 300, 200)),
             (1450, 20, 300, 200)
         );
+    }
+
+    #[test]
+    fn a_recorded_region_ends_on_the_shown_monitor_after_rounding() {
+        let screens = [out("eDP-1", 2880, 1800, 1440, 900, -1440, true)];
+        let frame = frame_of(&screens, "eDP-1", 2880, 1800);
+        for (x, y, w, h) in [(1, 1, 2879, 1799), (2875, 1795, 5, 5), (1, 1, 2880, 1800)] {
+            let (x, y, w, h) = frame.selection_to_global_logical((x, y, w, h));
+            let (_, _, w, h, _) = format_even_region_geometry(x, y, w, h);
+            assert!(x >= -1440 && x + w as i32 <= 0, "x={x}, w={w}");
+            assert!(y >= 0 && y + h as i32 <= 900, "y={y}, h={h}");
+        }
     }
 
     #[test]
