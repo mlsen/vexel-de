@@ -1753,13 +1753,13 @@ impl Perform for TerminalGrid {
                             row.reset(self.cols, blank);
                         }
                     }
-                    3 => {
-                        for row in &mut self.cells {
-                            row.reset(self.cols, blank);
-                        }
+                    // E3 erases saved lines only. The visible display has a
+                    // separate command (ED 2) and the alternate screen no history.
+                    3 if !self.is_alt_screen() => {
+                        let dropped = self.scrollback.len();
                         self.scrollback.clear();
                         self.scroll_offset = 0;
-                        self.selection = None;
+                        self.lines_dropped(dropped);
                     }
                     _ => {}
                 }
@@ -2904,6 +2904,27 @@ mod tests {
         assert_eq!(grid.selection, None, "its line left the scrollback");
         feed(&mut grid, b"\x1b[3J");
         assert_eq!(grid.scrollback.len(), 0);
+    }
+
+    #[test]
+    fn clearing_history_keeps_the_screen_and_its_selection() {
+        let mut grid = TerminalGrid::new(10, 2);
+        feed(&mut grid, b"a\r\nb\r\nc");
+        let visible = grid.stable_line(1);
+        let (a, b) = (GridPos { row: 1, col: 0 }, GridPos { row: 2, col: 0 });
+        grid.selection = Some((a, b));
+        grid.scroll_view(1);
+        feed(&mut grid, b"\x1b[3J");
+        assert!(grid.scrollback.is_empty());
+        assert_eq!(grid.scroll_offset, 0);
+        assert_eq!(grid.stable_line(0), visible);
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("b\nc"));
+        feed(&mut grid, b"\r\nd\x1b[?1049hTUI\x1b[3J");
+        assert_eq!(grid.scrollback.len(), 1);
+        assert_eq!(row_text(&grid, 0).trim_end(), "TUI");
+        feed(&mut grid, b"\x1b[?1049l\x1b[2J\x1b[3J");
+        assert!(grid.scrollback.is_empty());
+        assert!(grid.cells.iter().all(Row::is_blank));
     }
 
     #[test]
