@@ -658,6 +658,13 @@ fn bar_px(full_w: i32, frac: f32) -> i32 {
     (full_w as f32 * frac).round() as i32
 }
 
+fn visible_toasts(
+    items: &[NotificationItem],
+    now: Instant,
+) -> impl Iterator<Item = &NotificationItem> {
+    items.iter().filter(move |n| n.toast_visible(now)).take(3)
+}
+
 impl NotificationStore {
     pub fn new() -> Self {
         Self {
@@ -883,18 +890,9 @@ impl NotificationStore {
         cmd
     }
 
-    pub fn active_toasts(&self) -> Vec<&NotificationItem> {
-        let now = Instant::now();
-        self.items
-            .iter()
-            .filter(|n| n.toast_visible(now))
-            .take(3)
-            .collect()
-    }
-
     /// Whether any visible toast shows a countdown bar (i.e. needs periodic ticks).
     pub fn has_timed_toasts(&self) -> bool {
-        self.active_toasts().iter().any(|n| !n.persistent)
+        visible_toasts(&self.items, Instant::now()).any(|n| !n.persistent)
     }
 
     /// Time until the earliest toast expires (for the poll timeout).
@@ -912,8 +910,7 @@ impl NotificationStore {
     /// render (or a timed toast has not been rendered yet).
     pub fn progress_bars_changed(&self) -> bool {
         let now = Instant::now();
-        self.active_toasts()
-            .iter()
+        visible_toasts(&self.items, now)
             .filter(|n| !n.persistent)
             .any(
                 |n| match self.bar_widths.iter().find(|(id, _, _)| *id == n.id) {
@@ -1003,9 +1000,8 @@ impl NotificationStore {
             color: Color::WHITE,
             align: TextAlign::Left,
         };
-        let texts: Vec<ToastText> = self
-            .active_toasts()
-            .into_iter()
+        let now = Instant::now();
+        let texts: Vec<ToastText> = visible_toasts(&self.items, now)
             .map(|item| {
                 let (body, lines) = fit_lines(text, &item.body, max_w, TOAST_BODY_LINES, style);
                 ToastText {
@@ -1017,15 +1013,14 @@ impl NotificationStore {
             .collect();
         self.toast_texts = texts;
 
-        let active = self.active_toasts();
-        if active.is_empty() {
+        if self.toast_texts.is_empty() {
             return None;
         }
         let gap: u32 = vexel_ui::scale_logical_u32(8);
         let mut total_h: u32 = 0;
-        for (i, item) in active.iter().enumerate() {
+        for (i, item) in visible_toasts(&self.items, now).enumerate() {
             total_h += vexel_ui::scale_logical_u32(self.toast_card_height(item, theme));
-            if i + 1 < active.len() {
+            if i > 0 {
                 total_h += gap;
             }
         }
@@ -1041,10 +1036,10 @@ impl NotificationStore {
             .map_or(1, |t| t.lines);
         let s = vexel_ui::ui_layout_scale(1.0);
         let line = wrapped_line_px(toast_body_size(theme, s)) as f32 / s;
-        let buttons = if item.button_labels().is_empty() {
-            0
-        } else {
+        let buttons = if item.action.is_some() || item.dbus_button_actions().next().is_some() {
             BUTTON_H as u32
+        } else {
+            0
         };
         82 + ((lines - 1) as f32 * line).ceil() as u32 + buttons
     }
@@ -1099,16 +1094,8 @@ impl NotificationStore {
         let pad = (12.0 * s).round() as i32;
 
         let now = Instant::now();
-        let toasts: Vec<NotificationItem> = self
-            .items
-            .iter()
-            .filter(|n| n.toast_visible(now))
-            .take(3)
-            .cloned()
-            .collect();
-
         let mut y = 0i32;
-        for item in &toasts {
+        for item in visible_toasts(&self.items, now) {
             let card_h = (self.toast_card_height(item, theme) as f32 * s).round() as i32;
             let rect = HitRect {
                 x: 0,
@@ -1559,7 +1546,7 @@ mod tests {
             *transient = true;
         }
         store.apply_event(ev);
-        assert_eq!(store.active_toasts().len(), 1);
+        assert_eq!(visible_toasts(&store.items, Instant::now()).count(), 1);
         assert!(store.dismiss_toast(5));
         assert!(store.items.is_empty());
 
@@ -1633,7 +1620,7 @@ mod tests {
             item.expires_at = Instant::now();
         }
         assert!(!store.expire_toasts());
-        assert_eq!(store.active_toasts().len(), 2);
+        assert_eq!(visible_toasts(&store.items, Instant::now()).count(), 2);
         assert_eq!(store.until_next_expiry(), None);
     }
 
@@ -1662,8 +1649,14 @@ mod tests {
             item.expires_at = Instant::now();
         }
         assert!(store.expire_toasts());
-        assert_eq!(store.active_toasts().len(), 1);
-        assert_eq!(store.active_toasts()[0].id, 2);
+        assert_eq!(visible_toasts(&store.items, Instant::now()).count(), 1);
+        assert_eq!(
+            visible_toasts(&store.items, Instant::now())
+                .next()
+                .unwrap()
+                .id,
+            2
+        );
     }
 
     #[test]
@@ -1701,12 +1694,14 @@ mod tests {
         store.items[0].expires_at = Instant::now();
         // Held up while the pointer is on it.
         assert!(!store.expire_toasts());
-        assert_eq!(store.active_toasts().len(), 1);
+        assert_eq!(visible_toasts(&store.items, Instant::now()).count(), 1);
 
         store.forget_hover();
         store.items[0].expires_at = Instant::now();
         assert!(store.expire_toasts());
-        assert!(store.active_toasts().is_empty());
+        assert!(visible_toasts(&store.items, Instant::now())
+            .next()
+            .is_none());
     }
 
     #[test]
