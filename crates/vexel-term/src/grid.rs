@@ -283,6 +283,7 @@ fn reflow_rows(
 struct SavedCursor {
     row: usize,
     col: usize,
+    wrap_pending: bool,
     fg: TermColor,
     bg: TermColor,
     flags: CellFlags,
@@ -677,13 +678,13 @@ impl TerminalGrid {
         let alt = self.alt_cells.take().map(|primary| {
             let alt_cells = std::mem::replace(&mut self.cells, primary);
             let alt_cursor = (self.cursor_row, self.cursor_col, self.wrap_pending);
-            let (row, col) = match self.alt_saved_cursor {
-                Some(sc) => (sc.row, sc.col),
-                None => (self.last_used_row(), 0),
+            let (row, col, pending) = match self.alt_saved_cursor {
+                Some(sc) => (sc.row, sc.col, sc.wrap_pending),
+                None => (self.last_used_row(), 0, false),
             };
             self.cursor_row = row.min(self.rows - 1);
             self.cursor_col = col.min(self.cols - 1);
-            self.wrap_pending = false;
+            self.wrap_pending = pending;
             (alt_cells, alt_cursor)
         });
 
@@ -698,6 +699,7 @@ impl TerminalGrid {
             if let Some(sc) = self.alt_saved_cursor.as_mut() {
                 sc.row = self.cursor_row;
                 sc.col = self.cursor_col;
+                sc.wrap_pending = self.wrap_pending;
             }
             let primary = std::mem::replace(&mut self.cells, alt_cells);
             self.alt_cells = Some(primary);
@@ -1224,6 +1226,7 @@ impl TerminalGrid {
         SavedCursor {
             row: self.cursor_row,
             col: self.cursor_col,
+            wrap_pending: self.wrap_pending,
             fg: self.fg,
             bg: self.bg,
             flags: self.flags,
@@ -1238,16 +1241,14 @@ impl TerminalGrid {
         self.bg = sc.bg;
         self.flags = sc.flags;
         self.charsets = sc.charsets;
-        self.wrap_pending = false;
+        self.wrap_pending = sc.wrap_pending && self.cursor_col + 1 == self.cols;
     }
 
     fn enter_alt_screen(&mut self, save_cursor: bool) {
         if self.alt_cells.is_some() {
             return;
         }
-        if save_cursor {
-            self.alt_saved_cursor = Some(self.save_cursor());
-        }
+        self.alt_saved_cursor = save_cursor.then(|| self.save_cursor());
         let prev = std::mem::replace(&mut self.cells, vec![Row::blank(self.cols); self.rows]);
         self.alt_cells = Some(prev);
         self.cursor_row = 0;
@@ -1266,8 +1267,8 @@ impl TerminalGrid {
             self.scroll_bottom = self.rows - 1;
             self.wrap_pending = false;
             self.selection = None;
-            if restore_cursor {
-                if let Some(sc) = self.alt_saved_cursor.take() {
+            if let Some(sc) = self.alt_saved_cursor.take() {
+                if restore_cursor {
                     self.restore_cursor(sc);
                 }
             }
@@ -2010,6 +2011,26 @@ mod tests {
         assert_eq!(col(b"\x1b[Z"), 8);
         assert_eq!(col(b"\x1b[9Z"), 0);
         assert_eq!(col(b"\x1b[99I"), 39);
+    }
+
+    #[test]
+    fn restoring_the_cursor_at_the_margin_keeps_the_last_character() {
+        for commands in [
+            "\x1b7\r\x1b8",
+            "\x1b[s\r\x1b[u",
+            "\x1b[?1049hother\x1b[?1049l",
+        ] {
+            let mut grid = TerminalGrid::new(10, 3);
+            feed(&mut grid, format!("1234567890{commands}X").as_bytes());
+            assert_eq!(row_text(&grid, 0), "1234567890");
+            assert_eq!(grid.cells[1][0].ch, 'X');
+        }
+        // While a full-screen application is open the primary screen reflows.
+        let mut grid = TerminalGrid::new(10, 3);
+        feed(&mut grid, b"1234567890\x1b[?1049hother");
+        grid.resize(20, 3);
+        feed(&mut grid, b"\x1b[?1049lX");
+        assert_eq!(row_text(&grid, 0).trim_end(), "1234567890X");
     }
 
     #[test]
