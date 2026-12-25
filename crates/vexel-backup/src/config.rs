@@ -167,9 +167,16 @@ impl Target {
         if !host_ok || path.contains(char::is_control) {
             return Err(vexel_i18n::t("backup.err_target"));
         }
+        // SSH distinguishes the root folder (host:/) from the user home (host:).
+        let trimmed = path.trim_end_matches('/');
+        let path = if trimmed.is_empty() && path.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        };
         Ok(Self::Ssh {
             host: host.to_string(),
-            path: path.trim_end_matches('/').to_string(),
+            path: path.to_string(),
         })
     }
 
@@ -178,6 +185,7 @@ impl Target {
         match self {
             Self::Folder(folder) => folder.join(REPO_DIR).display().to_string(),
             Self::Ssh { host, path } if path.is_empty() => format!("sftp:{host}:{REPO_DIR}"),
+            Self::Ssh { host, path } if path == "/" => format!("sftp:{host}:/{REPO_DIR}"),
             Self::Ssh { host, path } => format!("sftp:{host}:{path}/{REPO_DIR}"),
         }
     }

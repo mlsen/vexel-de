@@ -45,6 +45,10 @@ fn targets_are_folders_or_ssh() {
         "sftp:ml@nas:/backup/vexel-backup"
     );
     assert_eq!(repo("nas:").unwrap(), "sftp:nas:vexel-backup");
+    for root in ["nas:/", "nas:////"] {
+        assert_eq!(repo(root).unwrap(), "sftp:nas:/vexel-backup");
+        assert_eq!(Target::parse(root).unwrap().to_string(), "nas:/");
+    }
     for bad in [
         "",
         "nas",
