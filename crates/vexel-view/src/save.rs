@@ -16,7 +16,7 @@ use image::{
     AnimationDecoder, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, ImageResult,
 };
 
-use crate::loader::{DecodedImage, FileStamp};
+use crate::loader::{open_image_file, DecodedImage, FileStamp};
 
 /// Visually lossless; the image crate's own default (75) shows blocks after one save.
 const JPEG_QUALITY: u8 = 95;
@@ -158,32 +158,51 @@ fn offer_png(path: &Path) -> bool {
         || fs::read(path).is_ok_and(|bytes| vexel_protocol::sys::wl_copy(&bytes, Some("image/png")))
 }
 
-/// Replaces the file `img` was loaded from.
+/// Recreate a deleted file, but never replace a dangling link or a special file.
+fn destination(path: &Path) -> io::Result<(PathBuf, Option<fs::Metadata>)> {
+    let dst = match fs::canonicalize(path) {
+        Ok(dst) => dst,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok((path.to_owned(), None));
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = fs::symlink_metadata(&dst)?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((dst, Some(meta)))
+}
+
+/// Replaces the file the image was loaded from.
 fn overwrite(img: &DecodedImage, force: bool) -> Result<FileStamp, SaveError> {
-    // Through a symlink, so the link stays one and the file it points to is changed.
-    let dst = fs::canonicalize(&img.path).unwrap_or_else(|_| img.path.clone());
-    let format = img.source.format;
-    // A file deleted meanwhile is simply written again.
-    let changed = || !force && FileStamp::of(&dst).is_some_and(|now| now != img.file);
-    if changed() {
+    let (dst, meta) = destination(&img.path)?;
+    let initial = meta.as_ref().map(FileStamp::from_meta);
+    if !force && initial.is_some_and(|now| now != img.file) {
         return Err(SaveError::Changed);
     }
-    if has_many_images(&dst).unwrap_or(false) {
+    if initial.is_some() && has_many_images(&dst)? {
         return Err(SaveError::ManyImages);
     }
     let tmp = TempFile::beside(&dst)?;
-    encode(img, &tmp.file, format)?;
-    if let Ok(meta) = fs::metadata(&dst) {
+    encode(img, &tmp.file, img.source.format)?;
+    if let Some(meta) = meta {
         tmp.file.set_permissions(meta.permissions())?;
     }
     // On disk before the rename makes it the only copy.
     tmp.file.sync_all()?;
-    // Encoding a large image takes long enough for another program to save.
-    if changed() {
+    // Confirmation covers the version we saw before encoding. Another program
+    // can still save a newer one or redirect the link while we are encoding.
+    let (current, meta) = destination(&img.path)?;
+    if current != dst || meta.as_ref().map(FileStamp::from_meta) != initial {
         return Err(SaveError::Changed);
     }
     fs::rename(&tmp.path, &dst)?;
-    FileStamp::of(&dst).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
+    Ok(FileStamp::from_meta(&tmp.file.metadata()?))
 }
 
 /// Saves `img` next to its original under a free name. Without edits the file itself is
@@ -198,9 +217,16 @@ fn save_copy(img: &DecodedImage, edited: bool) -> Result<PathBuf, SaveError> {
     if edited {
         encode(img, &tmp.file, format)?;
     } else {
-        let mut source = File::open(&img.path)?;
-        io::copy(&mut source, &mut &tmp.file)?;
-        tmp.file.set_permissions(source.metadata()?.permissions())?;
+        let source = open_image_file(&img.path)?;
+        let meta = source.metadata()?;
+        // A copy error must not trigger the overwrite confirmation for the original.
+        if FileStamp::from_meta(&meta) != img.file
+            || io::copy(&mut (&source).take(img.file.len), &mut &tmp.file)? != img.file.len
+            || FileStamp::from_meta(&source.metadata()?) != img.file
+        {
+            return Err(SaveError::Failed(vexel_i18n::t("view.changed_title")));
+        }
+        tmp.file.set_permissions(meta.permissions())?;
     }
     tmp.file.sync_all()?;
     loop {
@@ -407,20 +433,22 @@ fn uint(data: &[u8], off: usize, len: usize, le: bool) -> Option<usize> {
 /// Whether the file holds more than the one image the viewer shows: an animation, pages of
 /// a TIFF, or the sizes of an icon.
 fn has_many_images(path: &Path) -> ImageResult<bool> {
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
-    let Some(format) = reader.format() else {
-        return Ok(false);
-    };
+    let reader =
+        ImageReader::new(io::BufReader::new(open_image_file(path)?)).with_guessed_format()?;
+    let format = reader
+        .format()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut file = reader.into_inner();
     file.rewind()?;
     Ok(match format {
         ImageFormat::Gif => {
-            gif::GifDecoder::new(file)?
-                .into_frames()
-                .take(2)
-                .filter(Result::is_ok)
-                .count()
-                > 1
+            let mut frames = gif::GifDecoder::new(file)?.into_frames();
+            frames
+                .next()
+                .transpose()?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+            // A damaged second frame is still data we must not discard.
+            frames.next().is_some()
         }
         ImageFormat::WebP => webp::WebPDecoder::new(file)?.has_animation(),
         ImageFormat::Png => png::PngDecoder::new(file)?.is_apng()?,
@@ -642,6 +670,39 @@ mod tests {
         overwrite(&decode_image_file(&single).unwrap(), false).unwrap();
         // Nothing but the images is left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_animation_is_not_flattened() {
+        let dir = test_dir("save-damaged-gif");
+        let path = dir.join("anim.gif");
+        write_gif(&path, 2);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 6);
+        fs::write(&path, &bytes).unwrap();
+        let img = decode_image_file(&path).unwrap();
+        assert_eq!(overwrite(&img, true), Err(SaveError::ManyImages));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_does_not_replace_a_dangling_link_or_copy_unrelated_data() {
+        let dir = test_dir("save-missing");
+        let link = dir.join("a.png");
+        let original = dir.join("target.png");
+        image::RgbaImage::new(1, 1).save(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let img = decode_image_file(&link).unwrap();
+        fs::remove_file(&original).unwrap();
+        assert!(overwrite(&img, true).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), original);
+        fs::write(&original, b"unrelated data").unwrap();
+        assert!(matches!(save_copy(&img, false), Err(SaveError::Failed(_))));
+        assert!(overwrite(&img, true).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"unrelated data");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
