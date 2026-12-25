@@ -328,52 +328,14 @@ impl ShotApp {
             }
         };
 
-        let mut saved_path = None;
-        if save || open_viewer {
-            let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
-            match save_png_file(&p, &png) {
-                Ok(saved) => {
-                    info!(path = %saved.display(), width = w, height = h, "saved screenshot PNG");
-                    saved_path = Some(saved);
-                }
-                Err(err) => {
-                    error!(error = %err, path = %p.display(), "failed to save screenshot");
-                    send_desktop_notification_and_wait(
-                        "VEXEL Shot",
-                        &err.to_string(),
-                        &p.display().to_string(),
-                    );
-                }
-            }
-        }
-        if copy {
-            let ok = copy_png_to_clipboard(&png);
-            info!(
-                clipboard_ok = ok,
-                width = w,
-                height = h,
-                "copied screenshot to clipboard"
-            );
-            if ok {
-                send_desktop_notification_and_wait(
-                    "VEXEL Shot",
-                    &vexel_i18n::t("ux.copied_toast"),
-                    &format!("{w} × {h} px"),
-                );
-            } else if saved_path.is_none() {
-                let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
-                saved_path = save_png_file(&p, &png).ok();
-            }
-        }
-        if let Some(ref p) = saved_path {
-            if !copy {
-                send_desktop_notification_and_wait(
-                    "VEXEL Shot",
-                    &vexel_i18n::tf("ux.saved_toast", &[("path", &p.display().to_string())]),
-                    &format!("{w} × {h} px"),
-                );
-            }
-        }
+        let saved_path = export_png(
+            &png,
+            w,
+            h,
+            self.app_cfg.save_dir.as_deref(),
+            copy,
+            save || open_viewer,
+        );
         if open_viewer {
             if let Some(p) = saved_path {
                 open_in_viewer(&p);
@@ -383,13 +345,16 @@ impl ShotApp {
 
     fn export_ocr(&mut self) {
         let (x, y, w, h) = self.normalized_selection();
-        let Ok(png) = encode_cropped_png(&self.frame, x, y, w, h, &[]) else {
-            error!("failed to encode PNG for OCR");
-            return;
+        let png = match encode_cropped_png(&self.frame, x, y, w, h, &[]) {
+            Ok(png) => png,
+            Err(error) => {
+                send_desktop_notification_and_wait(&vexel_i18n::t("shot.ocr_title"), &error, "");
+                return;
+            }
         };
         match run_ocr_on_png(&png) {
             Ok(txt) if !txt.is_empty() => {
-                let _ = copy_text_to_clipboard(&txt);
+                let copied = copy_text_to_clipboard(&txt);
                 let preview: String = txt
                     .lines()
                     .next()
@@ -399,7 +364,11 @@ impl ShotApp {
                     .collect();
                 send_desktop_notification_and_wait(
                     &vexel_i18n::t("shot.ocr_title"),
-                    &vexel_i18n::t("shot.ocr_copied"),
+                    &vexel_i18n::t(if copied {
+                        "shot.ocr_copied"
+                    } else {
+                        "ux.copy_failed"
+                    }),
                     &preview,
                 );
             }
@@ -1712,29 +1681,61 @@ fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
             return;
         }
     };
-    if app_cfg.copy_after_save {
-        let _ = copy_png_to_clipboard(&png);
+    export_png(
+        &png,
+        frame.width,
+        frame.height,
+        app_cfg.save_dir.as_deref(),
+        app_cfg.copy_after_save,
+        true,
+    );
+}
+
+/// One notification reports both results. A failed clipboard-only request
+/// still falls back to a file, and the user now sees where to find it.
+fn export_png(
+    png: &[u8],
+    w: u32,
+    h: u32,
+    dir: Option<&str>,
+    copy: bool,
+    save: bool,
+) -> Option<std::path::PathBuf> {
+    let copied = copy.then(|| copy_png_to_clipboard(png));
+    let mut messages = Vec::new();
+    if let Some(ok) = copied {
+        messages.push(vexel_i18n::t(if ok {
+            "ux.copied_toast"
+        } else {
+            "ux.copy_failed"
+        }));
     }
-    let p = default_screenshot_path_in(app_cfg.save_dir.as_deref());
-    match save_png_file(&p, &png) {
-        Ok(saved) => {
-            let path = saved.display().to_string();
-            info!(path, "saved fullscreen screenshot");
-            send_desktop_notification_and_wait(
-                "VEXEL Shot",
-                &vexel_i18n::tf("ux.saved_toast", &[("path", &path)]),
-                &format!("{} × {} px", frame.width, frame.height),
-            );
-        }
-        Err(err) => {
-            error!(error = %err, path = %p.display(), "failed to save screenshot");
-            send_desktop_notification_and_wait(
-                "VEXEL Shot",
-                &err.to_string(),
-                &p.display().to_string(),
-            );
+    let mut saved = None;
+    if save || copied == Some(false) {
+        let path = default_screenshot_path_in(dir);
+        match save_png_file(&path, png) {
+            Ok(actual) => {
+                info!(path = %actual.display(), width = w, height = h, "saved screenshot PNG");
+                messages.push(vexel_i18n::tf(
+                    "ux.saved_toast",
+                    &[("path", &actual.display().to_string())],
+                ));
+                saved = Some(actual);
+            }
+            Err(err) => {
+                error!(error = %err, path = %path.display(), "failed to save screenshot");
+                messages.insert(0, format!("{}: {err}", path.display()));
+            }
         }
     }
+    if let Some(summary) = messages.first() {
+        let body = messages
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| format!("{w} × {h} px"));
+        send_desktop_notification_and_wait("VEXEL Shot", summary, &body);
+    }
+    saved
 }
 
 fn main() {

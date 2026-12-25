@@ -655,113 +655,55 @@ pub fn save_png_file(path: &Path, png_bytes: &[u8]) -> std::io::Result<PathBuf> 
     }
 }
 
-pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
-    // Primary path: write to temp PNG & hand directly to vexel-wm server-side clipboard (zero ghost window!)
-    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let clip_png = PathBuf::from(runtime).join("vexel-shot-clip.png");
-    if fs::write(&clip_png, png_bytes).is_ok() {
-        let sock = default_socket_path();
-        if let Ok(mut stream) = UnixStream::connect(&sock) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-            let req = IpcRequest::new(
-                3,
-                IpcMethod::SetClipboard {
-                    text: None,
-                    png_path: Some(clip_png.display().to_string()),
-                },
-            );
-            if let Ok(line) = serde_json::to_string(&req) {
-                if writeln!(stream, "{line}").is_ok() {
-                    let _ = stream.flush();
-                    // Also record screenshot directly in vexel-clip history
-                    let clip_bin = env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
-                        .filter(|p| p.exists())
-                        .unwrap_or_else(|| PathBuf::from("vexel-clip"));
-                    if let Ok(mut child) = Command::new(&clip_bin)
-                        .arg("--ingest-png")
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(png_bytes);
-                        }
-                        let _ = child.wait();
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "image/png"])
+// A server-owned selection does not trigger the usual client selection hook.
+fn add_to_history(flag: &str, data: &[u8]) {
+    let clip_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("vexel-clip"));
+    if let Ok(mut child) = Command::new(clip_bin)
+        .arg(flag)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+        let _ = child.wait();
+    }
+}
+
+pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
+    let runtime = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
+    if offer_png(&runtime, png_bytes, |path| {
+        vexel_ui::widgets::set_wm_clipboard(None, Some(path))
+    }) {
+        add_to_history("--ingest-png", png_bytes);
+        true
+    } else {
+        vexel_protocol::sys::wl_copy(png_bytes, Some("image/png"))
+    }
+}
+
+/// Keep the private file alive until the WM has read it, then unlink it even
+/// if the request was refused. Two callers must not share a staging file.
+fn offer_png(dir: &Path, png: &[u8], offer: impl FnOnce(&Path) -> bool) -> bool {
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(png_bytes);
-    }
-    true
+    file.write_all(png).is_ok() && offer(file.path())
 }
 
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    let sock = default_socket_path();
-    if let Ok(mut stream) = UnixStream::connect(&sock) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-        let req = IpcRequest::new(
-            4,
-            IpcMethod::SetClipboard {
-                text: Some(text.to_string()),
-                png_path: None,
-            },
-        );
-        if let Ok(line) = serde_json::to_string(&req) {
-            if writeln!(stream, "{line}").is_ok() {
-                let _ = stream.flush();
-                let clip_bin = env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
-                    .filter(|p| p.exists())
-                    .unwrap_or_else(|| PathBuf::from("vexel-clip"));
-                if let Ok(mut child) = Command::new(&clip_bin)
-                    .arg("--ingest-text")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    let _ = child.wait();
-                }
-                return true;
-            }
-        }
+    if vexel_ui::widgets::set_wm_clipboard(Some(text), None) {
+        add_to_history("--ingest-text", text.as_bytes());
+        true
+    } else {
+        vexel_protocol::sys::wl_copy(text.as_bytes(), None)
     }
-
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    true
 }
 
 /// Run local OCR via `tesseract` on cropped PNG bytes.
@@ -992,6 +934,21 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_images_are_distinct_and_removed_after_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!offer_png(dir.path(), b"first", |one| {
+            assert!(offer_png(dir.path(), b"second", |two| {
+                assert_ne!(one, two);
+                assert_eq!(fs::read(two).unwrap(), b"second");
+                true
+            }));
+            assert_eq!(fs::read(one).unwrap(), b"first");
+            false
+        }));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn simultaneous_screenshots_never_replace_each_other_or_existing_files() {
