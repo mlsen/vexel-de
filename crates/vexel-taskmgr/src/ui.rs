@@ -2370,8 +2370,7 @@ mod tests {
                 description: String::new(),
             })
             .collect();
-        let snapshot =
-            crate::metrics::MetricsSampler::new().sample(ProcSortCol::Cpu, false, "", false);
+        let snapshot = crate::metrics::MetricsSampler::new().sample(ProcSortCol::Cpu, false, false);
         let mut state = RenderState {
             theme: &theme,
             tab: TaskMgrTab::Services,

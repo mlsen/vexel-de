@@ -172,7 +172,7 @@ impl TaskMgrApp {
         let scan_procs = self.tab != TaskMgrTab::Services;
         let mut full = self
             .sampler
-            .sample(self.sort_col, self.sort_asc, "", scan_procs);
+            .sample(self.sort_col, self.sort_asc, scan_procs);
         if scan_procs {
             // `snapshot.processes` holds the full list while no filter is active, so there
             // is no second copy to clone every second (see `apply_filter_from_cache`).
@@ -202,45 +202,43 @@ impl TaskMgrApp {
         if self.all_processes.is_empty() {
             self.all_processes = std::mem::take(&mut self.snapshot.processes);
         }
-        let q = active_filter(self.tab, &self.filter_input).to_ascii_lowercase();
-        let mut procs: Vec<ProcEntry> = if q.is_empty() {
+        let q = active_filter(self.tab, &self.filter_input).to_lowercase();
+        // Sampling and sort changes keep the master list in display order.
+        // A filter keeps that order, including for tied rows.
+        self.snapshot.processes = if q.is_empty() {
             std::mem::take(&mut self.all_processes)
         } else {
             self.all_processes
                 .iter()
-                .filter(|p| {
-                    p.name.to_ascii_lowercase().contains(&q)
-                        || p.cmdline.to_ascii_lowercase().contains(&q)
-                        || p.pid.to_string().contains(&q)
-                })
+                .filter(|p| p.matches_filter(&q))
                 .cloned()
                 .collect()
         };
-        sort_processes(&mut procs, self.sort_col, self.sort_asc);
-        self.snapshot.processes = procs;
         self.clamp_selection_and_scroll();
         self.dirty = true;
     }
 
-    fn current_list_pids(&self) -> Vec<i32> {
-        match self.tab {
-            TaskMgrTab::VexelDe => self
-                .snapshot
-                .processes
-                .iter()
-                .filter(|p| p.is_vexel())
-                .map(|p| p.pid)
-                .collect(),
-            _ => self.snapshot.processes.iter().map(|p| p.pid).collect(),
-        }
+    fn listed_processes(&self) -> impl Iterator<Item = &ProcEntry> {
+        self.snapshot
+            .processes
+            .iter()
+            .filter(|p| self.tab != TaskMgrTab::VexelDe || p.is_vexel())
+    }
+
+    fn select_process_row(&mut self, row: Option<usize>) {
+        let pid = row
+            .and_then(|i| self.listed_processes().nth(i))
+            .map(|p| p.pid);
+        self.select_pid(pid);
     }
 
     /// Number of rows in the list of the open tab.
     fn list_len(&self) -> usize {
-        if self.tab == TaskMgrTab::Services {
-            self.services.len()
-        } else {
-            self.current_list_pids().len()
+        match self.tab {
+            TaskMgrTab::Services => self.services.len(),
+            TaskMgrTab::VexelDe => self.listed_processes().count(),
+            TaskMgrTab::Processes => self.snapshot.processes.len(),
+            TaskMgrTab::Performance => 0,
         }
     }
 
@@ -264,12 +262,14 @@ impl TaskMgrApp {
 
     /// Home and End: selects the first or last row of the open tab's list.
     fn select_edge(&mut self, last: bool) {
+        if self.tab == TaskMgrTab::Performance {
+            return;
+        }
         let (row, scroll) = edge_row(self.list_len(), self.renderer.visible_rows, last);
         if self.tab == TaskMgrTab::Services {
             self.selected_service = row;
         } else {
-            let pids = self.current_list_pids();
-            self.select_pid(row.map(|i| pids[i]));
+            self.select_process_row(row);
         }
         self.scroll_row = scroll;
         self.dirty = true;
@@ -305,14 +305,10 @@ impl TaskMgrApp {
     }
 
     fn clamp_selection_and_scroll(&mut self) {
-        let pids = self.current_list_pids();
         if let Some(sel) = self.selected_pid {
-            let same_process = pids.contains(&sel)
-                && self
-                    .snapshot
-                    .processes
-                    .iter()
-                    .any(|p| p.pid == sel && p.starttime == self.selected_start);
+            let same_process = self
+                .listed_processes()
+                .any(|p| p.pid == sel && p.starttime == self.selected_start);
             if !same_process {
                 // Do NOT jump selection to row 0 when a process exits — avoids killing an unintended process!
                 // The same goes for a new process that happens to get the old pid.
@@ -472,6 +468,9 @@ impl TaskMgrApp {
     }
 
     fn move_selection(&mut self, delta: isize) {
+        if self.tab == TaskMgrTab::Performance {
+            return;
+        }
         if self.tab == TaskMgrTab::Services {
             if self.services.is_empty() {
                 self.selected_service = None;
@@ -489,20 +488,20 @@ impl TaskMgrApp {
             self.dirty = true;
             return;
         }
-        let pids = self.current_list_pids();
-        if pids.is_empty() {
+        let len = self.list_len();
+        if len == 0 {
             self.selected_pid = None;
             return;
         }
         let cur_idx = self
             .selected_pid
-            .and_then(|pid| pids.iter().position(|&p| p == pid));
+            .and_then(|pid| self.listed_processes().position(|p| p.pid == pid));
         let next_idx = match cur_idx {
-            Some(cur) => (cur as isize + delta).clamp(0, pids.len() as isize - 1) as usize,
+            Some(cur) => (cur as isize + delta).clamp(0, len as isize - 1) as usize,
             // Nothing selected yet: start at the first visible row instead of skipping it.
-            None => self.scroll_row.min(pids.len() - 1),
+            None => self.scroll_row.min(len - 1),
         };
-        self.select_pid(Some(pids[next_idx]));
+        self.select_process_row(Some(next_idx));
 
         let vis = self.renderer.visible_rows.max(1);
         if next_idx < self.scroll_row {
@@ -1369,7 +1368,7 @@ fn main() {
     });
     let mut sampler = MetricsSampler::new();
     let scan_procs = initial_tab != TaskMgrTab::Services;
-    let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", scan_procs);
+    let snapshot = sampler.sample(ProcSortCol::Cpu, false, scan_procs);
     let all_processes = Vec::new();
     let mut filter_input = TextInput::new();
     filter_input.focused = false;

@@ -140,6 +140,13 @@ pub struct ProcEntry {
 }
 
 impl ProcEntry {
+    /// The query is lowercased once for the entire process table.
+    pub fn matches_filter(&self, query: &str) -> bool {
+        self.name.to_lowercase().contains(query)
+            || self.cmdline.to_lowercase().contains(query)
+            || (query.bytes().all(|b| b.is_ascii_digit()) && self.pid.to_string().contains(query))
+    }
+
     pub fn display_mem_kib(&self) -> u64 {
         self.pss_kib.unwrap_or(self.rss_kib)
     }
@@ -255,7 +262,6 @@ impl MetricsSampler {
         &mut self,
         sort_col: ProcSortCol,
         sort_asc: bool,
-        filter: &str,
         scan_procs: bool,
     ) -> SystemSnapshot {
         let (cur_total, cur_cores) = read_cpu_ticks();
@@ -378,21 +384,7 @@ impl MetricsSampler {
         }
         let total_procs = all_procs.len();
 
-        let q = filter.trim().to_ascii_lowercase();
-        let mut filtered: Vec<ProcEntry> = if q.is_empty() {
-            all_procs
-        } else {
-            all_procs
-                .into_iter()
-                .filter(|p| {
-                    p.name.to_ascii_lowercase().contains(&q)
-                        || p.cmdline.to_ascii_lowercase().contains(&q)
-                        || p.pid.to_string().contains(&q)
-                })
-                .collect()
-        };
-
-        sort_processes(&mut filtered, sort_col, sort_asc);
+        sort_processes(&mut all_procs, sort_col, sort_asc);
 
         SystemSnapshot {
             cpu_total_pct,
@@ -409,7 +401,7 @@ impl MetricsSampler {
             total_threads,
             vexel_pss_kib,
             vexel_core_pss_kib,
-            processes: filtered,
+            processes: all_procs,
             cpu_history: self.cpu_history.clone(),
             mem_history: self.mem_history.clone(),
         }
@@ -829,7 +821,7 @@ mod tests {
         assert!(pct > 55.0 && pct < 65.0);
 
         let mut sampler = MetricsSampler::new();
-        let snap = sampler.sample(ProcSortCol::Mem, false, "", true);
+        let snap = sampler.sample(ProcSortCol::Mem, false, true);
         assert!(snap.mem_total_kib > 0);
         assert!(!snap.processes.is_empty());
         assert!(!snap.per_core_pct.is_empty());
@@ -849,6 +841,25 @@ mod tests {
         assert!(result(1, "").is_err());
         assert_eq!(result(1, "Unavailable\n").unwrap_err(), "Unavailable");
         assert!(result(0, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn process_filter_matches_umlauts_and_partial_pids() {
+        let process = ProcEntry {
+            pid: 12345,
+            starttime: 1,
+            name: "Übung".into(),
+            cmdline: "test Äpfel".into(),
+            state: 'R',
+            cpu_pct: 0.0,
+            rss_kib: 0,
+            pss_kib: None,
+            threads: 1,
+        };
+        assert!(process.matches_filter("übung"));
+        assert!(process.matches_filter("äpf"));
+        assert!(process.matches_filter("234"));
+        assert!(!process.matches_filter("23x"));
     }
 
     #[test]
