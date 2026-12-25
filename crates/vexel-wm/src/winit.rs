@@ -766,8 +766,7 @@ pub fn run_winit_backend(
     Ok(())
 }
 
-/// Dumps a rendered GLES framebuffer to a lightweight raw RGBA file (`VXSH` magic + u32 w + u32 h + RGBA8)
-/// atomically via `.tmp` -> rename. Takes < 2ms with zero PNG compression overhead in the compositor.
+/// Saves a rendered GLES framebuffer as an atomic VXSH file.
 pub fn save_raw_framebuffer(
     renderer: &mut GlesRenderer,
     framebuffer: &GlesTarget<'_>,
@@ -793,36 +792,8 @@ pub fn save_raw_framebuffer(
         }
     };
 
-    let row_bytes = w * 4;
-    if pixels.len() < row_bytes * h {
-        error!(
-            got = pixels.len(),
-            want = row_bytes * h,
-            "screenshot buffer too short"
-        );
-        return;
-    }
-
-    let mut out = Vec::with_capacity(12 + row_bytes * h);
-    out.extend_from_slice(b"VXSH");
-    out.extend_from_slice(&(w as u32).to_le_bytes());
-    out.extend_from_slice(&(h as u32).to_le_bytes());
-    if flip_y {
-        for y in (0..h).rev() {
-            let off = y * row_bytes;
-            out.extend_from_slice(&pixels[off..off + row_bytes]);
-        }
-    } else {
-        out.extend_from_slice(&pixels[..row_bytes * h]);
-    }
-
-    let tmp = path.with_extension("rgba.tmp");
-    if let Err(err) = std::fs::write(&tmp, &out) {
-        error!(error = %err, path = %tmp.display(), "failed to write screenshot temp file");
-        return;
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        error!(error = %err, path = %path.display(), "failed to finalize screenshot file");
+    if let Err(err) = crate::frame_dump::write_vxsh(path, w as u32, h as u32, pixels, flip_y) {
+        error!(error = %err, path = %path.display(), "failed to save screenshot");
     } else {
         info!(path = %path.display(), width = w, height = h, "captured screen frame");
     }

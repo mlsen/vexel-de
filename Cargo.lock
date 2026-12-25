@@ -3391,6 +3391,7 @@ dependencies = [
  "libc",
  "serde_json",
  "smithay",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "vexel-i18n",

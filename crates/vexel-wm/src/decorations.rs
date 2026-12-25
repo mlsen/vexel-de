@@ -1412,15 +1412,7 @@ pub fn fulfill_pending_window_thumb(renderer: &mut GlesRenderer, state: &mut Vex
     let Some((tw, th, rgba)) = capture_window_rgba_thumb(renderer, state, id, 224.0, 132.0) else {
         return;
     };
-    let mut out = Vec::with_capacity(12 + rgba.len());
-    out.extend_from_slice(b"VXSH");
-    out.extend_from_slice(&tw.to_le_bytes());
-    out.extend_from_slice(&th.to_le_bytes());
-    out.extend_from_slice(&rgba);
-    let tmp = path.with_extension("vxsh.tmp");
-    if std::fs::write(&tmp, &out).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::frame_dump::write_vxsh(&path, tw, th, &rgba, false);
 }
 
 /// Captures offscreen live RGBA thumbnails (`<= 224x132`) for visible windows in the active Alt+Tab switcher.

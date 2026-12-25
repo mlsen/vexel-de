@@ -2,6 +2,7 @@ mod autostart;
 mod cursors;
 mod decorations;
 mod drm;
+mod frame_dump;
 mod grabs;
 mod handlers;
 mod image_capture;
