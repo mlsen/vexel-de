@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -896,6 +897,63 @@ fn signal_and_clear(
     fs::remove_file(pid_path)
 }
 
+/// SIGINT requests finalization. Delivery alone does not mean the recorder
+/// stopped capturing. Pin its identity before checking the command line again.
+fn finish_recorder(pid: u32, path: &str, timeout: Duration) -> io::Result<()> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(err);
+        }
+        // On kernels before Linux 5.3, check immediately before signaling.
+        if !pid_is_recorder(pid, path)? {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let deadline = Instant::now() + timeout;
+        while pid_is_recorder(pid, path)? {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        return Ok(());
+    }
+
+    // SAFETY: pidfd_open returned a new descriptor owned by this invocation.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as _) };
+    if !pid_is_recorder(pid, path)? {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGINT,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if sent != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as _) as i32;
+    match unsafe { libc::poll(&mut poll, 1, ms) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        _ if poll.revents & (libc::POLLIN | libc::POLLHUP) != 0 => Ok(()),
+        _ => Err(io::ErrorKind::Other.into()),
+    }
+}
+
 pub fn stop_active_recording() -> Result<Option<String>, String> {
     let Some(pid_path) = recording_pid_path() else {
         return Ok(None);
@@ -913,14 +971,12 @@ pub fn stop_active_recording() -> Result<Option<String>, String> {
         return Ok(None);
     };
     signal_and_clear(&pid_path, || {
-        // SIGINT asks the recorder to finalize its MP4 container asynchronously.
-        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        finish_recorder(pid, &path, Duration::from_secs(2))
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::TimedOut => vexel_i18n::t("shot.rec_stop_timeout"),
+        _ => e.to_string(),
+    })?;
     Ok(Some(path))
 }
 
@@ -1304,6 +1360,50 @@ mod tests {
         write_pidfile(&marker, "1\nold.mp4\n").unwrap();
         assert_eq!(active_recording(&marker).unwrap(), None);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_recorder_that_ignores_sigint_remains_controllable() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("recording.pid");
+        for (trap, exits) in [("", false), ("exit 0", true)] {
+            // Only signal our own child. Keep it alive on stdin until interrupted.
+            let script = format!(
+                "trap '{trap}' INT; printf wf-recorder >/proc/self/comm; echo ready; read answer"
+            );
+            let mut child = Command::new("sh")
+                .args(["-c", &script, "sh", "-f", "test.mp4"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            let pid = child.id();
+            write_pidfile(&marker, &format!("{pid}\ntest.mp4\n")).unwrap();
+            let timeout = if exits {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(50)
+            };
+            assert!(finish_recorder(pid, "other.mp4", timeout).is_err());
+            let result = signal_and_clear(&marker, || finish_recorder(pid, "test.mp4", timeout));
+            if exits {
+                result.unwrap();
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(
+                    active_recording(&marker).unwrap(),
+                    Some((pid, "test.mp4".into()))
+                );
+                fs::remove_file(&marker).unwrap();
+            }
+            child.wait().unwrap();
+        }
     }
 
     #[test]
