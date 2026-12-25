@@ -331,7 +331,7 @@ fn read_request(hints: &[String]) -> Request {
 struct Agent {
     /// Nothing is said about any other connection.
     connection: OwnedObjectPath,
-    secrets: StringMap,
+    secrets: Mutex<StringMap>,
     /// The login was turned down, or there was none to give.
     rejected: Arc<Mutex<bool>>,
     notify: Notify,
@@ -358,9 +358,20 @@ impl Agent {
         if connection_path != *self.connection || setting_name != "vpn" {
             return Err(AgentError::NoSecrets("not ours".into()));
         }
+        if self.ctl.cancelled() {
+            return Err(AgentError::UserCanceled("cancelled".into()));
+        }
         let secrets = match read_request(&hints) {
-            Request::Login if !self.secrets.is_empty() => self.secrets.clone(),
-            Request::Login | Request::Rejected => return Err(self.reject()),
+            Request::Login => {
+                // Some plugins retry with empty hints, too. Never send the
+                // same credentials twice during one connection attempt.
+                let mut pending = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.is_empty() {
+                    return Err(self.reject());
+                }
+                std::mem::take(&mut *pending)
+            }
+            Request::Rejected => return Err(self.reject()),
             Request::Challenge { key, challenge } => {
                 let cancelled = || AgentError::UserCanceled("cancelled".into());
                 if !self.ctl.expect_answer() {
@@ -506,15 +517,21 @@ fn connect_on(
     notify: Notify,
     ctl: &VpnControl,
 ) -> Result<(), ConnectError> {
+    if ctl.cancelled() {
+        return Err(ConnectError::Cancelled);
+    }
     let path = profile_path(conn, uuid).map_err(failed)?;
     let profile = proxy(conn, path.as_str(), PROFILE).map_err(failed)?;
     if let Some(login) = login {
         let mut settings = read_settings(conn, &path).map_err(failed)?;
         // A new password is stored once it has proven right. Until then NetworkManager is
         // to ask for it.
-        let typed = !login.secrets().is_empty();
+        let typed = !login.password.is_empty() || !login.key_password.is_empty();
         let saved = Profile::from_settings(&settings).saved && !typed && login.keep();
         if apply_login(&mut settings, login, saved).map_err(ConnectError::Failed)? {
+            if ctl.cancelled() {
+                return Err(ConnectError::Cancelled);
+            }
             profile
                 .call::<_, _, ()>("Update", &(&settings,))
                 .map_err(failed)?;
@@ -524,7 +541,7 @@ fn connect_on(
     let rejected = Arc::new(Mutex::new(false));
     let agent = Agent {
         connection: path.clone(),
-        secrets: login.map(Login::secrets).unwrap_or_default(),
+        secrets: Mutex::new(login.map(Login::secrets).unwrap_or_default()),
         rejected: rejected.clone(),
         notify,
         ctl: ctl.clone(),
@@ -540,17 +557,16 @@ fn connect_on(
     let _ = conn.object_server().remove::<Agent, _>(AGENT_PATH);
     ctl.lock().target = None;
 
+    if ctl.cancelled() {
+        return Err(ConnectError::Cancelled);
+    }
     if let Err(e) = result {
         let rejected = *rejected.lock().unwrap_or_else(|e| e.into_inner());
-        return Err(if ctl.cancelled() {
-            ConnectError::Cancelled
-        } else if rejected {
-            ConnectError::Login
-        } else {
-            e
-        });
+        return Err(if rejected { ConnectError::Login } else { e });
     }
-    if let Some(login) = login.filter(|l| l.keep() && !l.secrets().is_empty()) {
+    if let Some(login) =
+        login.filter(|l| l.keep() && (!l.password.is_empty() || !l.key_password.is_empty()))
+    {
         store_secrets(conn, &path, login).map_err(ConnectError::Failed)?;
     }
     Ok(())
@@ -582,6 +598,9 @@ fn activate(
     key_password: bool,
     ctl: &VpnControl,
 ) -> Result<(), ConnectError> {
+    if ctl.cancelled() {
+        return Err(ConnectError::Cancelled);
+    }
     // Listen first: a connection can be over before the call that starts it returns.
     let rule = zbus::MatchRule::builder()
         .msg_type(Type::Signal)

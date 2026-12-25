@@ -17,6 +17,8 @@ enum Server {
     Password(&'static str),
     /// Asks for a code after the password.
     Challenge(&'static str, &'static str),
+    /// Repeats a request without any plugin hints.
+    AskTwice,
     /// Never answers.
     Silent,
     /// Gives up with this reason.
@@ -130,6 +132,13 @@ impl FakeManager {
         }
         let (password, code) = match server {
             Server::Fails(reason) => return Some(reason),
+            Server::AskTwice => {
+                return if Self::ask(conn, &[]).await.is_ok() {
+                    None
+                } else {
+                    Some(9)
+                };
+            }
             Server::Silent => return std::future::pending().await,
             Server::Password(p) => (p, None),
             Server::Challenge(p, c) => (p, Some(c)),
@@ -348,6 +357,22 @@ fn a_wrong_password_is_tried_once() {
     assert_eq!(nm.connect(Some(&login)), Err(ConnectError::Login));
     assert_eq!(nm.count("wrong password"), 1);
     assert_eq!(nm.count("secrets stored"), 0);
+}
+
+#[test]
+fn the_agent_never_repeats_a_login_even_without_hints() {
+    let nm = network_manager(Server::AskTwice, settings(&[]), &[]);
+    assert_eq!(nm.connect(Some(&login("once"))), Err(ConnectError::Login));
+}
+
+#[test]
+fn cancelled_before_start_leaves_the_profile_alone() {
+    let nm = network_manager(Server::Password("x"), settings(&[]), &[]);
+    let ctl = VpnControl::default();
+    ctl.cancel();
+    let result = connect_on(&nm.conn, UUID, Some(&login("x")), Arc::new(|_| {}), &ctl);
+    assert_eq!(result, Err(ConnectError::Cancelled));
+    assert!(nm.state.lock().unwrap().log.is_empty());
 }
 
 #[test]
