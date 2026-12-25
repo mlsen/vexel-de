@@ -1384,11 +1384,11 @@ impl EditorBuffer {
         self.clamp_cursor();
     }
 
-    pub fn yank_current_line(&mut self) {
+    pub fn yank_current_line(&mut self) -> bool {
         let line = self.lines[self.row].clone();
         self.register = line.clone();
         self.register_linewise = true;
-        copy_to_wayland_clipboard(&line);
+        copy_to_wayland_clipboard(&line)
     }
 
     pub fn join_lines(&mut self) {
@@ -1530,7 +1530,7 @@ impl EditorBuffer {
         let selected = self.selection().is_some();
         if selected {
             self.push_undo();
-            self.take_selection(true);
+            self.remove_selected_text();
         }
         self.clear_selection();
         selected
@@ -1544,63 +1544,81 @@ impl EditorBuffer {
         self.insert_raw_multiline(text);
     }
 
-    /// Copies the selected text, and removes it with `delete`.
-    pub fn yank_or_delete_visual(&mut self, delete: bool) {
-        if self.selection().is_some() {
-            if delete {
-                self.push_undo();
-            }
-            let linewise = self.mode == VimMode::VisualLine;
-            let text = self.take_selection(delete);
-            copy_to_wayland_clipboard(&text);
-            self.register = text;
-            self.register_linewise = linewise;
-        }
-        self.clear_selection();
+    /// Vim deletes into its own register even without a system clipboard.
+    pub fn yank_or_delete_visual(&mut self, delete: bool) -> bool {
+        self.transfer_selection(delete, false, copy_to_wayland_clipboard)
     }
 
-    /// The selected text, removed from the buffer with `delete`.
-    fn take_selection(&mut self, delete: bool) -> String {
+    /// Ctrl+X and Ctrl+C require the actual clipboard. Keep the selection for
+    /// another attempt if the compositor and the fallback both failed.
+    pub fn copy_selection(&mut self, cut: bool) -> bool {
+        self.transfer_selection(cut, true, copy_to_wayland_clipboard)
+    }
+
+    fn transfer_selection(
+        &mut self,
+        delete: bool,
+        require_copy: bool,
+        copy: impl FnOnce(&str) -> bool,
+    ) -> bool {
         let Some(((r0, c0), (r1, c1))) = self.selection() else {
-            return String::new();
+            return false;
+        };
+        let linewise = self.mode == VimMode::VisualLine;
+        let text = if linewise {
+            self.lines[r0..=r1].join("\n")
+        } else {
+            let b0 = Self::byte_idx(&self.lines[r0], c0);
+            let b1 = Self::byte_idx(&self.lines[r1], c1);
+            if r0 == r1 {
+                self.lines[r0][b0..b1].to_string()
+            } else {
+                let mut out = self.lines[r0][b0..].to_string();
+                for line in &self.lines[r0 + 1..r1] {
+                    out.push('\n');
+                    out.push_str(line);
+                }
+                out.push('\n');
+                out.push_str(&self.lines[r1][..b1]);
+                out
+            }
+        };
+        let copied = copy(&text);
+        if !copied && require_copy {
+            return false;
+        }
+        if delete {
+            self.push_undo();
+            self.remove_selected_text();
+        }
+        self.register = text;
+        self.register_linewise = linewise;
+        self.clear_selection();
+        copied
+    }
+
+    fn remove_selected_text(&mut self) {
+        let Some(((r0, c0), (r1, c1))) = self.selection() else {
+            return;
         };
         if self.mode == VimMode::VisualLine {
-            let text = self.lines[r0..=r1].join("\n");
-            if delete {
-                self.lines.drain(r0..=r1);
-                if self.lines.is_empty() {
-                    self.lines.push(String::new());
-                }
-                self.row = r0.min(self.lines.len() - 1);
-                self.col = 0;
-                self.touch();
+            self.lines.drain(r0..=r1);
+            if self.lines.is_empty() {
+                self.lines.push(String::new());
             }
-            return text;
-        }
-        let b0 = Self::byte_idx(&self.lines[r0], c0);
-        let b1 = Self::byte_idx(&self.lines[r1], c1);
-        let text = if r0 == r1 {
-            self.lines[r0][b0..b1].to_string()
+            self.row = r0.min(self.lines.len() - 1);
+            self.col = 0;
         } else {
-            let mut out = self.lines[r0][b0..].to_string();
-            for line in &self.lines[r0 + 1..r1] {
-                out.push('\n');
-                out.push_str(line);
-            }
-            out.push('\n');
-            out.push_str(&self.lines[r1][..b1]);
-            out
-        };
-        if delete {
+            let b0 = Self::byte_idx(&self.lines[r0], c0);
+            let b1 = Self::byte_idx(&self.lines[r1], c1);
             let tail = self.lines[r1].split_off(b1);
             self.lines[r0].truncate(b0);
             self.lines[r0].push_str(&tail);
             self.lines.drain(r0 + 1..=r1);
             self.row = r0;
             self.col = c0;
-            self.touch();
         }
-        text
+        self.touch();
     }
 
     pub fn search_next(&mut self, forward: bool) -> bool {
@@ -1667,30 +1685,26 @@ impl EditorBuffer {
     }
 }
 
-pub fn copy_to_wayland_clipboard(text: &str) {
-    // Tests run in the developer's session: its clipboard is not theirs.
+fn copy_to_wayland_clipboard(text: &str) -> bool {
     if cfg!(test) {
-        return;
+        return true;
     }
-    let sock = vexel_protocol::ipc::default_socket_path();
-    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
-        let req = vexel_protocol::IpcRequest::new(
-            2,
-            vexel_protocol::IpcMethod::SetClipboard {
-                text: Some(text.to_string()),
-                png_path: None,
-            },
-        );
-        if let Ok(line) = serde_json::to_string(&req) {
-            if writeln!(stream, "{line}").is_ok() {
-                let _ = stream.flush();
-                // Also ingest into vexel-clip history
+    if !vexel_ui::widgets::set_wm_clipboard(Some(text), None) {
+        return vexel_protocol::sys::wl_copy(text.as_bytes(), None);
+    }
+    // The WM owns the selection now. Do not block editing on the history
+    // store's lock, and always reap the helper.
+    if text.len() <= 512 * 1024 {
+        let bytes = text.as_bytes().to_vec();
+        let _ = std::thread::Builder::new()
+            .name("vexel-edit-history".into())
+            .spawn(move || {
                 let clip_bin = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
                     .filter(|p| p.exists())
                     .unwrap_or_else(|| PathBuf::from("vexel-clip"));
-                if let Ok(mut child) = Command::new(&clip_bin)
+                if let Ok(mut child) = Command::new(clip_bin)
                     .arg("--ingest-text")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -1698,23 +1712,13 @@ pub fn copy_to_wayland_clipboard(text: &str) {
                     .spawn()
                 {
                     if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
+                        let _ = stdin.write_all(&bytes);
                     }
+                    let _ = child.wait();
                 }
-                return;
-            }
-        }
+            });
     }
-    if let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-    }
+    true
 }
 
 pub fn parse_git_diff_hunks(diff: &str) -> HashMap<usize, GitLineMark> {
@@ -2897,6 +2901,30 @@ mod tests {
         buf.visual_anchor = Some(anchor);
         buf.mode = VimMode::Visual;
         (buf.row, buf.col) = cursor;
+    }
+
+    #[test]
+    fn failed_cut_keeps_the_selection_and_the_previous_register() {
+        let mut buf = buffer_with(true, &["aß", "cd"]);
+        buf.register = "previous".into();
+        select(&mut buf, (0, 1), (1, 1));
+        let before = buf.selection();
+        assert!(!buf.transfer_selection(true, true, |_| false));
+        assert_eq!(buf.selection(), before);
+        assert_eq!(buf.register, "previous");
+        assert_eq!(buf.lines, ["aß", "cd"]);
+        assert!(buf.transfer_selection(true, true, |text| text == "ß\nc"));
+        assert_eq!(buf.lines, ["ad"]);
+        assert_eq!(buf.register, "ß\nc");
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["aß", "cd"]);
+        assert!(!buf.undo());
+
+        let mut vim = buffer_with(false, &["abc"]);
+        select(&mut vim, (0, 0), (0, 1));
+        assert!(!vim.transfer_selection(true, false, |_| false));
+        assert_eq!(vim.lines, ["c"]);
+        assert_eq!(vim.register, "ab");
     }
 
     #[test]

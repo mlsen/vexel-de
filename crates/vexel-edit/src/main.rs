@@ -876,12 +876,19 @@ impl EditApp {
                     return false;
                 }
                 Keysym::c | Keysym::C if self.buf().selection().is_some() => {
-                    self.buf_mut().yank_or_delete_visual(false);
-                    self.set_status(vexel_i18n::t("edit.yank_selection"));
+                    let copied = self.buf_mut().copy_selection(false);
+                    self.set_status(vexel_i18n::t(if copied {
+                        "edit.yank_selection"
+                    } else {
+                        "ux.copy_failed"
+                    }));
                     return false;
                 }
                 Keysym::x | Keysym::X if self.buf().selection().is_some() => {
-                    self.buf_mut().yank_or_delete_visual(true);
+                    if !self.buf_mut().copy_selection(true) {
+                        self.set_status(vexel_i18n::t("ux.copy_failed"));
+                        return false;
+                    }
                     self.sync_visible();
                     self.dirty = true;
                     return false;
@@ -1072,8 +1079,12 @@ impl EditApp {
                     return true;
                 }
                 ('y', 'y') => {
-                    self.buf_mut().yank_current_line();
-                    self.set_status(vexel_i18n::t("edit.yank_line"));
+                    let copied = self.buf_mut().yank_current_line();
+                    self.set_status(vexel_i18n::t(if copied {
+                        "edit.yank_line"
+                    } else {
+                        "ux.copy_failed"
+                    }));
                     return false;
                 }
                 ('g', 'g') => {
@@ -1108,8 +1119,12 @@ impl EditApp {
         if matches!(mode, VimMode::Visual | VimMode::VisualLine) {
             match ch {
                 'y' => {
-                    self.buf_mut().yank_or_delete_visual(false);
-                    self.set_status(vexel_i18n::t("edit.yank_selection"));
+                    let copied = self.buf_mut().yank_or_delete_visual(false);
+                    self.set_status(vexel_i18n::t(if copied {
+                        "edit.yank_selection"
+                    } else {
+                        "ux.copy_failed"
+                    }));
                     return false;
                 }
                 'd' | 'x' => {
