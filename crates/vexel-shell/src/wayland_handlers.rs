@@ -1240,13 +1240,10 @@ impl PointerHandler for ShellApp {
             if is_toast {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        self.notifications.hovered_toast_id = self
-                            .notifications
-                            .hit_test_toast(event.position.0, event.position.1)
-                            .map(ToastHit::id);
+                        self.notifications.hover_toast_at(event.position);
                     }
                     PointerEventKind::Leave { .. } => {
-                        self.notifications.hovered_toast_id = None;
+                        self.notifications.forget_hover();
                     }
                     PointerEventKind::Press {
                         button: BTN_LEFT, ..
@@ -1258,7 +1255,6 @@ impl PointerHandler for ShellApp {
                             match hit {
                                 ToastHit::Action(..) | ToastHit::Default(_) => {
                                     let cmd = self.notifications.activate(hit);
-                                    self.notifications.hovered_toast_id = None;
                                     self.sync_taskbar_status_fields();
                                     self.sync_toast_surface(qh);
                                     if let Some(cmd) = cmd {
@@ -1267,7 +1263,6 @@ impl PointerHandler for ShellApp {
                                 }
                                 ToastHit::Dismiss(id) => {
                                     self.notifications.dismiss_toast(id);
-                                    self.notifications.hovered_toast_id = None;
                                     self.sync_toast_surface(qh);
                                 }
                             }
@@ -1281,7 +1276,6 @@ impl PointerHandler for ShellApp {
                             .hit_test_toast(event.position.0, event.position.1)
                         {
                             self.notifications.close(hit.id());
-                            self.notifications.hovered_toast_id = None;
                             self.sync_taskbar_status_fields();
                             self.sync_toast_surface(qh);
                         }

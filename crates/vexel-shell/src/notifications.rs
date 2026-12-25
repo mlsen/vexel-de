@@ -628,7 +628,7 @@ pub fn draw_action_buttons(
 pub struct NotificationStore {
     pub items: Vec<NotificationItem>,
     pub dnd: bool,
-    pub hovered_toast_id: Option<u32>,
+    toast_pointer: Option<(f64, f64)>,
     pub hit_zones: Vec<(HitRect, ToastHit)>,
     pub render_scale: f32,
     /// Countdown bars of the last render: `(id, full width px, drawn width px)`.
@@ -663,7 +663,7 @@ impl NotificationStore {
         Self {
             items: Vec::new(),
             dnd: false,
-            hovered_toast_id: None,
+            toast_pointer: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
             bar_widths: Vec::new(),
@@ -897,12 +897,13 @@ impl NotificationStore {
         self.active_toasts().iter().any(|n| !n.persistent)
     }
 
-    /// Time until the earliest visible toast expires (for the poll timeout).
+    /// Time until the earliest toast expires (for the poll timeout).
     pub fn until_next_expiry(&self) -> Option<Duration> {
         let now = Instant::now();
-        self.active_toasts()
+        // Transient items behind three persistent cards must still be closed on time.
+        self.items
             .iter()
-            .filter(|n| !n.persistent)
+            .filter(|n| !n.toast_dismissed && !n.persistent)
             .map(|n| n.expires_at.saturating_duration_since(now))
             .min()
     }
@@ -926,7 +927,12 @@ impl NotificationStore {
         // Hover-to-pause: extend expiration while user is hovering a toast so it never
         // disappears underneath their pointer while reading!
         let now = Instant::now();
-        if let Some(hid) = self.hovered_toast_id {
+        // Reuse the last rendered hit map. Cards can move under a stationary pointer.
+        let hovered = self
+            .toast_pointer
+            .and_then(|(x, y)| self.hit_test_toast(x, y))
+            .map(ToastHit::id);
+        if let Some(hid) = hovered {
             if let Some(item) = self
                 .items
                 .iter_mut()
@@ -939,9 +945,6 @@ impl NotificationStore {
         }
         let mut changed = false;
         for n in &mut self.items {
-            if self.hovered_toast_id == Some(n.id) {
-                continue;
-            }
             if !n.toast_dismissed && !n.toast_visible(now) {
                 n.toast_dismissed = true;
                 changed = true;
@@ -964,7 +967,11 @@ impl NotificationStore {
     /// The surface under the pointer is gone or about to be replaced. No leave event follows
     /// for it, so a toast that was held up by the pointer has to be let go here.
     pub fn forget_hover(&mut self) {
-        self.hovered_toast_id = None;
+        self.toast_pointer = None;
+    }
+
+    pub fn hover_toast_at(&mut self, pos: (f64, f64)) {
+        self.toast_pointer = Some(pos);
     }
 
     pub fn hit_test_toast(&self, px: f64, py: f64) -> Option<ToastHit> {
@@ -1631,10 +1638,66 @@ mod tests {
     }
 
     #[test]
+    fn a_stationary_pointer_holds_the_card_now_underneath_it() {
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml")).unwrap();
+        let mut text = TextEngine::new();
+        let mut store = NotificationStore::new();
+        for id in 1..=3 {
+            store.apply_event(dbus_added(id, &[]));
+        }
+        let size = store.desired_toast_surface_size(&mut text, &theme).unwrap();
+        let mut canvas = Canvas::new(size.0, size.1).unwrap();
+        store.render_toasts(&mut canvas, &mut text, &theme, 1.0);
+        let last = &store.hit_zones.last().unwrap().0;
+        store.hover_toast_at((10.0, (last.y + last.h / 2) as f64));
+
+        store.apply_event(dbus_added(4, &[]));
+        assert_eq!(
+            store.desired_toast_surface_size(&mut text, &theme),
+            Some(size)
+        );
+        store.render_toasts(&mut canvas, &mut text, &theme, 1.0);
+        for item in &mut store.items {
+            item.expires_at = Instant::now();
+        }
+        assert!(store.expire_toasts());
+        assert_eq!(store.active_toasts().len(), 1);
+        assert_eq!(store.active_toasts()[0].id, 2);
+    }
+
+    #[test]
+    fn a_transient_behind_persistent_cards_still_has_a_deadline() {
+        let mut store = NotificationStore::new();
+        store.apply_event(dbus_added(1, &[]));
+        store.items[0].transient = true;
+        for id in 2..=4 {
+            store.apply_event(dbus_added(id, &[]));
+            store.items[0].persistent = true;
+        }
+        assert!(!store.has_timed_toasts());
+        assert!(store.until_next_expiry().is_some());
+        store.items[3].expires_at = Instant::now();
+        assert_eq!(store.until_next_expiry(), Some(Duration::ZERO));
+        assert!(store.expire_toasts());
+        assert_eq!(store.until_next_expiry(), None);
+        assert_eq!(store.items.len(), 3);
+    }
+
+    #[test]
     fn a_toast_is_let_go_when_its_surface_is_replaced_under_the_pointer() {
         let mut store = NotificationStore::new();
         store.apply_event(dbus_added(1, &[]));
-        store.hovered_toast_id = Some(1);
+        store.hit_zones.push((
+            HitRect {
+                x: 0,
+                y: 0,
+                w: 80,
+                h: 40,
+            },
+            ToastHit::Dismiss(1),
+        ));
+        store.hover_toast_at((10.0, 10.0));
         store.items[0].expires_at = Instant::now();
         // Held up while the pointer is on it.
         assert!(!store.expire_toasts());
