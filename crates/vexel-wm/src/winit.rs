@@ -637,12 +637,9 @@ pub fn run_winit_backend(
                             Ok(render_res) => {
                                 submitted_damage = render_res.damage.map(|d| d.to_vec());
                                 if let Some(shot) = state.pending_screenshots.pop_front() {
-                                    let target = shot
-                                        .output
-                                        .and_then(|name| state.output_by_name(&name))
-                                        .or_else(|| state.primary_output());
-                                    if let Some(region) = target
-                                        .and_then(|out| state.space.output_geometry(&out))
+                                    if let Some(region) = state
+                                        .space
+                                        .output_geometry(&shot.output)
                                         .and_then(|geo| nested_capture_region(geo, cur_scale, size))
                                     {
                                         save_raw_framebuffer(

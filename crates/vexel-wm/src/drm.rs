@@ -1556,7 +1556,7 @@ pub fn run_drm_backend(
             }
 
             let out_name = s.output.name();
-            let shot_path = state.take_screenshot_for(&out_name);
+            let shot_path = state.take_screenshot_for(&s.output);
             let out_gen = state.output_damage_generation(&out_name);
             let has_screencopy = state.pending_screencopies.iter().any(|r| {
                 !r.send_damage && (r.output_name == out_name || r.output_name == "unknown")
@@ -1750,7 +1750,7 @@ pub fn run_drm_backend(
             let name = s.output.name();
             state.output_damage_generation(&name) != s.last_frame_sent_gen
                 || s.force_full_frames > 0
-                || state.screenshot_index_for(&name).is_some()
+                || state.screenshot_index_for(&s.output).is_some()
         });
         let sleep_ms = if animating {
             // Pace animations to the fastest active display refresh rate

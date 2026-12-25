@@ -252,22 +252,10 @@ pub struct ActiveSessionLock {
 }
 
 pub struct PendingScreenshot {
-    pub output: Option<String>,
+    /// Keep the exact monitor named in the reply. A connector name can be reused.
+    pub output: Output,
     pub path: PathBuf,
     requested: Instant,
-}
-
-/// `candidate` is the output to capture: the wanted one, or any if the wanted output is not
-/// (or no longer) connected, so a screenshot request can never stay pending for good.
-fn screenshot_target_matches(
-    wanted: Option<&str>,
-    mut connected: impl Iterator<Item = String>,
-    candidate: &str,
-) -> bool {
-    match wanted {
-        Some(name) if connected.any(|o| o == name) => candidate == name,
-        _ => true,
-    }
 }
 
 impl ActiveSessionLock {
@@ -997,21 +985,18 @@ impl VexelState {
     /// A powered-down monitor may remain connected indefinitely. Never service stale
     /// requests on its first frame when it wakes back up.
     pub fn expire_screenshots(&mut self) {
+        self.pending_screenshots.retain(|shot| {
+            shot.requested.elapsed() < Duration::from_secs(5) && self.outputs.contains(&shot.output)
+        });
+    }
+
+    pub fn screenshot_index_for(&self, output: &Output) -> Option<usize> {
         self.pending_screenshots
-            .retain(|shot| shot.requested.elapsed() < Duration::from_secs(5));
+            .iter()
+            .position(|shot| &shot.output == output)
     }
 
-    pub fn screenshot_index_for(&self, output: &str) -> Option<usize> {
-        self.pending_screenshots.iter().position(|shot| {
-            screenshot_target_matches(
-                shot.output.as_deref(),
-                self.outputs.iter().map(|o| o.name()),
-                output,
-            )
-        })
-    }
-
-    pub fn take_screenshot_for(&mut self, output: &str) -> Option<PathBuf> {
+    pub fn take_screenshot_for(&mut self, output: &Output) -> Option<PathBuf> {
         let index = self.screenshot_index_for(output)?;
         self.pending_screenshots.remove(index).map(|shot| shot.path)
     }
@@ -3963,21 +3948,6 @@ pub fn build_gamma_lut(size: usize, enabled: bool, temp_k: u32) -> (Vec<u16>, Ve
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn a_screenshot_is_taken_from_the_output_under_the_pointer() {
-        let outs = || ["DP-1".to_string(), "HDMI-A-1".to_string()].into_iter();
-        // The wanted output, and only that one.
-        assert!(screenshot_target_matches(
-            Some("HDMI-A-1"),
-            outs(),
-            "HDMI-A-1"
-        ));
-        assert!(!screenshot_target_matches(Some("HDMI-A-1"), outs(), "DP-1"));
-        // No pointer output known, or it was unplugged meanwhile: any output will do,
-        // so the request cannot stay pending for good.
-        assert!(screenshot_target_matches(None, outs(), "DP-1"));
-        assert!(screenshot_target_matches(Some("eDP-1"), outs(), "DP-1"));
-    }
     use smithay::backend::renderer::element::{solid::SolidColorRenderElement, Element, Kind};
     use smithay::output::{Mode as OutputMode, PhysicalProperties, Subpixel};
     use smithay::reexports::calloop::EventLoop;

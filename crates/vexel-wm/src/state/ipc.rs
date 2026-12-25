@@ -472,18 +472,17 @@ impl VexelState {
                 // get whichever output rendered first).
                 // The reply names it, and the window in use there: once the overlay is up it
                 // has the keyboard and no window counts as focused any more.
-                let output = match output {
-                    Some(name) if self.output_by_name(&name).is_none() => {
-                        return IpcResponse::err(req.id, -32602, "no such output");
-                    }
-                    Some(name) => Some(name),
-                    None => self.active_output().map(|o| o.name()),
+                let target = match output {
+                    Some(name) => self.output_by_name(&name),
+                    None => self.active_output(),
                 };
-                let window = output
-                    .as_deref()
-                    .and_then(|name| self.last_used_window_on_output(name));
+                let Some(target) = target else {
+                    return IpcResponse::err(req.id, -32602, "no such output");
+                };
+                let output = target.name();
+                let window = self.last_used_window_on_output(&output);
                 self.pending_screenshots.push_back(PendingScreenshot {
-                    output: output.clone(),
+                    output: target,
                     path: PathBuf::from(&path),
                     requested: Instant::now(),
                 });
@@ -701,12 +700,39 @@ mod tests {
             assert!(result["window"].is_null());
         }
         for name in ["TEST-2", "TEST-1"] {
+            let output = state.output_by_name(name).unwrap();
             assert_eq!(
-                state.take_screenshot_for(name),
+                state.take_screenshot_for(&output),
                 Some(PathBuf::from(format!("/nonexistent/{name}.rgba")))
             );
         }
         assert!(state.pending_screenshots.is_empty());
+    }
+
+    #[test]
+    fn a_queued_capture_never_switches_monitors_after_hot_unplug() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        let capture = |output| {
+            IpcRequest::new(
+                1,
+                IpcMethod::CaptureScreen {
+                    path: "/nonexistent/frame".into(),
+                    output,
+                },
+            )
+        };
+        for requested in [None, Some("TEST-1".to_string())] {
+            let reply = state.handle_ipc_request(capture(requested));
+            assert_eq!(reply.result.unwrap()["output"], "TEST-1");
+        }
+        let unplugged = state.outputs.pop().unwrap();
+        let replacement = Output::new(unplugged.name(), unplugged.physical_properties());
+        state.outputs.push(replacement.clone());
+        assert!(state.take_screenshot_for(&replacement).is_none());
+        state.expire_screenshots();
+        assert!(state.pending_screenshots.is_empty());
+        state.outputs.clear();
+        assert!(state.handle_ipc_request(capture(None)).error.is_some());
     }
 
     #[test]
@@ -729,26 +755,28 @@ mod tests {
             }
         }
         assert_eq!(state.damage_generation, generation);
+        let output = state.primary_output().unwrap();
         for i in 0..MAX_PENDING_CAPTURES {
             let path = PathBuf::from(i.to_string());
             assert_eq!(
                 state.pending_window_thumbs.pop_front(),
                 Some((i as u64, path.clone()))
             );
-            assert_eq!(state.take_screenshot_for("TEST-1"), Some(path));
+            assert_eq!(state.take_screenshot_for(&output), Some(path));
         }
     }
 
     #[test]
     fn a_stale_capture_does_not_run_on_wake() {
         let (_event_loop, _display, mut state) = make_test_state();
+        let output = state.primary_output().unwrap();
         state.pending_screenshots.push_back(PendingScreenshot {
-            output: Some("TEST-1".into()),
+            output: output.clone(),
             path: "expired".into(),
             requested: Instant::now() - Duration::from_secs(10),
         });
         state.expire_screenshots();
-        assert!(state.take_screenshot_for("TEST-1").is_none());
+        assert!(state.take_screenshot_for(&output).is_none());
     }
 
     #[test]
