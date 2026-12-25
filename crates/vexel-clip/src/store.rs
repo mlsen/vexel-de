@@ -182,7 +182,11 @@ impl Location {
 
     /// Where the settings want the history, and the place it may still be in.
     fn current_and_other() -> (Self, Self) {
-        if clip_cfg().persist_history {
+        Self::for_config(&clip_cfg())
+    }
+
+    fn for_config(config: &ClipAppConfig) -> (Self, Self) {
+        if config.persist_history {
             (Self::persistent(), Self::volatile())
         } else {
             (Self::volatile(), Self::persistent())
@@ -255,22 +259,33 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
-/// `clip.kdl`, re-parsed only when its mtime changes. A single `--ingest-*` run used to parse
+/// `clip.kdl`, re-parsed only when it changes. A single `--ingest-*` run used to parse
 /// the KDL file three times; the long-running picker still sees settings changes.
 fn clip_cfg() -> ClipAppConfig {
+    vexel_protocol::app_config_path("clip")
+        .map(|path| clip_cfg_at(&path))
+        .unwrap_or_default()
+}
+
+fn clip_cfg_at(path: &Path) -> ClipAppConfig {
+    use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(Option<SystemTime>, ClipAppConfig)>> = Mutex::new(None);
-    let mtime = vexel_protocol::app_config_path("clip")
-        .and_then(|p| fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
+    // Atomic replacements can have the same timestamp, especially on a coarse
+    // filesystem. Missing this change could put session-only history back on disk.
+    type Revision = (u64, u64, i64, i64);
+    static CACHE: Mutex<Option<(Revision, ClipAppConfig)>> = Mutex::new(None);
+    let Ok(meta) = fs::metadata(path) else {
+        return ClipAppConfig::default();
+    };
+    let revision = (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_mtime, cfg)) = guard.as_ref() {
-        if *cached_mtime == mtime {
+    if let Some((cached, cfg)) = guard.as_ref() {
+        if *cached == revision {
             return cfg.clone();
         }
     }
-    let cfg = ClipAppConfig::load();
-    *guard = Some((mtime, cfg.clone()));
+    let cfg = ClipAppConfig::from_file(path).unwrap_or_default();
+    *guard = Some((revision, cfg.clone()));
     cfg
 }
 
@@ -400,7 +415,7 @@ impl ClipStore {
     pub fn configure(next: &ClipAppConfig) -> io::Result<Self> {
         let _lock = lock_store()?;
         let previous = ClipAppConfig::load();
-        let (here, other) = Location::current_and_other();
+        let (here, other) = Location::for_config(&previous);
         if next.persist_history {
             create_private_dir(&state_dir())?;
         }
@@ -721,6 +736,27 @@ mod tests {
             ClipContent::Image { path, .. } => path,
             ClipContent::Text { .. } => panic!("not an image"),
         }
+    }
+
+    #[test]
+    fn replacing_settings_with_the_same_mtime_still_disables_disk_history() {
+        let places = TwoPlaces::new("config-mtime");
+        let path = places.dir.join("clip.kdl");
+        let publish = |persist_history| {
+            let cfg = ClipAppConfig {
+                persist_history,
+                ..Default::default()
+            };
+            write_private_file(&path, cfg.to_kdl_string().as_bytes()).unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+        };
+        publish(true);
+        assert!(clip_cfg_at(&path).persist_history);
+        publish(false);
+        assert!(!clip_cfg_at(&path).persist_history);
     }
 
     #[test]
