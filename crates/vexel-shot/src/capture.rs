@@ -684,18 +684,14 @@ fn add_to_history(flag: &str, data: &[u8]) {
         .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("vexel-clip"));
-    if let Ok(mut child) = Command::new(clip_bin)
-        .arg(flag)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(data);
-        }
-        let _ = child.wait();
-    }
+    // The clipboard already owns the data. A busy history lock or a helper
+    // that stops reading must not keep the exporter alive indefinitely.
+    let _ = vexel_protocol::sys::run_cmd_with_bytes_timeout(
+        clip_bin,
+        &[flag],
+        data,
+        Duration::from_secs(2),
+    );
 }
 
 pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
