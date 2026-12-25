@@ -540,12 +540,21 @@ impl ClipStore {
         });
     }
 
+    // Keep the new copy first even if the system clock moved backwards. Otherwise
+    // trimming a full history can immediately discard a newly written image.
+    fn copy_time(&self) -> u64 {
+        self.entries
+            .iter()
+            .fold(unix_now(), |now, entry| now.max(entry.created_unix))
+    }
+
     // Stable sort preserves copy order within the same second. Keep the entry id
     // stable so a popup which is already open can still address the same item.
     fn touch_entry(&mut self, index: usize, pin: bool) {
+        let copied = self.copy_time();
         let mut entry = self.entries.remove(index);
         entry.pinned |= pin;
-        entry.created_unix = unix_now();
+        entry.created_unix = copied;
         self.entries.insert(0, entry);
         self.sort_entries();
     }
@@ -579,16 +588,22 @@ impl ClipStore {
             ClipEntry {
                 id,
                 hash: h,
-                created_unix: unix_now(),
+                created_unix: self.copy_time(),
                 pinned,
                 content: ClipContent::Text { text },
             },
         );
-        self.trim_and_sort();
+        self.apply_history_limit(clip_cfg().max_history);
         true
     }
 
     pub fn push_png(&mut self, png_bytes: &[u8]) -> bool {
+        let config = clip_cfg();
+        let dir = Location::for_config(&config).0.images;
+        self.push_png_at(png_bytes, &dir, config.max_history)
+    }
+
+    fn push_png_at(&mut self, png_bytes: &[u8], dir: &Path, max_history: usize) -> bool {
         if png_bytes.len() < 16
             || png_bytes.len() > MAX_PNG_BYTES
             || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -605,12 +620,10 @@ impl ClipStore {
         }
         // A history filled entirely with pins would discard the entry immediately.
         // Do not write an image or a thumbnail in that case.
-        if self.entries.iter().filter(|e| e.pinned).count() >= clip_cfg().max_history.clamp(10, 500)
-        {
+        if self.entries.iter().filter(|e| e.pinned).count() >= max_history.clamp(10, 500) {
             return false;
         }
-        let dir = Location::current_and_other().0.images;
-        if create_private_dir(&dir).is_err() {
+        if create_private_dir(dir).is_err() {
             return false;
         }
         let id = self.next_id.max(1);
@@ -631,7 +644,7 @@ impl ClipStore {
             ClipEntry {
                 id,
                 hash: h,
-                created_unix: unix_now(),
+                created_unix: self.copy_time(),
                 pinned: false,
                 content: ClipContent::Image {
                     path,
@@ -639,7 +652,7 @@ impl ClipStore {
                 },
             },
         );
-        self.trim_and_sort();
+        self.apply_history_limit(max_history);
         true
     }
 
@@ -657,10 +670,6 @@ impl ClipStore {
     pub fn clear_unpinned(&mut self, confirmed: &std::collections::HashSet<u64>) {
         self.entries
             .retain(|entry| entry.pinned || !confirmed.contains(&entry.id));
-    }
-
-    fn trim_and_sort(&mut self) {
-        self.apply_history_limit(clip_cfg().max_history);
     }
 }
 
@@ -930,6 +939,33 @@ mod tests {
         assert!(ClipStore::configure_at(from, to, &previous, &next, |_| Ok(())).is_err());
         assert!(!to.file.exists());
         assert!(from.file.exists());
+    }
+
+    #[test]
+    fn a_clock_rollback_cannot_leave_the_newest_image_outside_the_history() {
+        let places = TwoPlaces::new("clock");
+        let (here, other) = (&places.disk, &places.session);
+        let future = unix_now() + 3600;
+        let mut store = ClipStore {
+            next_id: 11,
+            entries: (1..=10)
+                .map(|id| ClipEntry {
+                    pinned: false,
+                    created_unix: future - id,
+                    ..image_entry(here, id, b"old")
+                })
+                .collect(),
+        };
+        store.save_to(here, other, false).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nnew image";
+        ClipStore::update_at(here, other, |s| s.push_png_at(png, &here.images, 10)).unwrap();
+        let store = ClipStore::load_from(here, other).unwrap();
+        let path = here.images.join("clip-11.png");
+        assert_eq!(fs::read(&path).unwrap(), png);
+        assert_eq!(store.entries.len(), 10);
+        assert_eq!(image_path(&store.entries[0]), path);
+        assert!(!here.images.join("clip-10.png").exists());
+        assert!(!here.images.join("clip-10.thumb").exists());
     }
 
     #[test]
