@@ -111,11 +111,18 @@ impl VpnForm {
         if p.user_pass && self.user.text().trim().is_empty() {
             return Some((VpnField::User, "need_user"));
         }
-        // A code goes out together with the password, which only NetworkManager has.
-        if p.user_pass && self.password.is_empty() && (!p.saved || code) {
+        // Changing one password or turning off storage makes NetworkManager
+        // ask the agent for all secrets. Do not mix in a previous user's login.
+        let reuse = p.saved
+            && self.remember
+            && !code
+            && self.password.is_empty()
+            && self.key_password.is_empty()
+            && self.user.text().trim() == p.username;
+        if p.user_pass && self.password.is_empty() && !reuse {
             return Some((VpnField::Password, "need_password"));
         }
-        if p.key_password && self.key_password.is_empty() && !p.saved {
+        if p.key_password && self.key_password.is_empty() && !reuse {
             return Some((VpnField::KeyPassword, "need_key_password"));
         }
         None
@@ -397,6 +404,7 @@ impl SettingsApp {
                             let mut form = VpnForm::new(profile);
                             form.notes = imported.notes;
                             // Nothing is stored yet, whatever the flags in the file say.
+                            form.profile.saved = false;
                             form.remember = false;
                             self.open_vpn_form(form);
                         }
@@ -558,7 +566,9 @@ impl SettingsRenderer {
         for field in fields {
             let (title, desc, placeholder) = match field {
                 VpnField::User => ("user", None, ""),
-                VpnField::Password if form.profile.saved => ("password", None, "password_saved"),
+                VpnField::Password if form.profile.saved && form.remember => {
+                    ("password", None, "password_saved")
+                }
                 VpnField::Password => ("password", None, ""),
                 VpnField::Code => ("code", Some("code_desc"), ""),
                 VpnField::KeyPassword => ("key_password", None, ""),
@@ -722,6 +732,34 @@ mod tests {
         assert_eq!(form.error, Some(msg("err_login")));
         assert_eq!(form.first_field(), Some(VpnField::Password));
         assert!(form.submit().is_none());
+    }
+
+    #[test]
+    fn changing_a_saved_login_requires_all_the_secrets_before_submit() {
+        let saved = Profile {
+            username: "a".into(),
+            saved: true,
+            key_password: true,
+            ..company()
+        };
+        let mut form = VpnForm::new(saved.clone());
+        assert_eq!(form.missing(), None);
+        form.remember = false;
+        assert_eq!(form.missing(), Some((VpnField::Password, "need_password")));
+        form.remember = true;
+        form.user.set("b");
+        assert_eq!(form.missing(), Some((VpnField::Password, "need_password")));
+        form.user.set("a");
+        form.password.set("new");
+        assert_eq!(
+            form.missing(),
+            Some((VpnField::KeyPassword, "need_key_password"))
+        );
+        form.key_password.set("key");
+        assert!(form.submit().is_some());
+        let mut form = VpnForm::new(saved);
+        form.key_password.set("new");
+        assert_eq!(form.missing(), Some((VpnField::Password, "need_password")));
     }
 
     #[test]
