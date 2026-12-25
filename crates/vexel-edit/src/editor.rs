@@ -219,12 +219,28 @@ impl Encoding {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum FinalNewline {
+    /// New files end in a newline once there is text.
+    #[default]
+    IfNotEmpty,
+    /// Also keep a file whose entire content is a single line ending.
+    Always,
+    Missing,
+}
+
+/// Part of the text for undo purposes: a reload may change all three.
+#[derive(Debug, Clone, Copy, Default)]
+struct FileFormat {
+    encoding: Encoding,
+    crlf: bool,
+    final_newline: FinalNewline,
+}
+
 /// A file as read from disk.
 struct Loaded {
-    encoding: Encoding,
+    format: FileFormat,
     lines: Vec<String>,
-    crlf: bool,
-    no_final_newline: bool,
     stamp: DiskStamp,
 }
 
@@ -295,10 +311,16 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
         lines.push(String::new());
     }
     Ok(Some(Loaded {
-        encoding,
+        format: FileFormat {
+            encoding,
+            crlf: n_crlf > 0 && n_crlf * 2 >= n_lf,
+            final_newline: match raw.as_str() {
+                "\n" | "\r\n" => FinalNewline::Always,
+                s if !s.is_empty() && !s.ends_with('\n') => FinalNewline::Missing,
+                _ => FinalNewline::IfNotEmpty,
+            },
+        },
         lines,
-        crlf: n_crlf > 0 && n_crlf * 2 >= n_lf,
-        no_final_newline: !raw.is_empty() && !raw.ends_with('\n'),
         stamp: DiskStamp::of(&meta),
     }))
 }
@@ -336,6 +358,7 @@ struct SearchMatches {
 /// changed, instead of a deep copy of the whole buffer.
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
+    format: FileFormat,
     lines: Vec<Arc<str>>,
     row: usize,
     col: usize,
@@ -386,12 +409,7 @@ pub struct EditorBuffer {
     /// stay reachable as it is (saved, undone): the next edit takes a new step.
     undo_open: bool,
     last_cua_undo: Option<(std::time::Instant, usize, EditKind)>,
-    /// The encoding the file came with; saving writes it again if it can.
-    encoding: Encoding,
-    /// The file uses `\r\n` line endings; saving writes them again.
-    crlf: bool,
-    /// The file did not end with a line break; saving does not add one.
-    no_final_newline: bool,
+    format: FileFormat,
     /// The file as the buffer last read or wrote it; `None` if there was no file.
     disk: Option<DiskStamp>,
     /// A change by another program that the user has not dealt with: shown as a bar
@@ -437,9 +455,7 @@ impl EditorBuffer {
             saved_undo_depth: Some(0),
             undo_open: false,
             last_cua_undo: None,
-            encoding: Encoding::default(),
-            crlf: false,
-            no_final_newline: false,
+            format: FileFormat::default(),
             disk: None,
             disk_notice: None,
             disk_dismissed: None,
@@ -476,9 +492,7 @@ impl EditorBuffer {
     fn take_loaded(&mut self, loaded: Loaded) {
         self.lines = loaded.lines;
         self.revision += 1;
-        self.encoding = loaded.encoding;
-        self.crlf = loaded.crlf;
-        self.no_final_newline = loaded.no_final_newline;
+        self.format = loaded.format;
         self.set_disk(Some(loaded.stamp));
     }
 
@@ -607,14 +621,14 @@ impl EditorBuffer {
         };
         let content = self.file_content();
         // A character the old encoding does not know must not get lost: UTF-8 has them all.
-        let (bytes, encoding) = match self.encoding.encode(&content) {
-            Some(bytes) => (bytes, self.encoding),
+        let (bytes, encoding) = match self.format.encoding.encode(&content) {
+            Some(bytes) => (bytes, self.format.encoding),
             None => (content.into_bytes(), Encoding::Utf8),
         };
         write_file(&path, &bytes)?;
         // Not before: after a failed save the buffer is what it was.
-        let converted = encoding != self.encoding;
-        self.encoding = encoding;
+        let converted = encoding != self.format.encoding;
+        self.format.encoding = encoding;
         if self.path.as_ref() != Some(&path) {
             self.lang = Language::from_path(Some(&path));
             self.path = Some(path.clone());
@@ -639,7 +653,7 @@ impl EditorBuffer {
 
     /// The encoding of the file if it is not UTF-8.
     pub fn old_encoding(&self) -> Option<&'static str> {
-        match self.encoding {
+        match self.format.encoding {
             Encoding::Utf8 => None,
             Encoding::Windows1252 => Some("Windows-1252"),
         }
@@ -647,7 +661,7 @@ impl EditorBuffer {
 
     /// The buffer as file content, with the line endings the file came with.
     fn file_content(&self) -> String {
-        let eol = if self.crlf { "\r\n" } else { "\n" };
+        let eol = if self.format.crlf { "\r\n" } else { "\n" };
         let mut content = String::with_capacity(self.lines.iter().map(|l| l.len() + 2).sum());
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
@@ -659,8 +673,12 @@ impl EditorBuffer {
                 line
             });
         }
-        // An empty buffer is an empty file, not a file holding one line break.
-        if !self.no_final_newline && !content.is_empty() {
+        let add_newline = match self.format.final_newline {
+            FinalNewline::Always => true,
+            FinalNewline::IfNotEmpty => !content.is_empty(),
+            FinalNewline::Missing => false,
+        };
+        if add_newline {
             content.push_str(eol);
         }
         content
@@ -840,6 +858,7 @@ impl EditorBuffer {
         lines.extend_from_slice(&prev[m - suf..]);
         self.shared_lines = lines.clone();
         UndoSnapshot {
+            format: self.format,
             cost: n * std::mem::size_of::<Arc<str>>() + new_bytes + 64,
             lines,
             row: self.row,
@@ -848,6 +867,7 @@ impl EditorBuffer {
     }
 
     fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        self.format = snap.format;
         self.lines = snap.lines.iter().map(|l| l.to_string()).collect();
         self.revision += 1;
         self.row = snap.row;
@@ -2164,6 +2184,9 @@ mod tests {
             ("open.txt", "eins\nzwei"),
             ("blank-end.txt", "eins\n\n"),
             ("empty.txt", ""),
+            ("blank.txt", "\n"),
+            ("blank-win.txt", "\r\n"),
+            ("two-blanks.txt", "\n\n"),
             ("bom.txt", "\u{feff}ä\n"),
         ] {
             let path = dir.join(name);
@@ -2389,6 +2412,12 @@ mod tests {
 
         // What is typed is stored the same way.
         buf.lines = vec!["Größe".into()];
+        buf.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Gr\xf6\xdfe\r\n");
+        fs::write(&path, "UTF-8\n").unwrap();
+        buf.reload().unwrap();
+        assert_eq!(buf.old_encoding(), None);
+        assert!(buf.undo());
         buf.save(None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Gr\xf6\xdfe\r\n");
         // Unless the encoding has no such character: nothing is lost then.
@@ -2866,9 +2895,11 @@ mod tests {
         assert_eq!(buf.lines, ["theirs"]);
         assert!(buf.undo());
         assert_eq!(buf.lines, ["my edit", "zwei", "drei"]);
+        assert_eq!(buf.file_content(), "my edit\r\nzwei\r\ndrei");
         assert!(buf.modified);
         assert!(buf.redo());
         assert_eq!(buf.lines, ["theirs"]);
+        assert_eq!(buf.file_content(), "theirs\n");
         assert!(!buf.modified);
 
         // A file that is no text any more: the buffer keeps what it has.
