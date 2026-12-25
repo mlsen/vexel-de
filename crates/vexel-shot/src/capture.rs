@@ -780,19 +780,31 @@ pub fn format_even_region_geometry(x: i32, y: i32, w: u32, h: u32) -> (i32, i32,
     (x, y, ew, eh, format!("{x},{y} {ew}x{eh}"))
 }
 
-pub fn default_recording_path(save_dir: Option<&str>) -> PathBuf {
+fn default_recording_path(save_dir: Option<&str>) -> std::io::Result<PathBuf> {
     let home = home_dir();
     let base = custom_save_dir(save_dir, &home)
         .or_else(|| user_dir("XDG_VIDEOS_DIR", &home))
         .or_else(|| Some(home.join("Videos")).filter(|dir| dir.is_dir()))
         .or_else(|| user_dir("XDG_PICTURES_DIR", &home))
         .unwrap_or_else(|| home.join("Pictures"));
-    let _ = fs::create_dir_all(&base);
+    fs::create_dir_all(&base)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    base.join(format!("vexel-rec-{ts}.mp4"))
+    recording_path(&base, ts)
+}
+
+fn recording_path(base: &Path, ts: u64) -> std::io::Result<PathBuf> {
+    let mut path = base.join(format!("vexel-rec-{ts}.mp4"));
+    for n in 1.. {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+            Ok(_) => path = base.join(format!("vexel-rec-{ts}-{n}.mp4")),
+        }
+    }
+    unreachable!()
 }
 
 /// Parses `"<pid>\n<output path>\n"`.
@@ -877,22 +889,9 @@ const RECORDER_START: Duration = Duration::from_millis(500);
 
 /// Starts `cmd` and returns it once it has kept running for [`RECORDER_START`], or what it
 /// said when it ended before.
-fn spawn_recorder(cmd: &mut Command, log_path: &Path) -> Result<Child, String> {
-    // A file instead of a pipe: the recorder outlives us, and writing to a pipe nobody reads
-    // any more would kill it. It needs no name after opening.
-    let mut log = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = fs::remove_file(log_path);
-        let log = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(log_path)
-            .map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(log_path);
-        log
-    };
+fn spawn_recorder(cmd: &mut Command, runtime: &Path) -> Result<Child, String> {
+    // An anonymous file instead of a pipe: the recorder outlives us and keeps logging.
+    let mut log = tempfile::tempfile_in(runtime).map_err(|e| e.to_string())?;
     let stderr = log.try_clone().map_err(|e| e.to_string())?;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -926,7 +925,8 @@ pub fn start_region_recording(
 ) -> Result<PathBuf, String> {
     let pid_path = recording_pid_path().ok_or_else(|| vexel_i18n::t("shot.rec_no_runtime_dir"))?;
     let (_, _, _, _, geom) = format_even_region_geometry(x, y, w, h);
-    let out_path = default_recording_path(save_dir);
+    let out_path = default_recording_path(save_dir)
+        .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]))?;
     let out_str = out_path.display().to_string();
 
     let recorder = RECORDERS
@@ -935,7 +935,7 @@ pub fn start_region_recording(
         .ok_or_else(|| vexel_i18n::t("shot.rec_missing"))?;
     let child = spawn_recorder(
         Command::new(recorder).args(["-g", &geom, "-f", &out_str]),
-        &pid_path.with_extension("log"),
+        pid_path.parent().unwrap_or(Path::new(".")),
     )
     .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e)]))?;
 
@@ -997,22 +997,38 @@ mod tests {
     }
 
     #[test]
+    fn recording_names_skip_existing_files_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = recording_path(dir.path(), 42).unwrap();
+        fs::write(&first, "recording").unwrap();
+        let second = recording_path(dir.path(), 42).unwrap();
+        std::os::unix::fs::symlink("missing", &second).unwrap();
+        let third = recording_path(dir.path(), 42).unwrap();
+        assert_eq!(third, dir.path().join("vexel-rec-42-2.mp4"));
+        assert_eq!(fs::read(first).unwrap(), b"recording");
+        assert!(second.is_symlink());
+    }
+
+    #[test]
     fn a_recorder_that_gives_up_at_once_is_reported_with_its_reason() {
-        let log = env::temp_dir().join(format!("vexel-shot-test-{}.log", std::process::id()));
-        let run = |script: &str| spawn_recorder(Command::new("sh").args(["-c", script]), &log);
+        let runtime = tempfile::tempdir().unwrap();
+        let run =
+            |script: &str| spawn_recorder(Command::new("sh").args(["-c", script]), runtime.path());
 
         assert_eq!(
             run("echo starting >&2; echo 'no such encoder' >&2; echo >&2; exit 1").unwrap_err(),
             "no such encoder"
         );
         assert!(run("exit 3").unwrap_err().contains('3'));
-        assert!(spawn_recorder(&mut Command::new("/nonexistent/recorder"), &log).is_err());
+        assert!(
+            spawn_recorder(&mut Command::new("/nonexistent/recorder"), runtime.path()).is_err()
+        );
 
         let mut child = run("echo recording >&2; exec sleep 30").unwrap();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(!log.exists());
+        assert_eq!(fs::read_dir(runtime.path()).unwrap().count(), 0);
     }
 
     #[test]
