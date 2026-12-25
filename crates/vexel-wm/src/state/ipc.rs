@@ -521,28 +521,27 @@ impl VexelState {
                     );
                     IpcResponse::ok(req.id, json!({ "ok": true }))
                 } else if let Some(path) = png_path {
-                    const MAX_CLIPBOARD_PNG_BYTES: u64 = 16 * 1024 * 1024;
-                    match std::fs::metadata(&path) {
-                        Ok(meta) if meta.len() > MAX_CLIPBOARD_PNG_BYTES => IpcResponse::err(
+                    use std::io::ErrorKind;
+                    match vexel_protocol::sys::files::read_bounded_file(
+                        std::path::Path::new(&path),
+                        vexel_protocol::ipc::MAX_CLIPBOARD_PNG_BYTES,
+                    ) {
+                        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                            set_data_device_selection(
+                                &self.display_handle,
+                                &self.seat,
+                                vec!["image/png".to_string()],
+                                ServerClipboardData { bytes },
+                            );
+                            IpcResponse::ok(req.id, json!({ "ok": true }))
+                        }
+                        Ok(_) => IpcResponse::err(req.id, -32602, "missing PNG signature"),
+                        Err(e) if e.kind() == ErrorKind::FileTooLarge => IpcResponse::err(
                             req.id,
                             -32602,
                             "png_path exceeds 16 MiB clipboard limit",
                         ),
-                        Ok(_) => match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                set_data_device_selection(
-                                    &self.display_handle,
-                                    &self.seat,
-                                    vec!["image/png".to_string()],
-                                    ServerClipboardData { bytes },
-                                );
-                                IpcResponse::ok(req.id, json!({ "ok": true }))
-                            }
-                            Err(e) => {
-                                IpcResponse::err(req.id, -32000, format!("read png failed: {e}"))
-                            }
-                        },
-                        Err(e) => IpcResponse::err(req.id, -32000, format!("stat png failed: {e}")),
+                        Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
                     }
                 } else {
                     IpcResponse::err(req.id, -32602, "missing text or png_path")

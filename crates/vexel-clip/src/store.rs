@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use vexel_protocol::ClipAppConfig;
 
-pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
-pub(crate) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) use vexel_protocol::ipc::{
+    MAX_CLIPBOARD_PNG_BYTES as MAX_PNG_BYTES, MAX_CLIPBOARD_TEXT_BYTES as MAX_TEXT_BYTES,
+};
 
 fn current_uid_suffix() -> String {
     use std::os::unix::fs::MetadataExt;
@@ -82,7 +83,7 @@ impl ClipEntry {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("image.png");
-                let kb = (*bytes_len + 512) / 1024;
+                let kb = bytes_len.saturating_add(512) / 1024;
                 let img_lbl = vexel_i18n::t("ux.clip_image_png");
                 (format!("{img_lbl}: {name}"), format!("{kb} KiB"))
             }
@@ -227,6 +228,13 @@ fn image_file_id(name: &str) -> Option<u64> {
     let (digits, extension) = name.strip_prefix("clip-")?.split_once('.')?;
     let id = digits.parse::<u64>().ok()?;
     (matches!(extension, "png" | "thumb") && id.to_string() == digits).then_some(id)
+}
+
+pub(crate) fn read_image_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    if !path.parent().is_some_and(owned_directory) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    vexel_protocol::sys::files::read_bounded_file(path, limit)
 }
 
 fn owned_directory(dir: &Path) -> bool {
@@ -478,7 +486,7 @@ impl ClipStore {
             if path.parent() == Some(dir) {
                 continue;
             }
-            let Ok(png) = fs::read(&*path) else {
+            let Ok(png) = read_image_file(path, MAX_PNG_BYTES) else {
                 continue;
             };
             if create_private_dir(dir).is_err() {
@@ -489,7 +497,7 @@ impl ClipStore {
                 continue;
             }
             let thumb = crate::thumb::thumb_path(&target);
-            let copied = fs::read(crate::thumb::thumb_path(path))
+            let copied = crate::thumb::read_cached(&crate::thumb::thumb_path(path))
                 .and_then(|bytes| write_private_file(&thumb, &bytes));
             if copied.is_err() {
                 // Made again from the image when it is needed.
@@ -566,7 +574,10 @@ impl ClipStore {
     }
 
     pub fn push_png(&mut self, png_bytes: &[u8]) -> bool {
-        if png_bytes.len() < 16 || png_bytes.len() > MAX_PNG_BYTES {
+        if png_bytes.len() < 16
+            || png_bytes.len() > MAX_PNG_BYTES
+            || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
             return false;
         }
         let h = hash_bytes(png_bytes);
@@ -642,9 +653,12 @@ pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
     match &entry.content {
         ClipContent::Text { text } => vexel_ui::write_clipboard_text(text),
         ClipContent::Image { path, .. } => {
-            vexel_ui::widgets::set_wm_clipboard(None, Some(path))
-                || fs::read(path)
-                    .is_ok_and(|bytes| vexel_protocol::sys::wl_copy(&bytes, Some("image/png")))
+            path.parent().is_some_and(owned_directory)
+                && (vexel_ui::widgets::set_wm_clipboard(None, Some(path))
+                    || read_image_file(path, MAX_PNG_BYTES).is_ok_and(|bytes| {
+                        bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                            && vexel_protocol::sys::wl_copy(&bytes, Some("image/png"))
+                    }))
         }
     }
 }
@@ -730,6 +744,33 @@ mod tests {
         assert!(create_private_dir(&places.session.images).is_err());
         places.session.clear_leftovers(&[]);
         assert_eq!(fs::read(image_path(&entry)).unwrap(), b"picture");
+    }
+
+    #[test]
+    fn image_reads_reject_links_special_files_and_oversized_data() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("clip-1.png");
+        fs::write(&image, b"data").unwrap();
+        assert_eq!(read_image_file(&image, 4).unwrap(), b"data");
+        assert_eq!(
+            read_image_file(&image, 3).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        assert!(read_image_file(&link, 4).is_err());
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_image_file(&fifo, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(crate::thumb::load(&fifo, 16).map(|t| t.1), None);
+        let mut store = ClipStore::default();
+        assert!(!store.push_png(&[0; 16]));
+        assert!(store.entries.is_empty());
     }
 
     #[test]

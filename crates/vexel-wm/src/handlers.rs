@@ -386,9 +386,6 @@ impl SelectionHandler for VexelState {
     }
 }
 
-/// The most `vexel-clip` takes (its `MAX_PNG_BYTES`).
-const MAX_INGEST_BYTES: usize = 16 * 1024 * 1024;
-
 /// Reads what a client sends for its selection up to the end. `None` if there is nothing, if
 /// it is more than `max` bytes, or if the client stops in the middle for longer than
 /// `stall` (or takes over a minute in all): half a text or picture must not get into the
@@ -478,7 +475,11 @@ fn ingest_clipboard_selection(
             use std::io::Write;
             let selection = read_whole_selection(
                 std::fs::File::from(read_fd),
-                MAX_INGEST_BYTES,
+                if ingest_flag == "--ingest-png" {
+                    vexel_protocol::ipc::MAX_CLIPBOARD_PNG_BYTES
+                } else {
+                    vexel_protocol::ipc::MAX_CLIPBOARD_TEXT_BYTES
+                },
                 std::time::Duration::from_secs(3),
             );
             if let Some(buf) = selection {

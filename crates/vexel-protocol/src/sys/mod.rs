@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod bluetooth;
 pub mod datetime;
+pub mod files;
 pub mod network;
 pub mod power;
 pub mod tools;

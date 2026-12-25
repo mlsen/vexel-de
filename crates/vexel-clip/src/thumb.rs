@@ -4,7 +4,7 @@
 //! File format (little endian): `VXTH`, thumb width, thumb height, original width,
 //! original height (all `u32`), then `width * height` straight-alpha RGBA pixels.
 
-use std::fs;
+use crate::store::{read_image_file, MAX_PNG_BYTES};
 use std::path::{Path, PathBuf};
 
 use vexel_ui::IconPixmap;
@@ -63,15 +63,19 @@ pub fn make_from_png(png_bytes: &[u8]) -> Option<Thumb> {
     vexel_ui::decode_png_thumbnail(png_bytes, STORED_MAX_DIM)
 }
 
+pub(crate) fn read_cached(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_image_file(path, HEADER_LEN + 4 * (STORED_MAX_DIM as usize).pow(2))
+}
+
 /// Loads the thumbnail for `image_path`, scaled to at most `max_dim` on its longest edge.
 /// Entries saved before thumbnails existed are decoded once from the PNG and the thumbnail
 /// is written for next time.
 pub fn load(image_path: &Path, max_dim: u32) -> Option<Thumb> {
     let tpath = thumb_path(image_path);
-    let stored = match fs::read(&tpath).ok().and_then(|b| decode(&b)) {
+    let stored = match read_cached(&tpath).ok().and_then(|b| decode(&b)) {
         Some(t) => t,
         None => {
-            let t = make_from_png(&fs::read(image_path).ok()?)?;
+            let t = make_from_png(&read_image_file(image_path, MAX_PNG_BYTES).ok()?)?;
             let _ = crate::store::write_private_file(&tpath, &encode(&t));
             t
         }

@@ -6,6 +6,10 @@ use serde_json::Value;
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
+/// Bounds shared by the compositor's selection reader and the history helper.
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 512 * 1024;
+pub const MAX_CLIPBOARD_PNG_BYTES: usize = 16 * 1024 * 1024;
+
 fn runtime_socket_dir() -> (PathBuf, String) {
     if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
         let trimmed = dir.trim();
