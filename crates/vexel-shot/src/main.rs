@@ -40,9 +40,9 @@ use wayland_client::{
 
 use crate::capture::{
     annotation_bounds, copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in,
-    encode_cropped_png, open_in_viewer, query_wm_theme, render_annotations, request_wm_capture,
-    run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording, stop_active_recording,
-    Annotation, CapturedFrame, ToolKind,
+    encode_cropped_png, open_in_viewer, query_wm_outputs, query_wm_theme, render_annotations,
+    request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
+    stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -144,10 +144,8 @@ struct ShotApp {
     output_state: OutputState,
     seat_state: SeatState,
     shm: Shm,
-    #[allow(dead_code)]
-    layer_shell: LayerShell,
-
-    layer: LayerSurface,
+    surface: wl_surface::WlSurface,
+    target: Option<wl_output::WlOutput>,
     pool: SlotPool,
     width: u32,
     height: u32,
@@ -387,6 +385,14 @@ impl ShotApp {
     }
 
     fn start_recording_selection(&mut self) {
+        if !self.frame.recording_layout_unchanged(&query_wm_outputs()) {
+            send_desktop_notification_and_wait(
+                "VEXEL Shot",
+                &vexel_i18n::t("shot.err_output_changed"),
+                "",
+            );
+            return;
+        }
         let (x, y, w, h) = self
             .frame
             .selection_to_global_logical(self.normalized_selection());
@@ -1018,7 +1024,7 @@ impl ShotApp {
         ) {
             let copy_len = shm_slice.len().min(self.shm_argb.len());
             shm_slice[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
-            let wl_surf = self.layer.wl_surface();
+            let wl_surf = &self.surface;
             self.scale.apply(wl_surf, self.width, self.height);
             let _ = buffer.attach_to(wl_surf);
             if full_swizzle || dirty_rects.is_empty() {
@@ -1092,7 +1098,19 @@ impl OutputHandler for ShotApp {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if self.target.as_ref() == Some(&output) {
+            self.exit = true;
+            // A requested screenshot can still be saved from its frozen pixels.
+            // A video must not start on a replacement connected under this name.
+            self.frame.output = None;
+        }
+    }
 }
 
 impl LayerShellHandler for ShotApp {
@@ -1820,7 +1838,7 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(delay_secs));
     }
 
-    let frame = match request_wm_capture() {
+    let frame = match request_wm_capture(!full_only) {
         Ok(f) => f,
         Err(err) => {
             error!("Screenshot capture failed: {err}");
@@ -1856,13 +1874,6 @@ fn main() {
 
     let wl_surface = compositor_state.create_surface(&qh);
     let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
-    let layer =
-        layer_shell.create_layer_surface(&qh, wl_surface, Layer::Overlay, Some("vexel-shot"), None);
-    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    layer.set_size(0, 0);
-    layer.commit();
 
     let theme = query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
@@ -1874,9 +1885,8 @@ fn main() {
         output_state: OutputState::new(&globals, &qh),
         seat_state: SeatState::new(&globals, &qh),
         shm,
-        layer_shell,
-
-        layer,
+        surface: wl_surface.clone(),
+        target: None,
         pool,
         width: 1280,
         height: 720,
@@ -1923,6 +1933,40 @@ fn main() {
         pointer: None,
         keyboard: None,
     };
+
+    // The pointer can cross a monitor boundary between the frame request and
+    // this commit. Bind the overlay to the output that supplied the pixels.
+    if app.frame.output.is_some() {
+        if let Err(e) = event_queue.roundtrip(&mut app) {
+            error!("Could not list Wayland outputs: {e}");
+            std::process::exit(1);
+        }
+        let name = app.frame.output.as_ref().map(|o| o.name.as_str());
+        app.target = app
+            .output_state
+            .outputs()
+            .find(|o| app.output_state.info(o).and_then(|i| i.name).as_deref() == name);
+        if app.target.is_none() {
+            send_desktop_notification_and_wait(
+                "VEXEL Shot",
+                &vexel_i18n::t("shot.err_output_changed"),
+                "",
+            );
+            std::process::exit(1);
+        }
+    }
+    let layer = layer_shell.create_layer_surface(
+        &qh,
+        wl_surface,
+        Layer::Overlay,
+        Some("vexel-shot"),
+        app.target.as_ref(),
+    );
+    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    layer.set_size(0, 0);
+    layer.commit();
 
     info!("vexel-shot snipping overlay active");
 
@@ -1978,7 +2022,7 @@ fn main() {
         // Unmap the overlay before the slow part: encoding a 4K PNG, feeding the clipboard
         // history or running OCR takes long enough that the frozen, dimmed screenshot
         // would otherwise sit on the screen with nothing reacting to input.
-        let surface = app.layer.wl_surface();
+        let surface = &app.surface;
         surface.attach(None, 0, 0);
         surface.commit();
         let _ = conn.flush();

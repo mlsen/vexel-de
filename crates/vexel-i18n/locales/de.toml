@@ -1559,6 +1559,7 @@ rec_launch_failed = "Bildschirmaufnahme konnte nicht gestartet werden: {error}"
 rec_no_runtime_dir = "Bildschirmaufnahme benötigt XDG_RUNTIME_DIR"
 err_ipc = "vexel-wm ist nicht erreichbar: {error}"
 err_capture_timeout = "Zeitüberschreitung beim Warten auf die Bildschirmaufnahme von vexel-wm"
+err_output_changed = "Bildschirm geändert oder getrennt. Bitte wähle den Bereich erneut."
 err_invalid_format = "Ungültiges VXSH-Screenshot-Format"
 err_incomplete_buffer = "Unvollständiger Screenshot-Buffer"
 

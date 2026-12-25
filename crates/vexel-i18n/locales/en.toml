@@ -1559,6 +1559,7 @@ rec_launch_failed = "Could not start the screen recorder: {error}"
 rec_no_runtime_dir = "Screen recording needs XDG_RUNTIME_DIR"
 err_ipc = "vexel-wm is not reachable: {error}"
 err_capture_timeout = "Timed out waiting for the screen capture from vexel-wm"
+err_output_changed = "Display changed or disconnected. Select the area again."
 err_invalid_format = "Invalid VXSH screenshot format"
 err_incomplete_buffer = "Incomplete screenshot buffer"
 

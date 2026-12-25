@@ -116,12 +116,18 @@ fn find_frame_output(
     frame_w: u32,
     frame_h: u32,
 ) -> Option<OutputInfo> {
+    if let Some(name) = name {
+        // The named output may have disappeared while its pixels were in flight.
+        return outputs.iter().find(|o| o.name == name).cloned();
+    }
     let matches = |o: &&OutputInfo| {
         let (pw, ph) = (o.width.max(0) as u32, o.height.max(0) as u32);
         (pw == frame_w && ph == frame_h) || (pw == frame_h && ph == frame_w)
     };
-    name.and_then(|name| outputs.iter().find(|o| o.name == name))
-        .or_else(|| outputs.iter().filter(matches).find(|o| o.primary))
+    outputs
+        .iter()
+        .filter(matches)
+        .find(|o| o.primary)
         .or_else(|| outputs.iter().find(matches))
         .or_else(|| outputs.iter().find(|o| o.primary))
         .or_else(|| outputs.first())
@@ -137,7 +143,7 @@ pub fn staging_dir() -> io::Result<tempfile::TempDir> {
         .tempdir_in(runtime)
 }
 
-pub fn request_wm_capture() -> Result<CapturedFrame, String> {
+pub fn request_wm_capture(resolve_output: bool) -> Result<CapturedFrame, String> {
     let dir = staging_dir().map_err(|e| e.to_string())?;
     let dump_path = dir.path().join("frame.vxsh");
 
@@ -170,12 +176,19 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
             let data = fs::read(&dump_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&dump_path);
             let mut frame = decode_vxsh(data)?;
+            // --full only needs the pixels, even if the display was disconnected.
+            if !resolve_output {
+                return Ok(frame);
+            }
             frame.output = find_frame_output(
                 &query_wm_outputs(),
                 output_name.as_deref(),
                 frame.width,
                 frame.height,
             );
+            if output_name.is_some() && frame.output.is_none() {
+                return Err(vexel_i18n::t("shot.err_output_changed"));
+            }
             frame.window = window;
             return Ok(frame);
         }
@@ -221,11 +234,26 @@ pub fn query_wm_theme() -> Option<Theme> {
     call_wm(IpcMethod::GetTheme)
 }
 
-fn query_wm_outputs() -> Vec<OutputInfo> {
+pub fn query_wm_outputs() -> Vec<OutputInfo> {
     call_wm(IpcMethod::ListOutputs).unwrap_or_default()
 }
 
 impl CapturedFrame {
+    /// The recorder takes global coordinates. Check that the selected pixels
+    /// still describe the same region before handing it those coordinates.
+    pub fn recording_layout_unchanged(&self, outputs: &[OutputInfo]) -> bool {
+        let Some(old) = &self.output else {
+            return false;
+        };
+        outputs.iter().any(|o| {
+            old.name == o.name
+                && (old.x, old.y) == (o.x, o.y)
+                && (old.width, old.height) == (o.width, o.height)
+                && (old.logical_width, old.logical_height) == (o.logical_width, o.logical_height)
+                && old.transform == o.transform
+        })
+    }
+
     /// Frame pixels per logical pixel of the monitor shown.
     fn pixels_per_logical(&self) -> Option<(f64, f64)> {
         let o = self.output.as_ref()?;
@@ -1310,6 +1338,29 @@ mod tests {
             frame_of(&outs, "DP-1", 1920, 1080).selection_to_global_logical((10, 20, 300, 200)),
             (1450, 20, 300, 200)
         );
+    }
+
+    #[test]
+    fn a_named_capture_does_not_move_to_another_monitor_with_the_same_size() {
+        let screens = [out("DP-1", 1920, 1080, 1920, 1080, 0, true)];
+        assert!(find_frame_output(&screens, Some("DP-2"), 1920, 1080).is_none());
+        assert_eq!(
+            find_frame_output(&screens, None, 1920, 1080).unwrap().name,
+            "DP-1"
+        );
+    }
+
+    #[test]
+    fn a_recording_requires_the_original_output_layout() {
+        let mut screens = [out("DP-2", 1920, 1080, 1920, 1080, 1920, false)];
+        let frame = frame_of(&screens, "DP-2", 1920, 1080);
+        assert!(frame.recording_layout_unchanged(&screens));
+        assert!(!frame.recording_layout_unchanged(&[]));
+        screens[0].x = 0;
+        assert!(!frame.recording_layout_unchanged(&screens));
+        screens[0].x = 1920;
+        screens[0].transform = vexel_protocol::OutputTransform::Rotate180;
+        assert!(!frame.recording_layout_unchanged(&screens));
     }
 
     #[test]
