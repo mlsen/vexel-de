@@ -277,21 +277,7 @@ pub struct DisksSnapshot {
     pub devices: Vec<DiskDevice>,
 }
 
-pub fn format_bytes_human(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2} TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.0} MiB", b / MIB)
-    } else {
-        format!("{} KiB", bytes / 1024)
-    }
-}
+pub use vexel_i18n::format_bytes as format_bytes_human;
 
 fn json_u64(v: Option<&Value>) -> Option<u64> {
     let v = v?;
