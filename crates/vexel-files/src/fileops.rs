@@ -1221,13 +1221,25 @@ fn partial_path(dst: &Path, job: u64) -> PathBuf {
 /// Whether `name` is the [`partial_path`] of a program that is still running: somebody is
 /// copying to it. What a crash left behind is not.
 pub fn is_partial_in_use(name: &str) -> bool {
-    let mut parts = name.rsplit('.');
-    parts.next() == Some("part")
-        && parts
+    let Some((_, ids)) = name
+        .strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".part"))
+        .and_then(|s| s.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let mut fields = ids.split('-');
+    let Some(pid) = fields.next().and_then(|s| u32::from_str_radix(s, 16).ok()) else {
+        return false;
+    };
+    fields
+        .next()
+        .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
+        && fields
             .next()
-            .and_then(|ids| ids.split('-').next())
-            .and_then(|pid| u32::from_str_radix(pid, 16).ok())
-            .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+            .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
+        && fields.next().is_none()
+        && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Hidden name next to `dst`, unique per process, job and call, and never longer
@@ -1885,7 +1897,18 @@ mod tests {
             7
         ))));
         assert!(!is_partial_in_use(".a.txt.fffffffe-1-0.part"));
-        for other in ["film.part", "a.txt", "part", ""] {
+        let pid = std::process::id();
+        for other in [
+            "film.part",
+            "a.txt",
+            "part",
+            "",
+            "movie.1.part",
+            &format!(".video.{pid:x}.part"),
+            &format!("video.{pid:x}-0-0.part"),
+            &format!(".video.{pid:x}-0-0-0.part"),
+            &format!(".video.{pid:x}-more-0.part"),
+        ] {
             assert!(!is_partial_in_use(other), "{other}");
         }
     }
