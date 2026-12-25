@@ -9,8 +9,9 @@ name = "xdg-desktop-portal-vexel"
 path = "src/main.rs"
 
 [dependencies]
-# All three already come in through zbus' default async-io executor.
+# These crates already come in through zbus' default async-io executor.
 async-channel = "2"
+blocking = "1"
 async-process = "2"
 futures-lite = "2"
 libc = "0.2"

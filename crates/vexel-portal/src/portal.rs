@@ -118,7 +118,6 @@ impl FileChooser {
         handle: &OwnedObjectPath,
         argv: Vec<OsString>,
     ) -> PickerResult {
-        let _guard = self.activity.begin();
         let (close_tx, close_rx) = async_channel::bounded(1);
         match server.at(handle, Request { close: close_tx }).await {
             Ok(true) => {}
@@ -335,6 +334,7 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> (u32, Results) {
+        let _guard = self.activity.begin();
         info!(app_id, "OpenFile");
         let args = chooser_args(Mode::Open, parent_window, title, &options);
         let result = self.pick(server, &handle, args.to_argv()).await;
@@ -350,6 +350,7 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> (u32, Results) {
+        let _guard = self.activity.begin();
         info!(app_id, "SaveFile");
         let args = chooser_args(Mode::Save, parent_window, title, &options);
         let result = self.pick(server, &handle, args.to_argv()).await;
@@ -366,6 +367,7 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> (u32, Results) {
+        let _guard = self.activity.begin();
         info!(app_id, "SaveFiles");
         let names =
             decode_file_names(&opt_owned::<Vec<Vec<u8>>>(&options, "files").unwrap_or_default());
@@ -380,26 +382,32 @@ impl FileChooser {
             ..Default::default()
         };
         let result = self.pick(server, &handle, args.to_argv()).await;
-        respond(result, |out| {
-            let folder = uri_to_path(out.uris.first()?)?;
-            let mut results = Results::new();
-            insert_choices(&mut results, &args.choices, &out);
-            let dir = CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
-            // SAFETY: dir is a NUL-terminated directory path.
-            let max = usize::try_from(unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) })
-                .ok()
-                .filter(|&n| n > 0)
-                .unwrap_or(255);
-            let uris = save_files_uris(&folder, &names, max, |p| match p.symlink_metadata() {
-                Ok(_) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+        // Checking thousands of names on a network mount must not stop D-Bus
+        // dispatch for other dialogs. Keep the activity guard until the result is ready.
+        blocking::unblock(move || {
+            respond(result, |out| {
+                let folder = uri_to_path(out.uris.first()?)?;
+                let mut results = Results::new();
+                insert_choices(&mut results, &args.choices, &out);
+                let dir = CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
+                // SAFETY: dir is a NUL-terminated directory path.
+                let max =
+                    usize::try_from(unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) })
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .unwrap_or(255);
+                let uris = save_files_uris(&folder, &names, max, |p| match p.symlink_metadata() {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e),
+                })
+                .map_err(|e| warn!(error = %e, "cannot check export names"))
+                .ok()?;
+                results.insert("uris".into(), value(uris));
+                Some(results)
             })
-            .map_err(|e| warn!(error = %e, "cannot check export names"))
-            .ok()?;
-            results.insert("uris".into(), value(uris));
-            Some(results)
         })
+        .await
     }
 }
 
@@ -430,8 +438,19 @@ mod tests {
             original.get().await.close();
             let closed = wait_for_close(waiting, &AtomicU32::new(0)).await;
             assert_eq!(respond(closed, |_| unreachable!()).0, RESPONSE_CANCELLED);
-            assert_eq!(chooser.activity.in_flight(), 0);
         });
+    }
+
+    #[test]
+    fn the_portal_stays_alive_until_the_last_response_is_ready() {
+        let activity = Arc::new(Activity::new());
+        let first = activity.begin();
+        let second = activity.begin();
+        assert_eq!(activity.in_flight(), 2);
+        drop(first);
+        assert_eq!(activity.idle_for(), Duration::ZERO);
+        drop(second);
+        assert_eq!(activity.in_flight(), 0);
     }
 
     #[test]
