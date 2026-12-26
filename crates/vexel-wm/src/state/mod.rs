@@ -2136,20 +2136,33 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
-    /// The work area of `output` changed (a panel appeared, went away or has another size):
-    /// maximized and snapped windows there follow it. Fullscreen windows cover the whole
-    /// output anyway, floating ones stay where the user put them.
-    pub fn refit_snapped_windows(&mut self, output: &Output) {
+    /// A panel appeared, went away or changed size. Keep previously visible windows
+    /// clear of the panel, including apps that started before the shell.
+    pub fn refit_windows_for_work_area(
+        &mut self,
+        output: &Output,
+        previous_zone: Rectangle<i32, Logical>,
+    ) {
+        let geometry = self.output_geometry_or_default(Some(output));
+        let previous = if previous_zone.is_empty() {
+            geometry
+        } else {
+            Rectangle::new(geometry.loc + previous_zone.loc, previous_zone.size)
+        };
+        let area = self.usable_work_area_for(Some(output));
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         for win in windows {
             if self.window_is_fullscreen(&win) {
                 continue;
             }
-            let Some(zone) = self.window_snap(&win) else {
+            if let Some(zone) = self.window_snap(&win) {
+                if self.destination_output(&win).as_ref() == Some(output) {
+                    self.apply_snap(&win, Some(output), zone, false);
+                }
                 continue;
-            };
-            if self.destination_output(&win).as_ref() == Some(output) {
-                self.apply_snap(&win, Some(output), zone, false);
+            }
+            if !area.contains_rect(previous) {
+                self.refit_visible_floating_window(&win, previous, area);
             }
         }
     }
@@ -4683,6 +4696,44 @@ pub(crate) mod tests {
             .unwrap()
             .with_pending_state(|s| s.size)
             .unwrap()
+    }
+
+    #[test]
+    fn a_late_panel_keeps_the_bottom_of_floating_windows_visible() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let mut open = |size| {
+            let (id, window) = client.toplevel(&mut display, &mut state);
+            state.set_window_ssd(window.toplevel().unwrap(), true);
+            client.send(wire_msg(id - 2, 6, &[]));
+            pump(&mut display, &mut state);
+            client.ack(&mut display, &mut state, id - 1);
+            client.draw(&mut display, &mut state, id - 2, size);
+            window
+        };
+        // The live installer starts before the taskbar. Its first resize to the
+        // whole output can still be in flight when the panel claims its space.
+        let installer = open((980, 1500));
+        let low = open((800, 600));
+        let partly_offscreen = open((600, 400));
+        let frame = state.window_frame(&installer);
+        let full_height = 1440 - frame.titlebar - 2 * frame.border;
+        assert_eq!(asked_size(&installer), Size::from((980, full_height)));
+        state.relocate_window(&low, (300, 840 - frame.border).into());
+        state.relocate_window(&partly_offscreen, (400, 1100).into());
+        let stacked = stack(&state);
+
+        client.panel(&mut display, &mut state);
+        assert_eq!(asked_size(&installer), Size::from((980, full_height - 40)));
+        assert_eq!(
+            state.space.element_location(&low),
+            Some((300, 800 - frame.border).into())
+        );
+        assert_eq!(
+            state.space.element_location(&partly_offscreen),
+            Some((400, 1100).into())
+        );
+        assert_eq!(stack(&state), stacked);
     }
 
     #[test]

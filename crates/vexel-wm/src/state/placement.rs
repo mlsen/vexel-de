@@ -145,6 +145,49 @@ impl VexelState {
         )
     }
 
+    pub(super) fn refit_visible_floating_window(
+        &mut self,
+        window: &Window,
+        previous: Rectangle<i32, Logical>,
+        area: Rectangle<i32, Logical>,
+    ) {
+        let Some(loc) = self.space.element_location(window) else {
+            return;
+        };
+        let size = window.geometry().size;
+        if size.is_empty()
+            || !previous.contains(loc)
+            || Self::window_key(window)
+                .and_then(|key| self.window_meta.get(&key))
+                .is_some_and(|meta| meta.pending_location.is_some() || meta.resize_anchor.is_some())
+        {
+            return;
+        }
+
+        // The client may still be drawing the size requested on its first commit.
+        let size = window
+            .toplevel()
+            .and_then(|top| {
+                top.with_pending_state(|state| state.size)
+                    .filter(|&wanted| Some(wanted) != top.current_state().size)
+            })
+            .unwrap_or(size);
+        let rect = Rectangle::new(loc, size);
+        let frame = self.window_frame(window);
+        let min = Self::window_min_fit_size(window);
+        // Leave deliberately off-screen windows and windows spanning outputs alone.
+        if fit_floating_rect(previous, rect, frame, min, Placement::Inside) != rect {
+            return;
+        }
+        let fitted = fit_floating_rect(area, rect, frame, min, Placement::Inside);
+        if fitted.size != size {
+            Self::request_floating_size(window, fitted.size);
+        }
+        if fitted.loc != loc {
+            self.relocate_window(window, fitted.loc);
+        }
+    }
+
     /// Asks the client of a floating window for `size`. A no-op if that is the size it
     /// was last asked for.
     pub fn request_floating_size(window: &Window, size: Size<i32, Logical>) {
